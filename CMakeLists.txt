@@ -2,6 +2,28 @@ cmake_minimum_required(VERSION 3.20)
 
 project(chess_engine VERSION 0.1.0 LANGUAGES CXX)
 
+add_library(chess_core STATIC
+    src/chess/fen.cpp
+    src/chess/movegen.cpp
+    src/chess/position.cpp
+    src/chess/zobrist.cpp
+)
+
+target_compile_features(chess_core PUBLIC cxx_std_20)
+target_include_directories(chess_core PUBLIC include)
+
+if(MSVC)
+    target_compile_options(chess_core PRIVATE /W4 /permissive-)
+else()
+    target_compile_options(chess_core PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Wconversion
+        -Wsign-conversion
+    )
+endif()
+
 add_executable(chess_engine
     src/main.cpp
 )
@@ -20,9 +42,60 @@ else()
     )
 endif()
 
+target_link_libraries(chess_engine PRIVATE chess_core)
+
 include(CTest)
 
 if(BUILD_TESTING)
+    add_executable(chess_bitboard_test
+        tests/chess/bitboard_test.cpp
+    )
+    target_compile_features(chess_bitboard_test PRIVATE cxx_std_20)
+    target_include_directories(chess_bitboard_test PRIVATE include)
+
+    add_test(NAME chess_bitboard COMMAND chess_bitboard_test)
+
+    add_executable(chess_fen_test
+        tests/chess/fen_test.cpp
+    )
+    target_compile_features(chess_fen_test PRIVATE cxx_std_20)
+    target_include_directories(chess_fen_test PRIVATE include)
+    target_link_libraries(chess_fen_test PRIVATE chess_core)
+
+    add_test(NAME chess_fen COMMAND chess_fen_test)
+
+    add_executable(chess_perft_test
+        tests/chess/perft_test.cpp
+    )
+    target_compile_features(chess_perft_test PRIVATE cxx_std_20)
+    target_include_directories(chess_perft_test PRIVATE include)
+    target_link_libraries(chess_perft_test PRIVATE chess_core)
+
+    add_test(NAME chess_perft COMMAND chess_perft_test)
+
+    add_executable(chess_position_invariant_test
+        tests/chess/position_invariant_test.cpp
+    )
+    target_compile_features(chess_position_invariant_test PRIVATE cxx_std_20)
+    target_include_directories(chess_position_invariant_test PRIVATE include)
+    target_link_libraries(chess_position_invariant_test PRIVATE chess_core)
+
+    add_test(NAME chess_position_invariant COMMAND chess_position_invariant_test)
+
+    set(chess_test_targets
+        chess_bitboard_test
+        chess_fen_test
+        chess_perft_test
+        chess_position_invariant_test
+    )
+    foreach(chess_test_target IN LISTS chess_test_targets)
+        if(MSVC)
+            target_compile_options(${chess_test_target} PRIVATE /UNDEBUG)
+        else()
+            target_compile_options(${chess_test_target} PRIVATE -UNDEBUG)
+        endif()
+    endforeach()
+
     add_test(
         NAME uci_smoke
         COMMAND

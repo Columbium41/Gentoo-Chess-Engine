@@ -10,8 +10,9 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-The current executable implements the initial UCI handshake and accepts the
-basic lifecycle commands. Search is not implemented yet, so `go` returns the
-placeholder move `0000`.
+Phase 1 is complete: the core now includes bitboards, FEN parsing, legal move
+generation, special moves, make/unmake, Zobrist hashing, and repetition
+tracking. Search is not implemented yet, so `go` still returns the placeholder
+move `0000`.
 
 Planning notes belong in the ignored `plans/` directory.
