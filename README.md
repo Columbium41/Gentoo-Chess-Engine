@@ -10,9 +10,10 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-Phase 1 is complete: the core now includes bitboards, FEN parsing, legal move
-generation, special moves, make/unmake, Zobrist hashing, and repetition
-tracking. Search is not implemented yet, so `go` still returns the placeholder
-move `0000`.
+Phases 1 and 2 are complete: the core includes bitboards, FEN parsing, legal
+move generation, special moves, make/unmake, Zobrist hashing, repetition
+tracking, a deterministic classical evaluator, and a bounded legal alpha-beta
+search API. The UCI loop is still the Phase 3 bootstrap, so `go` returns the
+placeholder move `0000` until UCI search control is implemented.
 
 Planning notes belong in the ignored `plans/` directory.

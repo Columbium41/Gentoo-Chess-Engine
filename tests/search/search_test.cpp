@@ -1,0 +1,159 @@
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <variant>
+
+#include "chess/fen.hpp"
+#include "chess/movegen.hpp"
+#include "search/search.hpp"
+
+namespace {
+
+chess::Position position_from_fen(const char* fen) {
+    const auto result = chess::parse_fen(fen);
+    assert(std::holds_alternative<chess::Position>(result));
+    return std::get<chess::Position>(result);
+}
+
+bool same_move(const chess::Move& lhs, const chess::Move& rhs) {
+    return lhs.from == rhs.from && lhs.to == rhs.to &&
+           lhs.promotion == rhs.promotion && lhs.flag == rhs.flag;
+}
+
+bool is_legal(const chess::Position& position, const chess::Move& move) {
+    const auto moves = chess::generate_legal_moves(position);
+    for (std::uint16_t index = 0; index < moves.size; ++index) {
+        if (same_move(moves.moves[index], move)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_checkmate_after(const chess::Position& position,
+                        const chess::Move& move) {
+    if (!is_legal(position, move)) {
+        return false;
+    }
+    auto child = position;
+    chess::StateInfo state;
+    chess::make_move(child, move, state);
+    return child.in_check(child.side_to_move()) &&
+           chess::generate_legal_moves(child).size == 0;
+}
+
+void assert_legal_pv(const chess::Position& root,
+                     const search::SearchResult& result) {
+    auto position = root;
+    for (const auto& move : result.principal_variation) {
+        assert(is_legal(position, move));
+        chess::StateInfo state;
+        chess::make_move(position, move, state);
+    }
+}
+
+search::SearchLimits depth_limit(int depth) {
+    search::SearchLimits limits;
+    limits.depth = depth;
+    return limits;
+}
+
+void play_move(chess::Position& position, chess::Square from,
+               chess::Square to) {
+    const auto moves = chess::generate_legal_moves(position);
+    for (std::uint16_t index = 0; index < moves.size; ++index) {
+        if (moves.moves[index].from != from || moves.moves[index].to != to) {
+            continue;
+        }
+        chess::StateInfo state;
+        chess::make_move(position, moves.moves[index], state);
+        return;
+    }
+    std::abort();
+}
+
+}  // namespace
+
+int main() {
+    const auto mate_in_one = position_from_fen(
+        "7k/8/6K1/6Q1/8/8/8/8 w - - 0 1");
+    const auto mate_one_result = search::search(mate_in_one, depth_limit(1));
+    assert(mate_one_result.depth == 1);
+    assert(mate_one_result.score >= eval::kMateScore - 2);
+    assert(is_checkmate_after(mate_in_one, mate_one_result.best_move));
+    assert_legal_pv(mate_in_one, mate_one_result);
+    assert(same_move(mate_one_result.principal_variation.front(),
+                     mate_one_result.best_move));
+
+    const auto forced_mate_in_two = position_from_fen(
+        "7k/4p3/6K1/8/8/8/8/4Q3 w - - 0 1");
+    const auto mate_two_result =
+        search::search(forced_mate_in_two, depth_limit(3));
+    assert(mate_two_result.depth == 3);
+    assert(mate_two_result.score >= eval::kMateScore - 4);
+    assert(mate_two_result.principal_variation.size() >= 3U);
+    assert_legal_pv(forced_mate_in_two, mate_two_result);
+    assert(same_move(mate_two_result.principal_variation.front(),
+                     mate_two_result.best_move));
+
+    const auto stalemate = position_from_fen(
+        "7k/5Q2/6K1/8/8/8/8/8 b - - 0 1");
+    const auto stalemate_result = search::search(stalemate, depth_limit(4));
+    assert(stalemate_result.score == 0);
+    assert(stalemate_result.depth == 0);
+    assert(stalemate_result.principal_variation.empty());
+
+    const auto checkmate = position_from_fen(
+        "7k/6Q1/6K1/8/8/8/8/8 b - - 0 1");
+    const auto checkmate_result = search::search(checkmate, depth_limit(4));
+    assert(checkmate_result.score <= -eval::kMateScore);
+    assert(checkmate_result.depth == 0);
+    assert(checkmate_result.principal_variation.empty());
+
+    const auto capture = position_from_fen(
+        "3q3k/8/8/8/8/8/8/3RK3 w - - 0 1");
+    const auto capture_result = search::search(capture, depth_limit(1));
+    assert(capture_result.best_move.from == chess::make_square(3, 0));
+    assert(capture_result.best_move.to == chess::make_square(3, 7));
+    assert(capture_result.best_move.flag == chess::MoveFlag::Capture);
+    assert_legal_pv(capture, capture_result);
+    assert(same_move(capture_result.principal_variation.front(),
+                     capture_result.best_move));
+
+    auto node_limited = depth_limit(8);
+    node_limited.nodes = 1;
+    const auto node_result = search::search(mate_in_one, node_limited);
+    assert(node_result.nodes <= 1U);
+    assert(is_legal(mate_in_one, node_result.best_move));
+
+    auto standalone_nodes = search::SearchLimits{};
+    standalone_nodes.nodes = 5000;
+    const auto standalone_node_result =
+        search::search(capture, standalone_nodes);
+    assert(standalone_node_result.depth >= 2);
+
+    auto time_limited = search::SearchLimits{};
+    time_limited.move_time = std::chrono::milliseconds(0);
+    const auto time_result = search::search(mate_in_one, time_limited);
+    assert(time_result.depth == 0);
+    assert(is_legal(mate_in_one, time_result.best_move));
+
+    auto repeated = chess::Position::startpos();
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        play_move(repeated, chess::make_square(6, 0),
+                  chess::make_square(5, 2));
+        play_move(repeated, chess::make_square(6, 7),
+                  chess::make_square(5, 5));
+        play_move(repeated, chess::make_square(5, 2),
+                  chess::make_square(6, 0));
+        play_move(repeated, chess::make_square(5, 5),
+                  chess::make_square(6, 7));
+    }
+    assert(chess::is_threefold_repetition(repeated));
+    const auto repeated_result = search::search(repeated, depth_limit(4));
+    assert(repeated_result.score == 0);
+    assert(repeated_result.depth == 0);
+    assert(repeated_result.principal_variation.empty());
+    assert(is_legal(repeated, repeated_result.best_move));
+}

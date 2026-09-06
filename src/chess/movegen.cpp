@@ -344,7 +344,7 @@ MoveList generate_legal_moves(const Position& position) {
 
     MoveList legal;
     for (std::uint16_t index = 0; index < pseudo.size; ++index) {
-        Position child = position;
+        Position child = position.copy_without_history();
         StateInfo state;
         make_move(child, pseudo.moves[index], state);
         if (!child.in_check(side)) {

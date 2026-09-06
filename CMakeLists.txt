@@ -3,9 +3,11 @@ cmake_minimum_required(VERSION 3.20)
 project(chess_engine VERSION 0.1.0 LANGUAGES CXX)
 
 add_library(chess_core STATIC
+    src/eval/classical_evaluator.cpp
     src/chess/fen.cpp
     src/chess/movegen.cpp
     src/chess/position.cpp
+    src/search/search.cpp
     src/chess/zobrist.cpp
 )
 
@@ -82,11 +84,42 @@ if(BUILD_TESTING)
 
     add_test(NAME chess_position_invariant COMMAND chess_position_invariant_test)
 
+    add_executable(chess_search_allocation_test
+        tests/chess/search_allocation_test.cpp
+    )
+    target_compile_features(chess_search_allocation_test PRIVATE cxx_std_20)
+    target_include_directories(chess_search_allocation_test PRIVATE include)
+    target_link_libraries(chess_search_allocation_test PRIVATE chess_core)
+
+    add_test(NAME chess_search_allocation COMMAND chess_search_allocation_test)
+
+    add_executable(chess_classical_evaluator_test
+        tests/eval/classical_evaluator_test.cpp
+    )
+    target_compile_features(chess_classical_evaluator_test PRIVATE cxx_std_20)
+    target_include_directories(chess_classical_evaluator_test PRIVATE include)
+    target_link_libraries(chess_classical_evaluator_test PRIVATE chess_core)
+
+    add_test(NAME chess_classical_evaluator
+             COMMAND chess_classical_evaluator_test)
+
+    add_executable(chess_search_test
+        tests/search/search_test.cpp
+    )
+    target_compile_features(chess_search_test PRIVATE cxx_std_20)
+    target_include_directories(chess_search_test PRIVATE include)
+    target_link_libraries(chess_search_test PRIVATE chess_core)
+
+    add_test(NAME chess_search COMMAND chess_search_test)
+
     set(chess_test_targets
         chess_bitboard_test
         chess_fen_test
         chess_perft_test
         chess_position_invariant_test
+        chess_search_allocation_test
+        chess_classical_evaluator_test
+        chess_search_test
     )
     foreach(chess_test_target IN LISTS chess_test_targets)
         if(MSVC)

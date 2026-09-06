@@ -82,6 +82,20 @@ Position Position::empty() {
     return position;
 }
 
+Position Position::copy_without_history() const {
+    auto copy = Position::empty();
+    copy.board_ = board_;
+    copy.pieces_ = pieces_;
+    copy.occupancy_ = occupancy_;
+    copy.side_to_move_ = side_to_move_;
+    copy.castling_rights_ = castling_rights_;
+    copy.en_passant_square_ = en_passant_square_;
+    copy.halfmove_clock_ = halfmove_clock_;
+    copy.fullmove_number_ = fullmove_number_;
+    copy.key_ = key_;
+    return copy;
+}
+
 Position Position::startpos() {
     constexpr auto start_fen =
         "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
@@ -196,6 +210,10 @@ void Position::rebuild_key() {
     key_ = compute_zobrist(*this);
 }
 
+void Position::reserve_history(std::size_t capacity) {
+    history_.reserve(capacity);
+}
+
 void Position::initialize_history() {
     history_.clear();
     history_.reserve(256);
@@ -301,7 +319,9 @@ void make_move(Position& position, Move move, StateInfo& state) {
     xor_en_passant_key(key, position.en_passant_square_);
     key ^= keys.side_to_move;
     position.key_ = key;
-    position.history_.push_back(position.key_);
+    if (!position.history_.empty()) {
+        position.history_.push_back(position.key_);
+    }
 }
 
 void unmake_move(Position& position, Move move, const StateInfo& state) {

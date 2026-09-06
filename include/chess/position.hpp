@@ -15,6 +15,7 @@ class Position {
 public:
     static Position empty();
     static Position startpos();
+    Position copy_without_history() const;
 
     Color side_to_move() const noexcept;
     Piece piece_at(Square square) const noexcept;
@@ -41,6 +42,7 @@ public:
     void set_halfmove_clock(std::uint16_t clock) noexcept;
     void set_fullmove_number(std::uint16_t number) noexcept;
     void rebuild_key();
+    void reserve_history(std::size_t capacity);
     void initialize_history();
 
 private:

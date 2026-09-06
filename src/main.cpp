@@ -34,9 +34,9 @@ int main() {
         } else if (command == "ucinewgame" || command == "stop" ||
                    starts_with(command, "setoption") ||
                    starts_with(command, "position")) {
-            // State management and search will be added in later milestones.
+            // UCI state management and search control are Phase 3 work.
         } else if (starts_with(command, "go")) {
-            // Placeholder until legal move generation and search exist.
+            // Placeholder until Phase 3 wires UCI state and search limits.
             std::cout << "bestmove 0000\n" << std::flush;
         }
     }
