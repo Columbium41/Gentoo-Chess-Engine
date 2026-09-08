@@ -1,0 +1,33 @@
+#pragma once
+
+#include <iosfwd>
+#include <string>
+#include <string_view>
+
+#include "chess/types.hpp"
+#include "search/search_limits.hpp"
+
+namespace uci {
+
+struct Options {
+    int hash = 16;
+    int threads = 1;
+    // Configuration only; NNUE loading belongs to the later NNUE phase.
+    std::string nnue_file;
+};
+
+// Parse a complete go command. Invalid input leaves limits unchanged.
+bool parse_go(std::string_view command, chess::Color side,
+              search::SearchLimits& limits, std::string& error);
+
+class UciController {
+public:
+    int run(std::istream& input, std::ostream& protocol,
+            std::ostream& diagnostics);
+    const Options& options() const noexcept { return options_; }
+
+private:
+    Options options_;
+};
+
+}  // namespace uci

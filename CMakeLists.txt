@@ -2,17 +2,21 @@ cmake_minimum_required(VERSION 3.20)
 
 project(chess_engine VERSION 0.1.0 LANGUAGES CXX)
 
+find_package(Threads REQUIRED)
+
 add_library(chess_core STATIC
     src/eval/classical_evaluator.cpp
     src/chess/fen.cpp
     src/chess/movegen.cpp
     src/chess/position.cpp
     src/search/search.cpp
+    src/uci/uci.cpp
     src/chess/zobrist.cpp
 )
 
 target_compile_features(chess_core PUBLIC cxx_std_20)
 target_include_directories(chess_core PUBLIC include)
+target_link_libraries(chess_core PUBLIC Threads::Threads)
 
 if(MSVC)
     target_compile_options(chess_core PRIVATE /W4 /permissive-)
@@ -112,6 +116,14 @@ if(BUILD_TESTING)
 
     add_test(NAME chess_search COMMAND chess_search_test)
 
+    add_executable(search_controller_test tests/search/search_controller_test.cpp)
+    target_link_libraries(search_controller_test PRIVATE chess_core)
+    add_test(NAME search_controller COMMAND search_controller_test)
+    set_tests_properties(search_controller PROPERTIES TIMEOUT 10)
+    add_executable(uci_options_test tests/uci_options_test.cpp)
+    target_link_libraries(uci_options_test PRIVATE chess_core)
+    add_test(NAME uci_options COMMAND uci_options_test)
+
     set(chess_test_targets
         chess_bitboard_test
         chess_fen_test
@@ -120,6 +132,8 @@ if(BUILD_TESTING)
         chess_search_allocation_test
         chess_classical_evaluator_test
         chess_search_test
+        search_controller_test
+        uci_options_test
     )
     foreach(chess_test_target IN LISTS chess_test_targets)
         if(MSVC)
@@ -136,4 +150,9 @@ if(BUILD_TESTING)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/uci_smoke.sh"
             "$<TARGET_FILE:chess_engine>"
     )
+    add_test(NAME uci_stop COMMAND /bin/sh
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/uci_stop_test.sh"
+        "$<TARGET_FILE:chess_engine>")
+    set_tests_properties(uci_stop PROPERTIES TIMEOUT 60)
+    set_tests_properties(uci_smoke PROPERTIES TIMEOUT 30)
 endif()

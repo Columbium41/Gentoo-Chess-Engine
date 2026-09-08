@@ -41,6 +41,10 @@ struct SearchContext {
         if (stopped) {
             return true;
         }
+        if (limits.stop && limits.stop->load(std::memory_order_relaxed)) {
+            stopped = true;
+            return true;
+        }
         if (limits.nodes && nodes >= *limits.nodes) {
             stopped = true;
             return true;
@@ -314,10 +318,13 @@ int maximum_depth(const SearchLimits& limits) {
                : 1;
 }
 
-}  // namespace
-
-SearchResult search(chess::Position position, const SearchLimits& limits) {
-    SearchResult result;
+void run_search(chess::Position& position, const SearchLimits& limits,
+                SearchResult& result) {
+    result.best_move = {};
+    result.score = 0;
+    result.depth = 0;
+    result.nodes = 0;
+    result.principal_variation.clear();
     SearchContext context(limits);
     position.reserve_history(
         position.history().size() + static_cast<std::size_t>(kMaxPly));
@@ -327,18 +334,18 @@ SearchResult search(chess::Position position, const SearchLimits& limits) {
                            ? -eval::kMateScore
                            : 0;
         result.nodes = context.nodes;
-        return result;
+        return;
     }
 
     result.best_move = root_moves.moves[0];
     if (chess::is_threefold_repetition(position)) {
         result.score = 0;
         result.nodes = context.nodes;
-        return result;
+        return;
     }
     if (context.limit_reached()) {
         result.nodes = context.nodes;
-        return result;
+        return;
     }
     PrincipalVariation best_pv{};
     int best_pv_length = 0;
@@ -366,13 +373,93 @@ SearchResult search(chess::Position position, const SearchLimits& limits) {
 
     result.score = best_score;
     result.nodes = context.nodes;
-    result.principal_variation.reserve(
-        static_cast<std::size_t>(best_pv_length));
+    if (result.principal_variation.capacity() <
+        static_cast<std::size_t>(best_pv_length)) {
+        result.principal_variation.reserve(
+            static_cast<std::size_t>(best_pv_length));
+    }
     for (int index = 0; index < best_pv_length; ++index) {
         result.principal_variation.push_back(
             best_pv[static_cast<std::size_t>(index)]);
     }
+}
+
+}  // namespace
+
+SearchStorage::SearchStorage() {
+    position_.reserve_history(static_cast<std::size_t>(kMaxPly));
+    result_.principal_variation.reserve(static_cast<std::size_t>(kMaxPly));
+}
+
+void SearchStorage::set_position(const chess::Position& position) {
+    position_.reserve_history(position.history().size() +
+                              static_cast<std::size_t>(kMaxPly));
+    position_ = position;
+}
+
+const SearchResult& SearchStorage::result() const noexcept {
+    return result_;
+}
+
+SearchResult search(chess::Position position, const SearchLimits& limits) {
+    SearchResult result;
+    run_search(position, limits, result);
     return result;
+}
+
+void search(SearchStorage& storage, const SearchLimits& limits) {
+    run_search(storage.position_, limits, storage.result_);
+}
+
+SearchController::SearchController(
+    std::function<void(const SearchResult&)> completion)
+    : completion_(std::move(completion)) {}
+
+SearchController::~SearchController() {
+    request_stop();
+    wait();
+}
+
+void SearchController::start(chess::Position position, SearchLimits limits) {
+    request_stop();
+    wait();
+    storage_.set_position(position);
+    stop_.store(false, std::memory_order_relaxed);
+    limits.stop = &stop_;
+    searching_.store(true);
+    try {
+        worker_ = std::jthread([this, limits] {
+            search(storage_, limits);
+            if (limits.infinite && !limits.depth && !limits.nodes &&
+                !limits.move_time) {
+                // Internal completion (draw, terminal root, or depth ceiling)
+                // does not end an unbounded UCI infinite search.
+                stop_.wait(false, std::memory_order_relaxed);
+            }
+            if (completion_) {
+                completion_(storage_.result());
+            }
+            searching_.store(false);
+        });
+    } catch (...) {
+        searching_.store(false);
+        throw;
+    }
+}
+
+void SearchController::request_stop() {
+    stop_.store(true, std::memory_order_relaxed);
+    stop_.notify_all();
+}
+
+void SearchController::wait() {
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+}
+
+bool SearchController::searching() const {
+    return searching_.load();
 }
 
 }  // namespace search

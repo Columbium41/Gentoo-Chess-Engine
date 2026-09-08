@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
+#include <thread>
 #include <vector>
 
 #include "chess/move.hpp"
@@ -21,5 +23,43 @@ struct SearchResult {
 };
 
 SearchResult search(chess::Position position, const SearchLimits& limits);
+
+class SearchStorage {
+public:
+    SearchStorage();
+
+    void set_position(const chess::Position& position);
+    const SearchResult& result() const noexcept;
+
+private:
+    chess::Position position_;
+    SearchResult result_;
+
+    friend void search(SearchStorage& storage, const SearchLimits& limits);
+};
+
+void search(SearchStorage& storage, const SearchLimits& limits);
+
+// Lifecycle methods are called by one owning thread. searching() is safe to
+// poll from other threads; completion runs on the worker before it becomes idle.
+// Completion must not throw or call lifecycle methods on this controller.
+class SearchController {
+public:
+    explicit SearchController(
+        std::function<void(const SearchResult&)> completion = {});
+    ~SearchController();
+
+    void start(chess::Position position, SearchLimits limits);
+    void request_stop();
+    void wait();
+    bool searching() const;
+
+private:
+    SearchStorage storage_;
+    std::function<void(const SearchResult&)> completion_;
+    std::atomic<bool> stop_{false};
+    std::atomic<bool> searching_{false};
+    std::jthread worker_;
+};
 
 }  // namespace search
