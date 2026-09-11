@@ -1,0 +1,5 @@
+# FEN fields, best-move operation, fixed depth, and exact score in centipawns.
+3q3k/8/8/8/8/8/8/3RK3 w - - bm d1d8; id "capture the hanging queen"; depth 4; score 608;
+7k/4p3/6K1/8/8/8/8/4Q3 w - - bm e1e7; id "force mate in two"; depth 3; score 29997;
+r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - bm c1e3; id "win the pinned knight"; depth 3; score 22;
+r1bq1rk1/pp3ppp/2n1pn2/3p4/3P4/2PBPN2/PP3PPP/R1BQ1RK1 w - - bm f3g5; id "aspiration-window swing"; depth 3; score 143;

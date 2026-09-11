@@ -15,6 +15,13 @@ Makefile
 # Local planning notes
 /plans/
 
+# Generated Phase 4 benchmark and match results
+/tools/*-results.tsv
+/training/match-results.json
+/training/match-results.pgn
+/training/__pycache__/
+*.py[cod]
+
 # OS/editor files
 .DS_Store
 *.swp

@@ -9,7 +9,9 @@ add_library(chess_core STATIC
     src/chess/fen.cpp
     src/chess/movegen.cpp
     src/chess/position.cpp
+    src/search/move_ordering.cpp
     src/search/search.cpp
+    src/search/transposition_table.cpp
     src/uci/uci.cpp
     src/chess/zobrist.cpp
 )
@@ -116,6 +118,31 @@ if(BUILD_TESTING)
 
     add_test(NAME chess_search COMMAND chess_search_test)
 
+    add_executable(pruning_regression_test
+        tests/search/pruning_regression_test.cpp
+    )
+    target_compile_features(pruning_regression_test PRIVATE cxx_std_20)
+    target_include_directories(pruning_regression_test PRIVATE include)
+    target_compile_definitions(pruning_regression_test PRIVATE
+        TACTICAL_POSITIONS_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/search/tactical_positions.epd"
+    )
+    target_link_libraries(pruning_regression_test PRIVATE chess_core)
+
+    add_test(NAME pruning_regression COMMAND pruning_regression_test)
+
+    add_executable(transposition_table_test
+        tests/search/transposition_table_test.cpp
+    )
+    target_compile_features(transposition_table_test PRIVATE cxx_std_20)
+    target_include_directories(transposition_table_test PRIVATE include)
+    target_link_libraries(transposition_table_test PRIVATE chess_core)
+
+    add_test(NAME transposition_table COMMAND transposition_table_test)
+
+    add_executable(move_ordering_test tests/search/move_ordering_test.cpp)
+    target_link_libraries(move_ordering_test PRIVATE chess_core)
+    add_test(NAME move_ordering COMMAND move_ordering_test)
+
     add_executable(search_controller_test tests/search/search_controller_test.cpp)
     target_link_libraries(search_controller_test PRIVATE chess_core)
     add_test(NAME search_controller COMMAND search_controller_test)
@@ -132,6 +159,9 @@ if(BUILD_TESTING)
         chess_search_allocation_test
         chess_classical_evaluator_test
         chess_search_test
+        pruning_regression_test
+        transposition_table_test
+        move_ordering_test
         search_controller_test
         uci_options_test
     )

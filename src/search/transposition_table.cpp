@@ -1,0 +1,89 @@
+#include "search/transposition_table.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <limits>
+
+namespace search {
+
+void TranspositionTable::resize_megabytes(std::size_t megabytes) {
+    constexpr std::size_t bytes_per_megabyte = 1024U * 1024U;
+    if (megabytes == 0U) {
+        buckets_.clear();
+        bucket_mask_ = 0;
+        generation_ = 1;
+        return;
+    }
+
+    const auto max_size = std::numeric_limits<std::size_t>::max();
+    const auto bytes = megabytes > max_size / bytes_per_megabyte
+                           ? max_size
+                           : megabytes * bytes_per_megabyte;
+    const auto available_buckets = std::max<std::size_t>(1U,
+                                                         bytes / sizeof(Bucket));
+    const auto bucket_count = std::bit_floor(available_buckets);
+    buckets_.assign(bucket_count, Bucket{});
+    bucket_mask_ = bucket_count - 1U;
+    generation_ = 1;
+}
+
+void TranspositionTable::clear() {
+    ++generation_;
+    if (generation_ != 0U) {
+        return;
+    }
+    for (auto& bucket : buckets_) {
+        for (auto& entry : bucket) {
+            entry.generation = 0;
+        }
+    }
+    generation_ = 1;
+}
+
+std::optional<TTEntry> TranspositionTable::probe(std::uint64_t key) const {
+    if (buckets_.empty()) {
+        return std::nullopt;
+    }
+    const auto& bucket = buckets_[static_cast<std::size_t>(key) & bucket_mask_];
+    for (const auto& entry : bucket) {
+        if (entry.generation == generation_ && entry.key == key) {
+            return entry;
+        }
+    }
+    return std::nullopt;
+}
+
+void TranspositionTable::store(const TTEntry& entry) {
+    if (buckets_.empty()) {
+        return;
+    }
+
+    auto candidate = entry;
+    candidate.generation = generation_;
+    auto& bucket = buckets_[static_cast<std::size_t>(entry.key) & bucket_mask_];
+    TTEntry* replacement = &bucket.front();
+
+    for (auto& current : bucket) {
+        if (current.generation != generation_) {
+            current = candidate;
+            return;
+        }
+        if (current.key == candidate.key) {
+            if (candidate.depth > current.depth ||
+                (candidate.depth == current.depth &&
+                 candidate.bound == Bound::Exact)) {
+                current = candidate;
+            }
+            return;
+        }
+        if (current.depth < replacement->depth ||
+            (current.depth == replacement->depth &&
+             current.bound != Bound::Exact &&
+             replacement->bound == Bound::Exact)) {
+            replacement = &current;
+        }
+    }
+    *replacement = candidate;
+}
+
+}  // namespace search

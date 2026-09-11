@@ -9,16 +9,21 @@
 #include "chess/position.hpp"
 #include "eval/evaluator.hpp"
 #include "search/search_limits.hpp"
+#include "search/transposition_table.hpp"
 
 namespace search {
-
-using Score = eval::Score;
 
 struct SearchResult {
     chess::Move best_move{};
     Score score = 0;
     int depth = 0;
     std::uint64_t nodes = 0;
+    std::uint32_t pvs_researches = 0;
+    std::uint32_t aspiration_researches = 0;
+    std::uint32_t null_move_cutoffs = 0;
+    std::uint32_t lmr_reductions = 0;
+    std::uint32_t futility_prunes = 0;
+    std::uint32_t razor_prunes = 0;
     std::vector<chess::Move> principal_variation;
 };
 
@@ -34,6 +39,7 @@ public:
 private:
     chess::Position position_;
     SearchResult result_;
+    TranspositionTable transposition_table_;
 
     friend void search(SearchStorage& storage, const SearchLimits& limits);
 };

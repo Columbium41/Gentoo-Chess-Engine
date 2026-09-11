@@ -1,0 +1,6 @@
+# Fixed Phase 4 benchmark. Each record uses standard EPD/FEN fields plus a
+# depth so runs compare the same search work across engine revisions.
+rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1; id "opening-startpos"; depth 4;
+r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 0 1; id "middlegame-development"; depth 4;
+3q3k/8/8/8/8/8/8/3RK3 w - - 0 1; id "tactical-hanging-queen"; depth 4;
+8/8/3k4/8/8/3K4/4P3/8 w - - 0 1; id "pawn-endgame"; depth 5;
