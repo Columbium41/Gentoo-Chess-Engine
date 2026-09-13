@@ -12,6 +12,7 @@ struct MoveList {
     std::uint16_t size = 0;
 };
 
+MoveList generate_legal_moves(Position& position);
 MoveList generate_legal_moves(const Position& position);
 bool is_square_attacked(const Position& position, Square square, Color by_color);
 

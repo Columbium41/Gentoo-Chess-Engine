@@ -48,6 +48,41 @@ chess::Move move(chess::Square from, chess::Square to) {
     return chess::Move{from, to, chess::PieceType::None, chess::MoveFlag::Quiet};
 }
 
+bool same_move(const chess::Move& lhs, const chess::Move& rhs) {
+    return lhs.from == rhs.from && lhs.to == rhs.to &&
+           lhs.promotion == rhs.promotion && lhs.flag == rhs.flag;
+}
+
+void assert_mutable_generation_restores_position() {
+    auto position = chess::Position::startpos();
+    const chess::Move e2e4{
+        chess::make_square(4, 1), chess::make_square(4, 3),
+        chess::PieceType::None, chess::MoveFlag::Quiet};
+    chess::StateInfo state;
+    chess::make_move(position, e2e4, state);
+
+    const auto original_fen = position.fen();
+    const auto original_key = position.key();
+    const auto original_history = position.history();
+
+    using MutableGenerator = chess::MoveList (*)(chess::Position&);
+    const auto mutable_generator =
+        static_cast<MutableGenerator>(&chess::generate_legal_moves);
+    const auto mutable_moves = mutable_generator(position);
+
+    const auto& const_position = static_cast<const chess::Position&>(position);
+    const auto const_moves = chess::generate_legal_moves(const_position);
+    assert(mutable_moves.size == const_moves.size);
+    for (std::uint16_t index = 0; index < mutable_moves.size; ++index) {
+        assert(same_move(mutable_moves.moves[index],
+                         const_moves.moves[index]));
+    }
+
+    assert(position.fen() == original_fen);
+    assert(position.key() == original_key);
+    assert(position.history() == original_history);
+}
+
 }  // namespace
 
 int main() {
@@ -55,6 +90,7 @@ int main() {
         "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1");
     assert_round_trip("8/8/8/3pP3/8/8/8/4K2k w - d6 0 1");
     assert_round_trip("8/P6k/8/8/8/8/6K1/8 w - - 0 1");
+    assert_mutable_generation_restores_position();
 
     auto start = chess::Position::startpos();
     auto same_board_different_counters = start;

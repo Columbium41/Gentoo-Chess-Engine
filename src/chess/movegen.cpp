@@ -223,6 +223,44 @@ void add_castling_moves(const Position& position, MoveList& list, Color side) {
     }
 }
 
+MoveList generate_pseudo_legal_moves(const Position& position) {
+    MoveList pseudo;
+    const auto side = position.side_to_move();
+
+    for (Square square = 0; square < 64U; ++square) {
+        const auto piece = position.piece_at(square);
+        if (piece == Piece::Empty || piece_color(piece) != side) {
+            continue;
+        }
+
+        switch (piece_type(piece)) {
+        case PieceType::Pawn:
+            add_pawn_moves(position, pseudo, square, side);
+            break;
+        case PieceType::Knight:
+            add_leaper_moves(position, pseudo, square, side, knight_offsets);
+            break;
+        case PieceType::Bishop:
+            add_sliding_moves(position, pseudo, square, side, bishop_directions);
+            break;
+        case PieceType::Rook:
+            add_sliding_moves(position, pseudo, square, side, rook_directions);
+            break;
+        case PieceType::Queen:
+            add_sliding_moves(position, pseudo, square, side, bishop_directions);
+            add_sliding_moves(position, pseudo, square, side, rook_directions);
+            break;
+        case PieceType::King:
+            add_leaper_moves(position, pseudo, square, side, king_offsets);
+            break;
+        case PieceType::None:
+            break;
+        }
+    }
+    add_castling_moves(position, pseudo, side);
+    return pseudo;
+}
+
 }  // namespace
 
 bool is_square_attacked(const Position& position, Square square, Color by_color) {
@@ -306,52 +344,27 @@ bool Position::in_check(Color color) const {
     return true;
 }
 
-MoveList generate_legal_moves(const Position& position) {
-    MoveList pseudo;
+MoveList generate_legal_moves(Position& position) {
+    const auto pseudo = generate_pseudo_legal_moves(position);
     const auto side = position.side_to_move();
-
-    for (Square square = 0; square < 64U; ++square) {
-        const auto piece = position.piece_at(square);
-        if (piece == Piece::Empty || piece_color(piece) != side) {
-            continue;
-        }
-
-        switch (piece_type(piece)) {
-        case PieceType::Pawn:
-            add_pawn_moves(position, pseudo, square, side);
-            break;
-        case PieceType::Knight:
-            add_leaper_moves(position, pseudo, square, side, knight_offsets);
-            break;
-        case PieceType::Bishop:
-            add_sliding_moves(position, pseudo, square, side, bishop_directions);
-            break;
-        case PieceType::Rook:
-            add_sliding_moves(position, pseudo, square, side, rook_directions);
-            break;
-        case PieceType::Queen:
-            add_sliding_moves(position, pseudo, square, side, bishop_directions);
-            add_sliding_moves(position, pseudo, square, side, rook_directions);
-            break;
-        case PieceType::King:
-            add_leaper_moves(position, pseudo, square, side, king_offsets);
-            break;
-        case PieceType::None:
-            break;
-        }
-    }
-    add_castling_moves(position, pseudo, side);
 
     MoveList legal;
     for (std::uint16_t index = 0; index < pseudo.size; ++index) {
-        Position child = position.copy_without_history();
+        const auto move = pseudo.moves[index];
         StateInfo state;
-        make_move(child, pseudo.moves[index], state);
-        if (!child.in_check(side)) {
-            push_move(legal, pseudo.moves[index]);
+        make_move(position, move, state);
+        const auto legal_move = !position.in_check(side);
+        unmake_move(position, move, state);
+        if (legal_move) {
+            push_move(legal, move);
         }
     }
     return legal;
+}
+
+MoveList generate_legal_moves(const Position& position) {
+    auto copy = position.copy_without_history();
+    return generate_legal_moves(copy);
 }
 
 }  // namespace chess
