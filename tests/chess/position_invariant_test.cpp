@@ -83,6 +83,82 @@ void assert_mutable_generation_restores_position() {
     assert(position.history() == original_history);
 }
 
+void assert_attack_detection() {
+    auto position = chess::Position::empty();
+
+    const auto d4 = chess::make_square(3, 3);
+    position.set_piece(d4, chess::Piece::WhitePawn);
+    assert(chess::is_square_attacked(
+        position, chess::make_square(2, 4), chess::Color::White));
+    assert(chess::is_square_attacked(
+        position, chess::make_square(4, 4), chess::Color::White));
+    assert(!chess::is_square_attacked(
+        position, chess::make_square(2, 2), chess::Color::White));
+
+    position.set_piece(d4, chess::Piece::BlackPawn);
+    assert(chess::is_square_attacked(
+        position, chess::make_square(2, 2), chess::Color::Black));
+    assert(chess::is_square_attacked(
+        position, chess::make_square(4, 2), chess::Color::Black));
+    assert(!chess::is_square_attacked(
+        position, chess::make_square(2, 4), chess::Color::Black));
+
+    position = chess::Position::empty();
+    position.set_piece(chess::make_square(1, 0), chess::Piece::WhiteKnight);
+    assert(chess::is_square_attacked(
+        position, chess::make_square(0, 2), chess::Color::White));
+    assert(chess::is_square_attacked(
+        position, chess::make_square(2, 2), chess::Color::White));
+    assert(!chess::is_square_attacked(
+        position, chess::make_square(3, 3), chess::Color::White));
+
+    position.set_piece(chess::make_square(7, 7), chess::Piece::BlackKing);
+    assert(chess::is_square_attacked(
+        position, chess::make_square(6, 6), chess::Color::Black));
+    assert(chess::is_square_attacked(
+        position, chess::make_square(7, 6), chess::Color::Black));
+    assert(!chess::is_square_attacked(
+        position, chess::make_square(5, 5), chess::Color::Black));
+
+    position = chess::Position::empty();
+    position.set_piece(chess::make_square(0, 3), chess::Piece::WhiteRook);
+    assert(chess::is_square_attacked(
+        position, chess::make_square(7, 3), chess::Color::White));
+    assert(chess::is_square_attacked(
+        position, chess::make_square(0, 7), chess::Color::White));
+    assert(!chess::is_square_attacked(
+        position, chess::make_square(7, 7), chess::Color::White));
+
+    position.set_piece(chess::make_square(4, 3), chess::Piece::BlackPawn);
+    assert(!chess::is_square_attacked(
+        position, chess::make_square(7, 3), chess::Color::White));
+    position.clear_square(chess::make_square(4, 3));
+
+    position.set_piece(chess::make_square(2, 2), chess::Piece::WhiteBishop);
+    assert(chess::is_square_attacked(
+        position, chess::make_square(7, 7), chess::Color::White));
+    position.set_piece(chess::make_square(5, 5), chess::Piece::BlackPawn);
+    assert(!chess::is_square_attacked(
+        position, chess::make_square(7, 7), chess::Color::White));
+    position.clear_square(chess::make_square(5, 5));
+
+    position = chess::Position::empty();
+    position.set_piece(chess::make_square(0, 0), chess::Piece::WhiteQueen);
+    assert(chess::is_square_attacked(
+        position, chess::make_square(7, 0), chess::Color::White));
+    assert(chess::is_square_attacked(
+        position, chess::make_square(7, 7), chess::Color::White));
+
+    position = chess::Position::empty();
+    position.set_piece(chess::make_square(4, 0), chess::Piece::WhiteKing);
+    position.set_piece(chess::make_square(4, 7), chess::Piece::BlackRook);
+    assert(position.in_check(chess::Color::White));
+    position.set_piece(chess::make_square(4, 3), chess::Piece::WhitePawn);
+    assert(!position.in_check(chess::Color::White));
+    position.clear_square(chess::make_square(4, 0));
+    assert(position.in_check(chess::Color::White));
+}
+
 }  // namespace
 
 int main() {
@@ -91,6 +167,7 @@ int main() {
     assert_round_trip("8/8/8/3pP3/8/8/8/4K2k w - d6 0 1");
     assert_round_trip("8/P6k/8/8/8/8/6K1/8 w - - 0 1");
     assert_mutable_generation_restores_position();
+    assert_attack_detection();
 
     auto start = chess::Position::startpos();
     auto same_board_different_counters = start;

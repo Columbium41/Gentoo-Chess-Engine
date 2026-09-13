@@ -1,7 +1,9 @@
 #include "chess/movegen.hpp"
 
 #include <array>
+#include <bit>
 #include <cassert>
+#include <cstddef>
 #include <cstdlib>
 #include <utility>
 
@@ -29,6 +31,33 @@ constexpr std::array<std::pair<int, int>, 4> rook_directions{{
     {1, 0}, {0, -1}, {-1, 0}, {0, 1},
 }};
 
+enum class RayDirection : std::size_t {
+    North,
+    South,
+    East,
+    West,
+    NorthEast,
+    SouthEast,
+    SouthWest,
+    NorthWest,
+};
+
+constexpr std::array<std::pair<int, int>, 8> ray_offsets{{
+    {0, 1}, {0, -1}, {1, 0}, {-1, 0},
+    {1, 1}, {1, -1}, {-1, -1}, {-1, 1},
+}};
+
+constexpr std::array<bool, 8> ray_increases_square{{
+    true, false, true, false, true, false, false, true,
+}};
+
+struct AttackTables {
+    std::array<std::array<Bitboard, 64>, 2> pawn_attackers{};
+    std::array<Bitboard, 64> knight_attackers{};
+    std::array<Bitboard, 64> king_attackers{};
+    std::array<std::array<Bitboard, 8>, 64> rays{};
+};
+
 bool on_board(int file, int rank) {
     return file >= 0 && file < 8 && rank >= 0 && rank < 8;
 }
@@ -37,6 +66,67 @@ Square make_square(int file, int rank) {
     assert(on_board(file, rank));
     return chess::make_square(static_cast<std::uint8_t>(file),
                               static_cast<std::uint8_t>(rank));
+}
+
+AttackTables make_attack_tables() {
+    AttackTables tables;
+    for (Square square = 0; square < 64U; ++square) {
+        const auto target_file = static_cast<int>(file_of(square));
+        const auto target_rank = static_cast<int>(rank_of(square));
+
+        for (const auto color : {Color::White, Color::Black}) {
+            const auto pawn_direction = color == Color::White ? 1 : -1;
+            const auto pawn_rank = target_rank - pawn_direction;
+            for (const auto file_delta : {-1, 1}) {
+                const auto pawn_file = target_file + file_delta;
+                if (on_board(pawn_file, pawn_rank)) {
+                    tables.pawn_attackers[color_index(color)][square] |=
+                        square_bit(make_square(pawn_file, pawn_rank));
+                }
+            }
+        }
+
+        for (const auto [file_delta, rank_delta] : knight_offsets) {
+            const auto file = target_file + file_delta;
+            const auto rank = target_rank + rank_delta;
+            if (on_board(file, rank)) {
+                tables.knight_attackers[square] |=
+                    square_bit(make_square(file, rank));
+            }
+        }
+
+        for (const auto [file_delta, rank_delta] : king_offsets) {
+            const auto file = target_file + file_delta;
+            const auto rank = target_rank + rank_delta;
+            if (on_board(file, rank)) {
+                tables.king_attackers[square] |=
+                    square_bit(make_square(file, rank));
+            }
+        }
+
+        for (std::size_t direction = 0; direction < ray_offsets.size();
+             ++direction) {
+            int file = target_file + ray_offsets[direction].first;
+            int rank = target_rank + ray_offsets[direction].second;
+            while (on_board(file, rank)) {
+                tables.rays[square][direction] |=
+                    square_bit(make_square(file, rank));
+                file += ray_offsets[direction].first;
+                rank += ray_offsets[direction].second;
+            }
+        }
+    }
+    return tables;
+}
+
+const AttackTables attack_tables = make_attack_tables();
+
+Square nearest_blocker(Bitboard blockers, RayDirection direction) {
+    assert(blockers != 0);
+    const auto index = ray_increases_square[static_cast<std::size_t>(direction)]
+                           ? std::countr_zero(blockers)
+                           : 63 - std::countl_zero(blockers);
+    return static_cast<Square>(index);
 }
 
 void push_move(MoveList& list, Move move) {
@@ -264,84 +354,58 @@ MoveList generate_pseudo_legal_moves(const Position& position) {
 }  // namespace
 
 bool is_square_attacked(const Position& position, Square square, Color by_color) {
-    const auto target_file = static_cast<int>(file_of(square));
-    const auto target_rank = static_cast<int>(rank_of(square));
+    assert(square < 64U);
 
-    const auto pawn = make_piece(by_color, PieceType::Pawn);
-    const auto pawn_direction = by_color == Color::White ? 1 : -1;
-    const auto pawn_rank = target_rank - pawn_direction;
-    for (const auto file_delta : {-1, 1}) {
-        const auto pawn_file = target_file + file_delta;
-        if (on_board(pawn_file, pawn_rank) &&
-            position.piece_at(make_square(pawn_file, pawn_rank)) == pawn) {
+    if ((attack_tables.pawn_attackers[color_index(by_color)][square] &
+         position.pieces(by_color, PieceType::Pawn)) != 0) {
+        return true;
+    }
+    if ((attack_tables.knight_attackers[square] &
+         position.pieces(by_color, PieceType::Knight)) != 0) {
+        return true;
+    }
+    if ((attack_tables.king_attackers[square] &
+         position.pieces(by_color, PieceType::King)) != 0) {
+        return true;
+    }
+
+    const auto diagonal_sliders =
+        position.pieces(by_color, PieceType::Bishop) |
+        position.pieces(by_color, PieceType::Queen);
+    const auto orthogonal_sliders =
+        position.pieces(by_color, PieceType::Rook) |
+        position.pieces(by_color, PieceType::Queen);
+    const auto occupied = position.occupancy();
+
+    for (std::size_t direction = 0; direction < 4U; ++direction) {
+        const auto ray_direction = static_cast<RayDirection>(direction);
+        const auto blockers = occupied & attack_tables.rays[square][direction];
+        if (blockers != 0 &&
+            (orthogonal_sliders &
+             square_bit(nearest_blocker(blockers, ray_direction))) != 0) {
             return true;
         }
     }
-
-    const auto knight = make_piece(by_color, PieceType::Knight);
-    for (const auto [file_delta, rank_delta] : knight_offsets) {
-        const auto file = target_file + file_delta;
-        const auto rank = target_rank + rank_delta;
-        if (on_board(file, rank) && position.piece_at(make_square(file, rank)) ==
-                                      knight) {
+    for (std::size_t direction = 4; direction < 8U; ++direction) {
+        const auto ray_direction = static_cast<RayDirection>(direction);
+        const auto blockers = occupied & attack_tables.rays[square][direction];
+        if (blockers != 0 &&
+            (diagonal_sliders &
+             square_bit(nearest_blocker(blockers, ray_direction))) != 0) {
             return true;
-        }
-    }
-
-    const auto king = make_piece(by_color, PieceType::King);
-    for (const auto [file_delta, rank_delta] : king_offsets) {
-        const auto file = target_file + file_delta;
-        const auto rank = target_rank + rank_delta;
-        if (on_board(file, rank) && position.piece_at(make_square(file, rank)) ==
-                                      king) {
-            return true;
-        }
-    }
-
-    const auto bishop = make_piece(by_color, PieceType::Bishop);
-    const auto rook = make_piece(by_color, PieceType::Rook);
-    const auto queen = make_piece(by_color, PieceType::Queen);
-    for (const auto [file_delta, rank_delta] : bishop_directions) {
-        int file = target_file + file_delta;
-        int rank = target_rank + rank_delta;
-        while (on_board(file, rank)) {
-            const auto piece = position.piece_at(make_square(file, rank));
-            if (piece != Piece::Empty) {
-                if (piece == bishop || piece == queen) {
-                    return true;
-                }
-                break;
-            }
-            file += file_delta;
-            rank += rank_delta;
-        }
-    }
-    for (const auto [file_delta, rank_delta] : rook_directions) {
-        int file = target_file + file_delta;
-        int rank = target_rank + rank_delta;
-        while (on_board(file, rank)) {
-            const auto piece = position.piece_at(make_square(file, rank));
-            if (piece != Piece::Empty) {
-                if (piece == rook || piece == queen) {
-                    return true;
-                }
-                break;
-            }
-            file += file_delta;
-            rank += rank_delta;
         }
     }
     return false;
 }
 
 bool Position::in_check(Color color) const {
-    const auto king = make_piece(color, PieceType::King);
-    for (Square square = 0; square < 64U; ++square) {
-        if (piece_at(square) == king) {
-            return is_square_attacked(*this, square, opposite(color));
-        }
+    const auto kings = pieces(color, PieceType::King);
+    if (kings == 0) {
+        return true;
     }
-    return true;
+    const auto king_square =
+        static_cast<Square>(std::countr_zero(kings));
+    return is_square_attacked(*this, king_square, opposite(color));
 }
 
 MoveList generate_legal_moves(Position& position) {
