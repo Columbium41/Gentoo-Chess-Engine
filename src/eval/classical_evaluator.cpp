@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <optional>
 
@@ -61,45 +63,102 @@ Score piece_square_bonus(chess::PieceType type, chess::Square square,
     return 0;
 }
 
-bool is_insufficient_material(const chess::Position& position) {
-    int minor_count = 0;
-    std::array<int, 2> bishop_counts{};
-    bool bishops_only = true;
-    int bishop_color = -1;
+using PieceSquareTables =
+    std::array<std::array<std::array<Score, 64>, 7>, 2>;
 
-    for (chess::Square square = 0; square < 64U; ++square) {
-        const auto piece = position.piece_at(square);
-        if (piece == chess::Piece::Empty) {
-            continue;
-        }
-
-        const auto type = chess::piece_type(piece);
-        if (type == chess::PieceType::Pawn ||
-            type == chess::PieceType::Rook ||
-            type == chess::PieceType::Queen) {
-            return false;
-        }
-        if (type == chess::PieceType::Knight) {
-            ++minor_count;
-            bishops_only = false;
-        } else if (type == chess::PieceType::Bishop) {
-            ++minor_count;
-            ++bishop_counts[chess::color_index(chess::piece_color(piece))];
-            const auto current_color =
-                (static_cast<int>(chess::file_of(square)) +
-                 static_cast<int>(chess::rank_of(square))) &
-                1;
-            if (bishop_color == -1) {
-                bishop_color = current_color;
-            } else if (bishop_color != current_color) {
-                bishops_only = false;
+PieceSquareTables make_piece_square_tables() {
+    PieceSquareTables tables{};
+    for (const auto color : {chess::Color::White, chess::Color::Black}) {
+        for (const auto type : {chess::PieceType::Pawn,
+                                chess::PieceType::Knight,
+                                chess::PieceType::Bishop,
+                                chess::PieceType::Rook,
+                                chess::PieceType::Queen,
+                                chess::PieceType::King}) {
+            for (chess::Square square = 0; square < 64U; ++square) {
+                tables[chess::color_index(color)]
+                      [static_cast<std::size_t>(type)][square] =
+                    piece_square_bonus(type, square, color);
             }
         }
     }
+    return tables;
+}
 
-    return minor_count <= 1 ||
-           (minor_count == 2 && bishops_only && bishop_color != -1 &&
-            bishop_counts[0] == 1 && bishop_counts[1] == 1);
+const PieceSquareTables piece_square_tables = make_piece_square_tables();
+
+struct PawnMasks {
+    std::array<chess::Bitboard, 8> files{};
+    std::array<chess::Bitboard, 8> adjacent_files{};
+    std::array<std::array<chess::Bitboard, 8>, 2> forward_ranks{};
+};
+
+PawnMasks make_pawn_masks() {
+    PawnMasks masks;
+    for (chess::Square square = 0; square < 64U; ++square) {
+        const auto file = chess::file_of(square);
+        const auto rank = chess::rank_of(square);
+        masks.files[file] |= chess::square_bit(square);
+        if (file > 0U) {
+            masks.adjacent_files[file] |=
+                chess::square_bit(chess::make_square(file - 1U, rank));
+        }
+        if (file < 7U) {
+            masks.adjacent_files[file] |=
+                chess::square_bit(chess::make_square(file + 1U, rank));
+        }
+        for (std::uint8_t pawn_rank = 0; pawn_rank < 8U; ++pawn_rank) {
+            if (rank > pawn_rank) {
+                masks.forward_ranks[chess::color_index(chess::Color::White)]
+                                   [pawn_rank] |= chess::square_bit(square);
+            }
+            if (rank < pawn_rank) {
+                masks.forward_ranks[chess::color_index(chess::Color::Black)]
+                                   [pawn_rank] |= chess::square_bit(square);
+            }
+        }
+    }
+    return masks;
+}
+
+const PawnMasks pawn_masks = make_pawn_masks();
+
+bool is_insufficient_material(const chess::Position& position) {
+    const auto occupied_major =
+        position.pieces(chess::Color::White, chess::PieceType::Pawn) |
+        position.pieces(chess::Color::Black, chess::PieceType::Pawn) |
+        position.pieces(chess::Color::White, chess::PieceType::Rook) |
+        position.pieces(chess::Color::Black, chess::PieceType::Rook) |
+        position.pieces(chess::Color::White, chess::PieceType::Queen) |
+        position.pieces(chess::Color::Black, chess::PieceType::Queen);
+    if (occupied_major != 0U) {
+        return false;
+    }
+
+    const auto white_bishops =
+        position.pieces(chess::Color::White, chess::PieceType::Bishop);
+    const auto black_bishops =
+        position.pieces(chess::Color::Black, chess::PieceType::Bishop);
+    const auto minor_count = chess::popcount(
+        white_bishops | black_bishops |
+        position.pieces(chess::Color::White, chess::PieceType::Knight) |
+        position.pieces(chess::Color::Black, chess::PieceType::Knight));
+    if (minor_count <= 1) {
+        return true;
+    }
+    if (minor_count != 2 || chess::popcount(white_bishops) != 1 ||
+        chess::popcount(black_bishops) != 1) {
+        return false;
+    }
+
+    const auto white_square = static_cast<chess::Square>(
+        std::countr_zero(white_bishops));
+    const auto black_square = static_cast<chess::Square>(
+        std::countr_zero(black_bishops));
+    return ((chess::file_of(white_square) + chess::rank_of(white_square)) &
+            1U) ==
+           ((chess::file_of(black_square) + chess::rank_of(black_square)) &
+            1U);
 }
 
 std::optional<Score> terminal_score(const chess::Position& position) {
@@ -122,18 +181,25 @@ std::optional<Score> terminal_score(const chess::Position& position) {
 
 Score material_and_piece_square(const chess::Position& position) {
     Score score = 0;
-    for (chess::Square square = 0; square < 64U; ++square) {
-        const auto piece = position.piece_at(square);
-        if (piece == chess::Piece::Empty) {
-            continue;
+    for (const auto color : {chess::Color::White, chess::Color::Black}) {
+        const auto sign = color == chess::Color::White ? 1 : -1;
+        for (const auto type : {chess::PieceType::Pawn,
+                                chess::PieceType::Knight,
+                                chess::PieceType::Bishop,
+                                chess::PieceType::Rook,
+                                chess::PieceType::Queen,
+                                chess::PieceType::King}) {
+            auto pieces = position.pieces(color, type);
+            while (pieces != 0U) {
+                const auto square = chess::pop_lsb(pieces);
+                const auto value =
+                    piece_values[static_cast<std::size_t>(type)] +
+                    piece_square_tables[chess::color_index(color)]
+                                         [static_cast<std::size_t>(type)]
+                                         [square];
+                score += sign * value;
+            }
         }
-
-        const auto type = chess::piece_type(piece);
-        const auto value = piece_values[static_cast<std::size_t>(type)] +
-                           piece_square_bonus(type, square,
-                                              chess::piece_color(piece));
-        score += chess::piece_color(piece) == chess::Color::White ? value
-                                                                   : -value;
     }
     return score;
 }
@@ -156,13 +222,7 @@ bool has_pawn_on_file(const chess::Position& position, chess::Color color,
         return false;
     }
     const auto pawns = position.pieces(color, chess::PieceType::Pawn);
-    for (chess::Square square = 0; square < 64U; ++square) {
-        if ((pawns & chess::square_bit(square)) != 0 &&
-            static_cast<int>(chess::file_of(square)) == file) {
-            return true;
-        }
-    }
-    return false;
+    return (pawns & pawn_masks.files[static_cast<std::size_t>(file)]) != 0U;
 }
 
 bool is_passed_pawn(const chess::Position& position, chess::Color color,
@@ -170,22 +230,14 @@ bool is_passed_pawn(const chess::Position& position, chess::Color color,
     const auto enemy = chess::opposite(color);
     const auto pawn_rank = static_cast<int>(chess::rank_of(square));
     const auto pawn_file = static_cast<int>(chess::file_of(square));
-    const auto direction = color == chess::Color::White ? 1 : -1;
     const auto enemy_pawns = position.pieces(enemy, chess::PieceType::Pawn);
-
-    for (chess::Square enemy_square = 0; enemy_square < 64U;
-         ++enemy_square) {
-        if ((enemy_pawns & chess::square_bit(enemy_square)) == 0) {
-            continue;
-        }
-        const auto enemy_file = static_cast<int>(chess::file_of(enemy_square));
-        const auto enemy_rank = static_cast<int>(chess::rank_of(enemy_square));
-        if (std::abs(enemy_file - pawn_file) <= 1 &&
-            (enemy_rank - pawn_rank) * direction > 0) {
-            return false;
-        }
-    }
-    return true;
+    const auto files = pawn_masks.files[static_cast<std::size_t>(pawn_file)] |
+                       pawn_masks.adjacent_files[
+                           static_cast<std::size_t>(pawn_file)];
+    const auto forward =
+        pawn_masks.forward_ranks[chess::color_index(color)]
+                                [static_cast<std::size_t>(pawn_rank)];
+    return (enemy_pawns & files & forward) == 0U;
 }
 
 Score pawn_structure_for(const chess::Position& position,
@@ -193,12 +245,9 @@ Score pawn_structure_for(const chess::Position& position,
     std::array<int, 8> file_counts{};
     Score score = 0;
     const auto pawns = position.pieces(color, chess::PieceType::Pawn);
-
-    for (chess::Square square = 0; square < 64U; ++square) {
-        if ((pawns & chess::square_bit(square)) == 0) {
-            continue;
-        }
-
+    auto remaining = pawns;
+    while (remaining != 0U) {
+        const auto square = chess::pop_lsb(remaining);
         const auto file = static_cast<int>(chess::file_of(square));
         const auto rank = static_cast<int>(chess::rank_of(square));
         const auto advanced_rank =
@@ -223,11 +272,9 @@ Score pawn_structure_for(const chess::Position& position,
 
 std::optional<chess::Square> king_square(const chess::Position& position,
                                          chess::Color color) {
-    const auto king = chess::make_piece(color, chess::PieceType::King);
-    for (chess::Square square = 0; square < 64U; ++square) {
-        if (position.piece_at(square) == king) {
-            return square;
-        }
+    const auto kings = position.pieces(color, chess::PieceType::King);
+    if (kings != 0U) {
+        return static_cast<chess::Square>(std::countr_zero(kings));
     }
     return std::nullopt;
 }

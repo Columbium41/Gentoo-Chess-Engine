@@ -87,25 +87,32 @@ Score move_order_score(const chess::Position& position,
 
 void order_moves(const chess::Position& position, chess::MoveList& moves,
                  const MoveOrderingState& state, int ply) {
-    std::array<Score, 256> scores{};
     for (std::uint16_t index = 0; index < moves.size; ++index) {
-        scores[index] = move_order_score(position, moves.moves[index], state,
-                                         ply);
+        pick_next_move(position, moves, state, ply, index);
     }
-    for (std::uint16_t index = 1; index < moves.size; ++index) {
-        const auto current = moves.moves[index];
-        const auto current_score = scores[index];
-        auto insertion = index;
-        while (insertion > 0) {
-            if (scores[insertion - 1] >= current_score) {
-                break;
-            }
-            moves.moves[insertion] = moves.moves[insertion - 1];
-            scores[insertion] = scores[insertion - 1];
-            --insertion;
+}
+
+void pick_next_move(const chess::Position& position, chess::MoveList& moves,
+                    const MoveOrderingState& state, int ply,
+                    std::uint16_t index) {
+    if (index >= moves.size) {
+        return;
+    }
+
+    auto best_index = index;
+    auto best_score = move_order_score(position, moves.moves[index], state,
+                                       ply);
+    for (auto candidate = static_cast<std::uint16_t>(index + 1U);
+         candidate < moves.size; ++candidate) {
+        const auto score =
+            move_order_score(position, moves.moves[candidate], state, ply);
+        if (score > best_score) {
+            best_index = candidate;
+            best_score = score;
         }
-        moves.moves[insertion] = current;
-        scores[insertion] = current_score;
+    }
+    if (best_index != index) {
+        std::swap(moves.moves[index], moves.moves[best_index]);
     }
 }
 

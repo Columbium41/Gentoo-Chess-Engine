@@ -28,29 +28,41 @@ void TranspositionTable::resize_megabytes(std::size_t megabytes) {
 }
 
 void TranspositionTable::clear() {
+    for (auto& bucket : buckets_) {
+        for (auto& entry : bucket) {
+            entry = TTEntry{};
+        }
+    }
+    ++generation_;
+    if (generation_ == 0U) {
+        generation_ = 1;
+    }
+}
+
+void TranspositionTable::new_search() {
     ++generation_;
     if (generation_ != 0U) {
         return;
     }
     for (auto& bucket : buckets_) {
         for (auto& entry : bucket) {
-            entry.generation = 0;
+            entry = TTEntry{};
         }
     }
     generation_ = 1;
 }
 
-std::optional<TTEntry> TranspositionTable::probe(std::uint64_t key) const {
+const TTEntry* TranspositionTable::probe(std::uint64_t key) const noexcept {
     if (buckets_.empty()) {
-        return std::nullopt;
+        return nullptr;
     }
     const auto& bucket = buckets_[static_cast<std::size_t>(key) & bucket_mask_];
     for (const auto& entry : bucket) {
-        if (entry.generation == generation_ && entry.key == key) {
-            return entry;
+        if (entry.generation != 0U && entry.key == key) {
+            return &entry;
         }
     }
-    return std::nullopt;
+    return nullptr;
 }
 
 void TranspositionTable::store(const TTEntry& entry) {
@@ -61,14 +73,10 @@ void TranspositionTable::store(const TTEntry& entry) {
     auto candidate = entry;
     candidate.generation = generation_;
     auto& bucket = buckets_[static_cast<std::size_t>(entry.key) & bucket_mask_];
-    TTEntry* replacement = &bucket.front();
+    TTEntry* replacement = nullptr;
 
     for (auto& current : bucket) {
-        if (current.generation != generation_) {
-            current = candidate;
-            return;
-        }
-        if (current.key == candidate.key) {
+        if (current.generation != 0U && current.key == candidate.key) {
             if (candidate.depth > current.depth ||
                 (candidate.depth == current.depth &&
                  candidate.bound == Bound::Exact)) {
@@ -76,14 +84,24 @@ void TranspositionTable::store(const TTEntry& entry) {
             }
             return;
         }
-        if (current.depth < replacement->depth ||
+        if (current.generation != generation_) {
+            current = candidate;
+            return;
+        }
+        if (replacement == nullptr || current.depth < replacement->depth ||
             (current.depth == replacement->depth &&
              current.bound != Bound::Exact &&
              replacement->bound == Bound::Exact)) {
             replacement = &current;
         }
     }
-    *replacement = candidate;
+    if (replacement != nullptr) {
+        *replacement = candidate;
+    }
+}
+
+std::size_t TranspositionTable::capacity() const noexcept {
+    return buckets_.size() * kBucketSize;
 }
 
 }  // namespace search

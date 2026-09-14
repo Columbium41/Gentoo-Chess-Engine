@@ -34,6 +34,7 @@ struct StateInfo {
     Color side_to_move = Color::White;
     std::uint64_t key = 0;
     std::size_t history_size = 0;
+    std::size_t repetition_start = 0;
 };
 
 }  // namespace chess

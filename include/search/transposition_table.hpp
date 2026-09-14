@@ -3,7 +3,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <optional>
 #include <vector>
 
 #include "chess/move.hpp"
@@ -50,8 +49,10 @@ class TranspositionTable {
 public:
     void resize_megabytes(std::size_t megabytes);
     void clear();
-    std::optional<TTEntry> probe(std::uint64_t key) const;
+    void new_search();
+    const TTEntry* probe(std::uint64_t key) const noexcept;
     void store(const TTEntry& entry);
+    std::size_t capacity() const noexcept;
 
 private:
     static constexpr std::size_t kBucketSize = 4;

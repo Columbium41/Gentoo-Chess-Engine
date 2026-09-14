@@ -456,12 +456,17 @@ int UciController::run(std::istream& input, std::ostream& protocol,
             protocol << "readyok\n" << std::flush;
         } else if (tokens[0] == "setoption") {
             stop_search();
+            const auto previous_hash = options_.hash;
             std::string error;
             if (!apply_option(tokens, options_, error)) {
                 diagnose("option", error);
+            } else if (options_.hash != previous_hash) {
+                search_controller.set_hash_size(
+                    static_cast<std::size_t>(options_.hash));
             }
         } else if (tokens[0] == "ucinewgame" && tokens.size() == 1) {
             stop_search();
+            search_controller.new_game();
             position = chess::Position::startpos();
         } else if (tokens[0] == "go") {
             search::SearchLimits limits;

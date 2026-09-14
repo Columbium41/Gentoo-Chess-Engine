@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstddef>
 #include <functional>
 #include <thread>
 #include <vector>
@@ -34,6 +35,9 @@ public:
     SearchStorage();
 
     void set_position(const chess::Position& position);
+    void resize_transposition_table(std::size_t megabytes);
+    void clear_transposition_table();
+    std::size_t transposition_table_capacity() const noexcept;
     const SearchResult& result() const noexcept;
 
 private:
@@ -56,6 +60,8 @@ public:
     ~SearchController();
 
     void start(chess::Position position, SearchLimits limits);
+    void set_hash_size(std::size_t megabytes);
+    void new_game();
     void request_stop();
     void wait();
     bool searching() const;

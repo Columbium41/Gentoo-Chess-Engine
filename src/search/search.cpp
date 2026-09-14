@@ -8,6 +8,7 @@
 #include <limits>
 
 #include "chess/movegen.hpp"
+#include "chess/zobrist.hpp"
 #include "search/move_ordering.hpp"
 
 namespace search {
@@ -21,6 +22,8 @@ constexpr int kNullMoveReduction = 2;
 constexpr Score kRazorMargin = 200;
 constexpr Score kFutilityMargin = 100;
 constexpr Score kAspirationWindow = 16;
+constexpr std::uint64_t kDeadlineCheckInterval = 1024;
+constexpr std::uint16_t kFiftyMoveRuleHalfmoves = 100;
 // ponytail: bound quiescence extensions at eight plies; replace with
 // repetition-aware extensions if baseline strength needs more horizon.
 constexpr int kMaxQuiescencePly = 8;
@@ -40,6 +43,8 @@ struct SearchContext {
     bool stopped = false;
     std::optional<std::chrono::steady_clock::time_point> deadline;
     MoveOrderingState move_ordering{};
+    std::array<PrincipalVariation, kMaxPly> pv_table{};
+    std::array<int, kMaxPly> pv_lengths{};
 
     SearchContext(const SearchLimits& search_limits,
                   TranspositionTable* table)
@@ -61,7 +66,9 @@ struct SearchContext {
             stopped = true;
             return true;
         }
-        if (deadline && std::chrono::steady_clock::now() >= *deadline) {
+        if (deadline &&
+            (nodes == 0U || nodes % kDeadlineCheckInterval == 0U) &&
+            std::chrono::steady_clock::now() >= *deadline) {
             stopped = true;
             return true;
         }
@@ -77,14 +84,15 @@ struct SearchContext {
     }
 };
 
-bool same_move(const chess::Move& lhs, const chess::Move& rhs) {
-    return lhs.from == rhs.from && lhs.to == rhs.to &&
-           lhs.promotion == rhs.promotion && lhs.flag == rhs.flag;
-}
-
 bool is_capture(const chess::Position& position, const chess::Move& move) {
     return move.flag == chess::MoveFlag::EnPassant ||
            position.piece_at(move.to) != chess::Piece::Empty;
+}
+
+bool tt_reuse_allowed(const chess::Position& position) {
+    // Repetition is checked before TT probing. The halfmove clock is not part
+    // of the Zobrist key, so avoid reusing scores at the 50-move threshold.
+    return position.halfmove_clock() < kFiftyMoveRuleHalfmoves;
 }
 
 bool has_non_pawn_material(const chess::Position& position) {
@@ -100,6 +108,7 @@ struct NullMoveState {
     std::optional<chess::Square> en_passant_square;
     std::uint16_t halfmove_clock;
     std::uint16_t fullmove_number;
+    std::uint64_t key;
 };
 
 void make_null_move(chess::Position& position, NullMoveState& state) {
@@ -107,6 +116,14 @@ void make_null_move(chess::Position& position, NullMoveState& state) {
     state.en_passant_square = position.en_passant_square();
     state.halfmove_clock = position.halfmove_clock();
     state.fullmove_number = position.fullmove_number();
+    state.key = position.key();
+    auto key = state.key;
+    const auto& keys = chess::zobrist_keys();
+    if (state.en_passant_square) {
+        key ^= keys.en_passant_file[
+            chess::file_of(*state.en_passant_square)];
+    }
+    key ^= keys.side_to_move;
     position.set_en_passant_square(std::nullopt);
     if (position.halfmove_clock() <
         std::numeric_limits<std::uint16_t>::max()) {
@@ -119,7 +136,7 @@ void make_null_move(chess::Position& position, NullMoveState& state) {
             static_cast<std::uint16_t>(position.fullmove_number() + 1U));
     }
     position.set_side_to_move(chess::opposite(position.side_to_move()));
-    position.rebuild_key();
+    position.set_key(key);
 }
 
 void unmake_null_move(chess::Position& position, const NullMoveState& state) {
@@ -127,7 +144,7 @@ void unmake_null_move(chess::Position& position, const NullMoveState& state) {
     position.set_en_passant_square(state.en_passant_square);
     position.set_halfmove_clock(state.halfmove_clock);
     position.set_fullmove_number(state.fullmove_number);
-    position.rebuild_key();
+    position.set_key(state.key);
 }
 
 Score terminal_score(const chess::Position& position,
@@ -139,6 +156,48 @@ Score terminal_score(const chess::Position& position,
         return 0;
     }
     return -eval::kMateScore + ply;
+}
+
+bool same_move(const chess::Move& lhs, const chess::Move& rhs) {
+    return lhs.from == rhs.from && lhs.to == rhs.to &&
+           lhs.promotion == rhs.promotion && lhs.flag == rhs.flag;
+}
+
+void reconstruct_tt_pv(const chess::Position& root, chess::Move first_move,
+                       int max_length, TranspositionTable* table,
+                       PrincipalVariation& pv, int& pv_length) {
+    if (table == nullptr || max_length <= 0) {
+        return;
+    }
+
+    auto position = root.copy_without_history();
+    auto move = first_move;
+    for (int depth = 0; depth < max_length; ++depth) {
+        const auto legal_moves = chess::generate_legal_moves(position);
+        bool found_move = false;
+        for (std::uint16_t index = 0; index < legal_moves.size; ++index) {
+            if (same_move(legal_moves.moves[index], move)) {
+                found_move = true;
+                break;
+            }
+        }
+        if (!found_move) {
+            break;
+        }
+
+        pv[static_cast<std::size_t>(pv_length++)] = move;
+        chess::StateInfo state;
+        chess::make_move(position, move, state);
+        if (depth + 1 >= max_length) {
+            break;
+        }
+
+        const auto* entry = table->probe(position.key());
+        if (entry == nullptr || entry->depth < max_length - depth - 1) {
+            break;
+        }
+        move = entry->best_move;
+    }
 }
 
 Score quiescence(chess::Position& position, Score alpha, Score beta, int ply,
@@ -166,14 +225,34 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
     const bool in_check = position.in_check(side);
     const auto alpha_original = alpha;
     const bool pv_node = beta - alpha > 1;
+    std::optional<chess::Move> hash_move;
+    if (context.transposition_table != nullptr &&
+        tt_reuse_allowed(position)) {
+        const auto* entry = context.transposition_table->probe(position.key());
+        if (entry != nullptr) {
+            hash_move = entry->best_move;
+            if (entry->depth >= depth) {
+                const auto score = score_from_tt(entry->score, ply);
+                if (!pv_node && (entry->bound == Bound::Exact ||
+                                 (entry->bound == Bound::Lower &&
+                                  score >= beta) ||
+                                 (entry->bound == Bound::Upper &&
+                                  score <= alpha))) {
+                    return score;
+                }
+            }
+        }
+    }
     if (allow_null_move && depth >= 3 && !pv_node &&
         beta < eval::kMateScore - kMaxPly &&
         !in_check &&
         has_non_pawn_material(position)) {
         NullMoveState null_state{};
         make_null_move(position, null_state);
-        PrincipalVariation null_pv{};
-        int null_pv_length = 0;
+        auto& null_pv =
+            context.pv_table[static_cast<std::size_t>(ply + 1)];
+        auto& null_pv_length =
+            context.pv_lengths[static_cast<std::size_t>(ply + 1)];
         const auto null_score = -negamax(
             position, depth - 1 - kNullMoveReduction, -beta, -beta + 1,
             ply + 1, context, null_pv, null_pv_length, false);
@@ -184,52 +263,6 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
         if (null_score >= beta) {
             ++context.null_move_cutoffs;
             return beta;
-        }
-    }
-    std::optional<chess::Move> hash_move;
-    if (context.transposition_table != nullptr) {
-        const auto entry = context.transposition_table->probe(position.key());
-        if (entry) {
-            hash_move = entry->best_move;
-            if (entry->depth >= depth) {
-                const auto score = score_from_tt(entry->score, ply);
-                if (!pv_node && (entry->bound == Bound::Exact ||
-                    (entry->bound == Bound::Lower && score >= beta) ||
-                    (entry->bound == Bound::Upper && score <= alpha))) {
-                    auto tt_position = position.copy_without_history();
-                    int tt_pv_length = 0;
-                    for (int remaining = depth; remaining > 0; --remaining) {
-                        const auto tt_entry =
-                            context.transposition_table->probe(tt_position.key());
-                        if (!tt_entry || tt_entry->depth < remaining) {
-                            break;
-                        }
-                        const auto tt_moves =
-                            chess::generate_legal_moves(tt_position);
-                        bool found_tt_move = false;
-                        for (std::uint16_t move_index = 0;
-                             move_index < tt_moves.size; ++move_index) {
-                            if (same_move(tt_moves.moves[move_index],
-                                          tt_entry->best_move)) {
-                                found_tt_move = true;
-                                break;
-                            }
-                        }
-                        if (!found_tt_move) {
-                            break;
-                        }
-                        pv[static_cast<std::size_t>(tt_pv_length++)] =
-                            tt_entry->best_move;
-                        chess::StateInfo tt_state;
-                        chess::make_move(tt_position, tt_entry->best_move,
-                                         tt_state);
-                    }
-                    if (tt_pv_length == depth) {
-                        pv_length = tt_pv_length;
-                        return score;
-                    }
-                }
-            }
         }
     }
     Score static_eval = 0;
@@ -245,8 +278,10 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
         static_eval = eval::evaluate_classical_fast(position);
         have_static_eval = true;
         if (static_eval + kRazorMargin * depth <= alpha) {
-            PrincipalVariation razor_pv{};
-            int razor_length = 0;
+            auto& razor_pv =
+                context.pv_table[static_cast<std::size_t>(ply + 1)];
+            auto& razor_length =
+                context.pv_lengths[static_cast<std::size_t>(ply + 1)];
             const auto razor_score =
                 quiescence(position, alpha, beta, ply, 0, context,
                             razor_pv, razor_length);
@@ -261,12 +296,13 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
     }
 
     context.move_ordering.hash_move = hash_move;
-    order_moves(position, moves, context.move_ordering, ply);
 
     Score best_score = -kInfinity;
     chess::Move best_move{};
     bool found_move = false;
     for (std::uint16_t index = 0; index < moves.size; ++index) {
+        context.move_ordering.hash_move = hash_move;
+        pick_next_move(position, moves, context.move_ordering, ply, index);
         const auto move = moves.moves[index];
         const auto quiet = !is_capture(position, move) &&
                            move.promotion == chess::PieceType::None;
@@ -280,8 +316,10 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
             chess::unmake_move(position, move, state);
             continue;
         }
-        PrincipalVariation child_pv{};
-        int child_length = 0;
+        auto& child_pv =
+            context.pv_table[static_cast<std::size_t>(ply + 1)];
+        auto& child_length =
+            context.pv_lengths[static_cast<std::size_t>(ply + 1)];
         Score score = 0;
         if (index == 0) {
             score = -negamax(position, depth - 1, -beta, -alpha, ply + 1,
@@ -328,7 +366,8 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
             break;
         }
     }
-    if (found_move && context.transposition_table != nullptr) {
+    if (found_move && context.transposition_table != nullptr &&
+        tt_reuse_allowed(position)) {
         const auto bound = best_score <= alpha_original
                                ? Bound::Upper
                                : (best_score >= beta ? Bound::Lower
@@ -383,14 +422,17 @@ Score quiescence(chess::Position& position, Score alpha, Score beta, int ply,
     }
 
     context.move_ordering.hash_move = std::nullopt;
-    order_moves(position, moves, context.move_ordering, ply);
     for (std::uint16_t index = 0; index < moves.size; ++index) {
+        context.move_ordering.hash_move = std::nullopt;
+        pick_next_move(position, moves, context.move_ordering, ply, index);
         const auto move = moves.moves[index];
         chess::StateInfo state;
         chess::make_move(position, move, state);
 
-        PrincipalVariation child_pv{};
-        int child_length = 0;
+        auto& child_pv =
+            context.pv_table[static_cast<std::size_t>(ply + 1)];
+        auto& child_length =
+            context.pv_lengths[static_cast<std::size_t>(ply + 1)];
         const auto score =
             -quiescence(position, -beta, -alpha, ply + 1,
                         quiescence_ply + 1, context, child_pv, child_length);
@@ -423,21 +465,24 @@ Score quiescence(chess::Position& position, Score alpha, Score beta, int ply,
 bool search_root(chess::Position& position, const chess::MoveList& root_moves,
                  int depth, Score alpha, Score beta, SearchContext& context,
                  chess::Move& best_move, Score& best_score,
-                 PrincipalVariation& best_pv, int& best_pv_length) {
+                 PrincipalVariation& best_pv, int& best_pv_length,
+                 std::optional<chess::Move> hash_move) {
     if (!context.enter_node()) {
         return false;
     }
 
     auto moves = root_moves;
-    context.move_ordering.hash_move = std::nullopt;
-    order_moves(position, moves, context.move_ordering, 0);
+    context.move_ordering.hash_move = hash_move;
     Score iteration_score = -kInfinity;
     bool found_move = false;
     for (std::uint16_t index = 0; index < moves.size; ++index) {
+        context.move_ordering.hash_move = hash_move;
+        pick_next_move(position, moves, context.move_ordering, 0, index);
+        const auto move = moves.moves[index];
         chess::StateInfo state;
-        chess::make_move(position, moves.moves[index], state);
-        PrincipalVariation child_pv{};
-        int child_length = 0;
+        chess::make_move(position, move, state);
+        auto& child_pv = context.pv_table[1];
+        auto& child_length = context.pv_lengths[1];
         Score score = 0;
         if (index == 0) {
             score = -negamax(position, depth - 1, -beta, -alpha, 1,
@@ -451,14 +496,14 @@ bool search_root(chess::Position& position, const chess::MoveList& root_moves,
                                  1, context, child_pv, child_length);
             }
         }
-        chess::unmake_move(position, moves.moves[index], state);
+        chess::unmake_move(position, move, state);
         if (context.stopped) {
             return false;
         }
         if (!found_move || score > iteration_score) {
             iteration_score = score;
-            best_move = moves.moves[index];
-            best_pv[0] = moves.moves[index];
+            best_move = move;
+            best_pv[0] = move;
             const auto available = kMaxPly - 1;
             const auto copied = std::min(child_length, available);
             for (int child_index = 0; child_index < copied; ++child_index) {
@@ -529,6 +574,13 @@ void run_search(chess::Position& position, const SearchLimits& limits,
     PrincipalVariation best_pv{};
     int best_pv_length = 0;
     Score best_score = eval::evaluate_classical_fast(position);
+    std::optional<chess::Move> root_tt_move;
+    if (transposition_table != nullptr && tt_reuse_allowed(position)) {
+        if (const auto* entry = transposition_table->probe(position.key());
+            entry != nullptr) {
+            root_tt_move = entry->best_move;
+        }
+    }
 
     for (int depth = 1; depth <= maximum_depth(limits); ++depth) {
         if (context.stopped) {
@@ -546,9 +598,12 @@ void run_search(chess::Position& position, const SearchLimits& limits,
             beta = std::min(kInfinity, best_score + kAspirationWindow);
         }
         for (;;) {
+            const auto ordering_move =
+                depth == 1 ? root_tt_move : std::nullopt;
             if (!search_root(position, root_moves, depth, alpha, beta, context,
                              iteration_best_move, iteration_score,
-                             iteration_pv, iteration_pv_length)) {
+                             iteration_pv, iteration_pv_length,
+                             ordering_move)) {
                 break;
             }
             if ((iteration_score <= alpha && alpha != -kInfinity) ||
@@ -563,11 +618,28 @@ void run_search(chess::Position& position, const SearchLimits& limits,
         if (context.stopped) {
             break;
         }
+        if (transposition_table != nullptr && iteration_pv_length < depth) {
+            PrincipalVariation tt_pv{};
+            int tt_pv_length = 0;
+            reconstruct_tt_pv(position, iteration_best_move, depth,
+                              transposition_table, tt_pv, tt_pv_length);
+            if (tt_pv_length > iteration_pv_length) {
+                iteration_pv = tt_pv;
+                iteration_pv_length = tt_pv_length;
+            }
+        }
         result.best_move = iteration_best_move;
         best_score = iteration_score;
         best_pv = iteration_pv;
         best_pv_length = iteration_pv_length;
         result.depth = depth;
+        if (transposition_table != nullptr &&
+            tt_reuse_allowed(position)) {
+            transposition_table->store(
+                TTEntry{position.key(), iteration_best_move,
+                        score_to_tt(iteration_score, 0),
+                        static_cast<std::int16_t>(depth), Bound::Exact, 0});
+        }
     }
 
     result.score = best_score;
@@ -601,7 +673,18 @@ void SearchStorage::set_position(const chess::Position& position) {
     position_.reserve_history(position.history().size() +
                               static_cast<std::size_t>(kMaxPly));
     position_ = position;
+}
+
+void SearchStorage::resize_transposition_table(std::size_t megabytes) {
+    transposition_table_.resize_megabytes(megabytes);
+}
+
+void SearchStorage::clear_transposition_table() {
     transposition_table_.clear();
+}
+
+std::size_t SearchStorage::transposition_table_capacity() const noexcept {
+    return transposition_table_.capacity();
 }
 
 const SearchResult& SearchStorage::result() const noexcept {
@@ -615,6 +698,7 @@ SearchResult search(chess::Position position, const SearchLimits& limits) {
 }
 
 void search(SearchStorage& storage, const SearchLimits& limits) {
+    storage.transposition_table_.new_search();
     run_search(storage.position_, limits, storage.result_,
                &storage.transposition_table_);
 }
@@ -653,6 +737,18 @@ void SearchController::start(chess::Position position, SearchLimits limits) {
         searching_.store(false);
         throw;
     }
+}
+
+void SearchController::set_hash_size(std::size_t megabytes) {
+    request_stop();
+    wait();
+    storage_.resize_transposition_table(megabytes);
+}
+
+void SearchController::new_game() {
+    request_stop();
+    wait();
+    storage_.clear_transposition_table();
 }
 
 void SearchController::request_stop() {

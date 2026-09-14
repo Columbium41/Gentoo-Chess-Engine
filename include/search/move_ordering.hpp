@@ -22,6 +22,10 @@ struct MoveOrderingState {
 void order_moves(const chess::Position& position, chess::MoveList& moves,
                  const MoveOrderingState& state, int ply);
 
+void pick_next_move(const chess::Position& position, chess::MoveList& moves,
+                    const MoveOrderingState& state, int ply,
+                    std::uint16_t index);
+
 void record_quiet_cutoff(const chess::Position& position,
                          const chess::Move& move, int depth, int ply,
                          MoveOrderingState& state);

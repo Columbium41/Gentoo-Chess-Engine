@@ -92,13 +92,13 @@ int main() {
                               search::Bound::Lower);
     table.store(stored);
     const auto hit = table.probe(stored.key);
-    assert(hit.has_value());
+    assert(hit != nullptr);
     assert(hit->key == stored.key);
     assert(same_move(hit->best_move, stored.best_move));
     assert(hit->score == 42);
     assert(hit->depth == 7);
     assert(hit->bound == search::Bound::Lower);
-    assert(!table.probe(stored.key ^ (1ULL << 48U)).has_value());
+    assert(table.probe(stored.key ^ (1ULL << 48U)) == nullptr);
 
     table.clear();
     constexpr std::uint64_t stride = 1ULL << 48U;
@@ -107,23 +107,33 @@ int main() {
     table.store(entry(2U * stride, 6));
     table.store(entry(3U * stride, 4));
     table.store(entry(4U * stride, 5));
-    assert(table.probe(0U * stride).has_value());
-    assert(!table.probe(1U * stride).has_value());
-    assert(table.probe(2U * stride).has_value());
-    assert(table.probe(3U * stride).has_value());
-    assert(table.probe(4U * stride).has_value());
+    assert(table.probe(0U * stride) != nullptr);
+    assert(table.probe(1U * stride) == nullptr);
+    assert(table.probe(2U * stride) != nullptr);
+    assert(table.probe(3U * stride) != nullptr);
+    assert(table.probe(4U * stride) != nullptr);
 
     table.store(entry(0U * stride, 2, 99));
     const auto preserved = table.probe(0U * stride);
-    assert(preserved.has_value());
+    assert(preserved != nullptr);
     assert(preserved->depth == 8);
     assert(preserved->score == 0);
 
     const auto old_generation = table.probe(2U * stride)->generation;
     table.clear();
-    assert(!table.probe(2U * stride).has_value());
+    assert(table.probe(2U * stride) == nullptr);
     table.store(entry(2U * stride, 3));
     assert(table.probe(2U * stride)->generation != old_generation);
+
+    table.store(entry(5U * stride, 4));
+    const auto aged_generation = table.probe(5U * stride)->generation;
+    table.new_search();
+    assert(table.probe(5U * stride) != nullptr);
+    assert(table.probe(5U * stride)->generation == aged_generation);
+    table.store(entry(5U * stride, 5));
+    assert(table.probe(5U * stride)->generation != aged_generation);
+    table.clear();
+    assert(table.probe(5U * stride) == nullptr);
 
     constexpr int ply = 5;
     constexpr search::Score winning_mate = eval::kMateScore - 9;
@@ -176,4 +186,11 @@ int main() {
     }
     assert(first_table_nodes < baseline_nodes ||
            reused_table_nodes < baseline_nodes);
+
+    search::SearchStorage storage;
+    storage.resize_transposition_table(1);
+    const auto one_megabyte_capacity =
+        storage.transposition_table_capacity();
+    storage.resize_transposition_table(2);
+    assert(storage.transposition_table_capacity() > one_megabyte_capacity);
 }

@@ -1,5 +1,6 @@
 #include "chess/position.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstdlib>
@@ -206,6 +207,10 @@ void Position::set_fullmove_number(std::uint16_t number) noexcept {
     fullmove_number_ = number;
 }
 
+void Position::set_key(std::uint64_t key) noexcept {
+    key_ = key;
+}
+
 void Position::rebuild_key() {
     key_ = compute_zobrist(*this);
 }
@@ -217,6 +222,7 @@ void Position::reserve_history(std::size_t capacity) {
 void Position::initialize_history() {
     history_.clear();
     history_.reserve(256);
+    repetition_start_ = 0;
     history_.push_back(key_);
 }
 
@@ -234,6 +240,7 @@ void make_move(Position& position, Move move, StateInfo& state) {
     state.side_to_move = position.side_to_move_;
     state.key = position.key_;
     state.history_size = position.history_.size();
+    state.repetition_start = position.repetition_start_;
 
     assert(state.moving_piece != Piece::Empty);
     assert(piece_color(state.moving_piece) == position.side_to_move_);
@@ -320,6 +327,11 @@ void make_move(Position& position, Move move, StateInfo& state) {
     key ^= keys.side_to_move;
     position.key_ = key;
     if (!position.history_.empty()) {
+        if (piece_type(state.moving_piece) == PieceType::Pawn ||
+            state.captured_piece != Piece::Empty ||
+            position.castling_rights_ != state.castling_rights) {
+            position.repetition_start_ = position.history_.size();
+        }
         position.history_.push_back(position.key_);
     }
 }
@@ -348,14 +360,25 @@ void unmake_move(Position& position, Move move, const StateInfo& state) {
     position.side_to_move_ = state.side_to_move;
     position.key_ = state.key;
     position.history_.resize(state.history_size);
+    position.repetition_start_ = state.repetition_start;
 }
 
 bool is_threefold_repetition(const Position& position) {
+    const auto& history = position.history();
+    if (history.empty()) {
+        return false;
+    }
+
+    const auto start = std::min(position.repetition_start_, history.size() - 1U);
     std::size_t occurrences = 0;
-    for (const auto key : position.history()) {
-        if (key == position.key()) {
+    for (std::size_t index = history.size() - 1U;;) {
+        if (history[index] == position.key()) {
             ++occurrences;
         }
+        if (index < start + 2U) {
+            break;
+        }
+        index -= 2U;
     }
     return occurrences >= 3U;
 }
