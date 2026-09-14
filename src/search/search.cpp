@@ -237,8 +237,12 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
     // Heuristic pruning is limited to non-PV shallow non-root nodes. PV nodes
     // and the first two plies always search every candidate, and razoring first
     // searches tactical moves in quiescence.
+    auto moves = chess::generate_legal_moves(position);
+    if (moves.size == 0) {
+        return terminal_score(position, moves, ply);
+    }
     if (!pv_node && !in_check && depth <= 2 && ply > 1) {
-        static_eval = eval::evaluate_classical(position);
+        static_eval = eval::evaluate_classical_fast(position);
         have_static_eval = true;
         if (static_eval + kRazorMargin * depth <= alpha) {
             PrincipalVariation razor_pv{};
@@ -256,10 +260,6 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
         }
     }
 
-    auto moves = chess::generate_legal_moves(position);
-    if (moves.size == 0) {
-        return terminal_score(position, moves, ply);
-    }
     context.move_ordering.hash_move = hash_move;
     order_moves(position, moves, context.move_ordering, ply);
 
@@ -350,26 +350,28 @@ Score quiescence(chess::Position& position, Score alpha, Score beta, int ply,
     }
 
     const auto side = position.side_to_move();
-    auto moves = chess::generate_legal_moves(position);
-    if (moves.size == 0) {
+    const bool in_check = position.in_check(side);
+    bool has_legal_moves = false;
+    auto moves =
+        chess::generate_quiescence_moves(position, has_legal_moves);
+    if (!has_legal_moves) {
         return terminal_score(position, moves, ply);
     }
     if (chess::is_threefold_repetition(position)) {
         return 0;
     }
 
-    const bool in_check = position.in_check(side);
     if (ply >= kMaxPly - 1) {
-        return eval::evaluate_classical(position);
+        return eval::evaluate_classical_fast(position);
     }
     if (quiescence_ply >= kMaxQuiescencePly && !in_check) {
-        return eval::evaluate_classical(position);
+        return eval::evaluate_classical_fast(position);
     }
 
     Score best_score = -kInfinity;
     bool found_move = false;
     if (!in_check) {
-        const auto stand_pat = eval::evaluate_classical(position);
+        const auto stand_pat = eval::evaluate_classical_fast(position);
         if (stand_pat >= beta) {
             return stand_pat;
         }
@@ -386,13 +388,6 @@ Score quiescence(chess::Position& position, Score alpha, Score beta, int ply,
         const auto move = moves.moves[index];
         chess::StateInfo state;
         chess::make_move(position, move, state);
-        const auto gives_check = position.in_check(chess::opposite(side));
-        if (!in_check && move.flag != chess::MoveFlag::Capture &&
-            move.flag != chess::MoveFlag::EnPassant &&
-            move.flag != chess::MoveFlag::Promotion && !gives_check) {
-            chess::unmake_move(position, move, state);
-            continue;
-        }
 
         PrincipalVariation child_pv{};
         int child_length = 0;
@@ -533,7 +528,7 @@ void run_search(chess::Position& position, const SearchLimits& limits,
     }
     PrincipalVariation best_pv{};
     int best_pv_length = 0;
-    Score best_score = eval::evaluate_classical(position);
+    Score best_score = eval::evaluate_classical_fast(position);
 
     for (int depth = 1; depth <= maximum_depth(limits); ++depth) {
         if (context.stopped) {

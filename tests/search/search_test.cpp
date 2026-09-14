@@ -156,4 +156,10 @@ int main() {
     assert(repeated_result.depth == 0);
     assert(repeated_result.principal_variation.empty());
     assert(is_legal(repeated, repeated_result.best_move));
+
+    const auto pinned_search = position_from_fen(
+        "4r1k1/8/8/8/8/8/4R3/4K3 w - - 0 1");
+    const auto pinned_result = search::search(pinned_search, depth_limit(2));
+    assert(is_legal(pinned_search, pinned_result.best_move));
+    assert(std::abs(pinned_result.score) < eval::kMateScore);
 }

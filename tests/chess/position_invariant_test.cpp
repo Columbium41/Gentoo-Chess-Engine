@@ -11,6 +11,12 @@
 
 namespace {
 
+chess::Position position_from_fen(const char* fen) {
+    const auto result = chess::parse_fen(fen);
+    assert(std::holds_alternative<chess::Position>(result));
+    return std::get<chess::Position>(result);
+}
+
 void assert_round_trip(const char* fen) {
     const auto result = chess::parse_fen(fen);
     assert(std::holds_alternative<chess::Position>(result));
@@ -51,6 +57,17 @@ chess::Move move(chess::Square from, chess::Square to) {
 bool same_move(const chess::Move& lhs, const chess::Move& rhs) {
     return lhs.from == rhs.from && lhs.to == rhs.to &&
            lhs.promotion == rhs.promotion && lhs.flag == rhs.flag;
+}
+
+bool has_move(const chess::MoveList& moves, chess::Square from,
+              chess::Square to, chess::MoveFlag flag) {
+    for (std::uint16_t index = 0; index < moves.size; ++index) {
+        const auto& move = moves.moves[index];
+        if (move.from == from && move.to == to && move.flag == flag) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void assert_mutable_generation_restores_position() {
@@ -159,6 +176,75 @@ void assert_attack_detection() {
     assert(position.in_check(chess::Color::White));
 }
 
+void assert_quiescence_generation() {
+    auto start = chess::Position::startpos();
+    const auto start_fen = start.fen();
+    const auto start_key = start.key();
+    const auto start_history = start.history();
+    bool start_has_legal_moves = false;
+    assert(chess::generate_quiescence_moves(start, start_has_legal_moves)
+               .size == 0U);
+    assert(start_has_legal_moves);
+    assert(start.fen() == start_fen);
+    assert(start.key() == start_key);
+    assert(start.history() == start_history);
+
+    const auto checking_position = position_from_fen(
+        "4k3/R7/8/8/8/8/8/4K3 w - - 0 1");
+    auto checking_moves = checking_position;
+    const auto checking_tactics =
+        chess::generate_quiescence_moves(checking_moves);
+    assert(has_move(checking_tactics, chess::make_square(0, 6),
+                    chess::make_square(4, 6), chess::MoveFlag::Quiet));
+    assert(!has_move(checking_tactics, chess::make_square(0, 6),
+                     chess::make_square(0, 5), chess::MoveFlag::Quiet));
+
+    auto capture_position = position_from_fen(
+        "3q3k/8/8/8/8/8/8/3RK3 w - - 0 1");
+    const auto capture_tactics =
+        chess::generate_quiescence_moves(capture_position);
+    assert(has_move(capture_tactics, chess::make_square(3, 0),
+                    chess::make_square(3, 7), chess::MoveFlag::Capture));
+
+    auto promotion_position = position_from_fen(
+        "8/P6k/8/8/8/8/6K1/8 w - - 0 1");
+    const auto promotion_tactics =
+        chess::generate_quiescence_moves(promotion_position);
+    assert(promotion_tactics.size == 4U);
+    assert(has_move(promotion_tactics, chess::make_square(0, 6),
+                    chess::make_square(0, 7), chess::MoveFlag::Promotion));
+
+    auto en_passant_position = position_from_fen(
+        "8/8/8/3pP3/8/8/8/4K2k w - d6 0 1");
+    const auto en_passant_tactics =
+        chess::generate_quiescence_moves(en_passant_position);
+    assert(has_move(en_passant_tactics, chess::make_square(4, 4),
+                    chess::make_square(3, 5), chess::MoveFlag::EnPassant));
+
+    const auto in_check_position = position_from_fen(
+        "4r1k1/8/8/8/8/8/8/4K3 w - - 0 1");
+    const auto legal_evasions =
+        chess::generate_legal_moves(in_check_position);
+    auto in_check_copy = in_check_position;
+    bool has_legal_evasions = false;
+    const auto quiescence_evasions =
+        chess::generate_quiescence_moves(in_check_copy, has_legal_evasions);
+    assert(quiescence_evasions.size == legal_evasions.size);
+    assert(has_legal_evasions);
+    for (std::uint16_t index = 0; index < legal_evasions.size; ++index) {
+        assert(same_move(quiescence_evasions.moves[index],
+                         legal_evasions.moves[index]));
+    }
+
+    auto stalemate = position_from_fen(
+        "7k/5Q2/6K1/8/8/8/8/8 b - - 0 1");
+    bool stalemate_has_legal_moves = true;
+    assert(chess::generate_quiescence_moves(stalemate,
+                                             stalemate_has_legal_moves)
+               .size == 0U);
+    assert(!stalemate_has_legal_moves);
+}
+
 }  // namespace
 
 int main() {
@@ -168,6 +254,7 @@ int main() {
     assert_round_trip("8/P6k/8/8/8/8/6K1/8 w - - 0 1");
     assert_mutable_generation_restores_position();
     assert_attack_detection();
+    assert_quiescence_generation();
 
     auto start = chess::Position::startpos();
     auto same_board_different_counters = start;

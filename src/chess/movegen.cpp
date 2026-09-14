@@ -426,6 +426,45 @@ MoveList generate_legal_moves(Position& position) {
     return legal;
 }
 
+MoveList generate_quiescence_moves(Position& position,
+                                   bool& has_legal_moves) {
+    const auto side = position.side_to_move();
+    if (position.in_check(side)) {
+        const auto legal = generate_legal_moves(position);
+        has_legal_moves = legal.size != 0U;
+        return legal;
+    }
+
+    has_legal_moves = false;
+    const auto pseudo = generate_pseudo_legal_moves(position);
+    MoveList tactical;
+    for (std::uint16_t index = 0; index < pseudo.size; ++index) {
+        const auto move = pseudo.moves[index];
+        const auto tactical_move =
+            move.flag == MoveFlag::Capture ||
+            move.flag == MoveFlag::EnPassant ||
+            move.flag == MoveFlag::Promotion;
+        StateInfo state;
+        make_move(position, move, state);
+        const auto legal = !position.in_check(side);
+        const auto gives_check =
+            legal && !tactical_move && position.in_check(opposite(side));
+        unmake_move(position, move, state);
+        if (legal) {
+            has_legal_moves = true;
+        }
+        if (legal && (tactical_move || gives_check)) {
+            push_move(tactical, move);
+        }
+    }
+    return tactical;
+}
+
+MoveList generate_quiescence_moves(Position& position) {
+    bool has_legal_moves = false;
+    return generate_quiescence_moves(position, has_legal_moves);
+}
+
 MoveList generate_legal_moves(const Position& position) {
     auto copy = position.copy_without_history();
     return generate_legal_moves(copy);

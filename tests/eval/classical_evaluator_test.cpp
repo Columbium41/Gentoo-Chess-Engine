@@ -59,5 +59,14 @@ int main() {
     assert(eval::evaluate_classical(advanced_original) ==
            eval::evaluate_classical(advanced_mirrored));
 
+    const auto pinned_rook = position_from_fen(
+        "4r1k1/8/8/8/8/8/4R3/4K3 w - - 0 1");
+    assert(eval::evaluate_classical_fast(pinned_rook) ==
+           eval::evaluate_classical(pinned_rook));
+    assert(std::abs(eval::evaluate_classical_fast(checkmate)) <
+           eval::kMateScore);
+    assert(std::abs(eval::evaluate_classical_fast(stalemate)) <
+           eval::kMateScore);
+
     assert(std::abs(eval::evaluate_classical(white_to_move)) < eval::kMateScore);
 }

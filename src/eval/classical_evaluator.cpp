@@ -139,6 +139,8 @@ Score material_and_piece_square(const chess::Position& position) {
 }
 
 Score mobility_for(const chess::Position& position, chess::Color color) {
+    // Legal mobility is a calibrated evaluation feature; the fast path only
+    // skips terminal detection, which search has already performed.
     if (position.side_to_move() == color) {
         return static_cast<Score>(chess::generate_legal_moves(position).size);
     }
@@ -298,13 +300,17 @@ Score white_perspective_score(const chess::Position& position) {
 
 }  // namespace
 
+Score evaluate_classical_fast(const chess::Position& position) {
+    const auto score = white_perspective_score(position);
+    return position.side_to_move() == chess::Color::White ? score : -score;
+}
+
 Score evaluate_classical(const chess::Position& position) {
     if (const auto terminal = terminal_score(position)) {
         return *terminal;
     }
 
-    const auto score = white_perspective_score(position);
-    return position.side_to_move() == chess::Color::White ? score : -score;
+    return evaluate_classical_fast(position);
 }
 
 }  // namespace eval
