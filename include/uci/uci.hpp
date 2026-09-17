@@ -4,6 +4,7 @@
 #include <string>
 #include <string_view>
 
+#include "book/opening_book.hpp"
 #include "chess/types.hpp"
 #include "search/search_limits.hpp"
 
@@ -14,6 +15,8 @@ struct Options {
     int threads = 1;
     // Configuration only; NNUE loading belongs to the later NNUE phase.
     std::string nnue_file;
+    bool own_book = false;
+    std::string book_file;
 };
 
 // Parse a complete go command. Invalid input leaves limits unchanged.
@@ -28,6 +31,7 @@ public:
 
 private:
     Options options_;
+    book::OpeningBook opening_book_;
 };
 
 }  // namespace uci

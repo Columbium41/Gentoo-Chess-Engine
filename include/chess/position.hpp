@@ -11,6 +11,8 @@
 
 namespace chess {
 
+inline constexpr std::uint16_t kFiftyMoveRuleHalfmoves = 100;
+
 class Position {
 public:
     static Position empty();

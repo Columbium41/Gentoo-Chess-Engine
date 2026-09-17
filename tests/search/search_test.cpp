@@ -121,6 +121,68 @@ int main() {
     assert(same_move(capture_result.principal_variation.front(),
                      capture_result.best_move));
 
+    const auto opening = position_from_fen(
+        "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2");
+    const auto opening_result = search::search(opening, depth_limit(5));
+    assert(opening_result.depth == 5);
+    assert(is_legal(opening, opening_result.best_move));
+    assert(!opening_result.principal_variation.empty());
+    assert_legal_pv(opening, opening_result);
+
+    // Explicit depth must not disable carrying the completed root move.
+    // These budgets previously completed only depth three without TT and
+    // four with TT. No particular opening move is required.
+    const auto start = chess::Position::startpos();
+    search::SearchLimits iterative_limits;
+    iterative_limits.depth = 8;
+    for (const bool use_table : {false, true}) {
+        iterative_limits.nodes = use_table ? 10000 : 3000;
+        search::SearchStorage storage;
+        storage.set_position(start);
+        search::SearchResult iterative_result;
+        if (use_table) {
+            search::search(storage, iterative_limits);
+            iterative_result = storage.result();
+        } else {
+            iterative_result = search::search(start, iterative_limits);
+        }
+        assert(iterative_result.depth >= (use_table ? 5 : 4));
+        assert(iterative_result.nodes == *iterative_limits.nodes);
+        assert(!iterative_result.principal_variation.empty());
+        assert(same_move(iterative_result.best_move,
+                         iterative_result.principal_variation.front()));
+        assert_legal_pv(start, iterative_result);
+
+        // The same policy applies without a depth cap; interruption must
+        // retain the accepted result.
+        auto interrupted_limits = iterative_limits;
+        interrupted_limits.depth.reset();
+        interrupted_limits.nodes = *iterative_limits.nodes + 1;
+        interrupted_limits.move_time = std::chrono::hours(1);
+        interrupted_limits.infinite = true;
+        search::SearchResult interrupted_result;
+        if (use_table) {
+            storage.clear_transposition_table();
+            search::search(storage, interrupted_limits);
+            interrupted_result = storage.result();
+        } else {
+            interrupted_result = search::search(start, interrupted_limits);
+        }
+        assert(interrupted_result.nodes == *interrupted_limits.nodes);
+        assert(interrupted_result.depth == iterative_result.depth);
+        assert(interrupted_result.score == iterative_result.score);
+        assert(same_move(interrupted_result.best_move,
+                         iterative_result.best_move));
+        assert(interrupted_result.principal_variation.size() ==
+               iterative_result.principal_variation.size());
+        for (std::size_t index = 0;
+             index < iterative_result.principal_variation.size(); ++index) {
+            assert(same_move(interrupted_result.principal_variation[index],
+                             iterative_result.principal_variation[index]));
+        }
+        assert_legal_pv(start, interrupted_result);
+    }
+
     auto node_limited = depth_limit(8);
     node_limited.nodes = 1;
     const auto node_result = search::search(mate_in_one, node_limited);
@@ -156,6 +218,13 @@ int main() {
     assert(repeated_result.depth == 0);
     assert(repeated_result.principal_variation.empty());
     assert(is_legal(repeated, repeated_result.best_move));
+
+    const auto fifty_move = position_from_fen(
+        "4k3/8/8/8/8/8/8/R3K3 w - - 100 1");
+    assert(chess::generate_legal_moves(fifty_move).size != 0U);
+    search::SearchLimits limits;
+    limits.depth = 3;
+    assert(search::search(fifty_move, limits).score == 0);
 
     const auto pinned_search = position_from_fen(
         "4r1k1/8/8/8/8/8/4R3/4K3 w - - 0 1");

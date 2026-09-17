@@ -5,6 +5,7 @@ project(chess_engine VERSION 0.1.0 LANGUAGES CXX)
 find_package(Threads REQUIRED)
 
 add_library(chess_core STATIC
+    src/book/opening_book.cpp
     src/eval/classical_evaluator.cpp
     src/chess/fen.cpp
     src/chess/movegen.cpp
@@ -62,6 +63,10 @@ if(BUILD_TESTING)
     target_include_directories(chess_bitboard_test PRIVATE include)
 
     add_test(NAME chess_bitboard COMMAND chess_bitboard_test)
+
+    add_executable(opening_book_test tests/book/opening_book_test.cpp)
+    target_link_libraries(opening_book_test PRIVATE chess_core)
+    add_test(NAME opening_book COMMAND opening_book_test)
 
     add_executable(chess_fen_test
         tests/chess/fen_test.cpp
@@ -151,8 +156,13 @@ if(BUILD_TESTING)
     target_link_libraries(uci_options_test PRIVATE chess_core)
     add_test(NAME uci_options COMMAND uci_options_test)
 
+    add_executable(uci_book_test tests/uci_book_test.cpp)
+    target_link_libraries(uci_book_test PRIVATE chess_core)
+    add_test(NAME uci_book COMMAND uci_book_test)
+
     set(chess_test_targets
         chess_bitboard_test
+        opening_book_test
         chess_fen_test
         chess_perft_test
         chess_position_invariant_test
@@ -164,6 +174,7 @@ if(BUILD_TESTING)
         move_ordering_test
         search_controller_test
         uci_options_test
+        uci_book_test
     )
     foreach(chess_test_target IN LISTS chess_test_targets)
         if(MSVC)

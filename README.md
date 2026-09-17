@@ -15,8 +15,46 @@ legal move generation, special moves, make/unmake, Zobrist hashing, repetition
 tracking, a deterministic classical evaluator, a bounded legal alpha-beta
 search API, transposition tables, move ordering, and validated pruning. The
 UCI runtime supports positions, bounded and asynchronous search, stop/quit
-handling, clocks, and the single-threaded `Hash`, `Threads`, and `NNUEFile`
-configuration options. NNUE loading remains part of a later phase.
+handling, clocks, and the single-threaded `Hash`, `Threads`, `NNUEFile`,
+`OwnBook`, and `BookFile` configuration options. NNUE loading remains part of
+a later phase.
+
+## Opening books
+
+`OwnBook` defaults to `false`. Set `BookFile` to a valid book, then set
+`OwnBook` to `true` to return a legal book move at the root before search. A
+book uses UTF-8 text with this grammar:
+
+```text
+# chess-engine-book-v1
+<four-field FEN> ; <UCI move> ; <positive uint16 weight>
+```
+
+The first line is required. Blank lines and lines beginning with `#` are
+ignored after it. The engine chooses the highest-weight legal entry for the
+root; ties use source order. Clearing `BookFile` unloads the book, while
+setting `OwnBook false` keeps it loaded but disables consultation.
+
+For example, with `openings.book` in the format above:
+
+```sh
+printf '%s\n' \
+  'setoption name BookFile value openings.book' \
+  'setoption name OwnBook value true' \
+  'position startpos' \
+  'go depth 5' \
+  'quit' | ./build/chess_engine
+```
+
+### Task 5 baseline note
+
+The retained development and early-queen terms are a provisional
+classical/search baseline. Central-pawn, central-control, and castled-king
+candidates, along with the stronger 8/4 weights, were deliberately deferred
+or removed after exact tactical-gate regressions. The opening-suite median
+node increase of 13% and the incomplete depth/time matrix are known concerns.
+Match calibration remains deferred until a usable `python-chess`/match
+environment is available; no 200-game result is claimed.
 
 ## Phase 4 benchmark and matches
 
@@ -27,6 +65,12 @@ configuration, seed, depth, nodes, elapsed time, and NPS:
 ```sh
 cmake --build build --parallel
 tools/bench.sh ./build/chess_engine
+```
+
+For the fixed opening diagnostic, pass its EPD fixture explicitly:
+
+```sh
+tools/bench.sh ./build/chess_engine tools/opening_positions.epd
 ```
 
 Set `BENCH_CONFIG` and `BENCH_SEED` when comparing a named engine or search
@@ -44,6 +88,20 @@ python3.11 training/match.py \
 ```
 
 The match runner writes a JSON result manifest and a PGN file, recording the
-engine configuration, seed, results, crashes, and time forfeits.
+engine configuration, seed, opening FENs, results, crashes, and time forfeits.
+The manifest also records each engine's UCI-reported name/version (or an
+explicit unknown/path fallback), hardware, resource limits, and the current
+classical evaluator configuration; NNUE is not implemented yet.
+Use `--openings PATH` for a validated FEN suite; selection is seeded and
+independent of alternating color assignment. Non-start opening games also
+write standard PGN `SetUp`/`FEN` headers for replay. `--own-book true|false` and
+`--book-file PATH` are forwarded to both engines only when supplied. The
+manifest reports finite relative Elo and a rough 95% interval; `--opponent-elo`
+additionally supplies an optional absolute estimate and does not change the
+relative result. The two-game depth-3 command above remains the smoke test.
+
+The helper tests run with Python 3.11 without optional dependencies. A real
+engine match requires `python-chess`; the 200-game comparison was not run in
+this checkout because that package is absent.
 
 Planning notes belong in the ignored `plans/` directory.

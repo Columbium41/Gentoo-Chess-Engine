@@ -28,6 +28,8 @@ void write_identification(std::ostream& protocol) {
              << "option name Hash type spin default 16 min 1 max 1024\n"
              << "option name Threads type spin default 1 min 1 max 1\n"
              << "option name NNUEFile type string default <empty>\n"
+             << "option name OwnBook type check default false\n"
+             << "option name BookFile type string default <empty>\n"
              << "uciok\n"
              << std::flush;
 }
@@ -258,13 +260,14 @@ bool apply_option(const Tokens& tokens, Options& options, std::string& error) {
         return false;
     }
     const auto& name = tokens[2];
-    if (name == "NNUEFile") {
+    if (name == "NNUEFile" || name == "BookFile") {
+        auto& file = name == "NNUEFile" ? options.nnue_file : options.book_file;
         if (value_index + 1 == tokens.size()) {
-            options.nnue_file.clear();
+            file.clear();
         } else {
             const auto* begin = tokens[value_index + 1].data();
             const auto last = tokens[tokens.size() - 1];
-            options.nnue_file.assign(begin, last.data() + last.size());
+            file.assign(begin, last.data() + last.size());
         }
         return true;
     }
@@ -274,6 +277,18 @@ bool apply_option(const Tokens& tokens, Options& options, std::string& error) {
     }
 
     const auto& value = tokens[value_index + 1];
+    if (name == "OwnBook") {
+        if (value == "true") {
+            options.own_book = true;
+            return true;
+        }
+        if (value == "false") {
+            options.own_book = false;
+            return true;
+        }
+        error = "value is not a boolean";
+        return false;
+    }
     int parsed = 0;
     if (!parse_integer(value, parsed)) {
         error = "value is not an integer";
@@ -400,6 +415,12 @@ void report_search(const search::SearchResult& result, bool terminal,
     protocol << '\n' << std::flush;
 }
 
+void report_book_move(chess::Move move, std::ostream& protocol) {
+    protocol << "bestmove ";
+    write_move(protocol, move);
+    protocol << '\n' << std::flush;
+}
+
 }  // namespace
 
 bool parse_go(std::string_view command, chess::Color side,
@@ -457,10 +478,28 @@ int UciController::run(std::istream& input, std::ostream& protocol,
         } else if (tokens[0] == "setoption") {
             stop_search();
             const auto previous_hash = options_.hash;
+            Options candidate = options_;
             std::string error;
-            if (!apply_option(tokens, options_, error)) {
+            if (!apply_option(tokens, candidate, error)) {
                 diagnose("option", error);
-            } else if (options_.hash != previous_hash) {
+                continue;
+            }
+
+            const bool changing_book_file =
+                tokens.size() >= 3 && tokens[1] == "name" &&
+                tokens[2] == "BookFile";
+            if (changing_book_file && candidate.book_file.empty()) {
+                opening_book_.clear();
+            } else if (changing_book_file) {
+                book::OpeningBook candidate_book;
+                if (!candidate_book.load(candidate.book_file, error)) {
+                    diagnose("option", error);
+                    continue;
+                }
+                opening_book_ = std::move(candidate_book);
+            }
+            options_ = std::move(candidate);
+            if (options_.hash != previous_hash) {
                 search_controller.set_hash_size(
                     static_cast<std::size_t>(options_.hash));
             }
@@ -474,6 +513,14 @@ int UciController::run(std::istream& input, std::ostream& protocol,
             if (!parse_go(line, position.side_to_move(), limits, error)) {
                 diagnose("go", error);
                 continue;
+            }
+            stop_search();
+            if (options_.own_book) {
+                if (const auto move = opening_book_.choose(position)) {
+                    const std::lock_guard lock(protocol_mutex);
+                    report_book_move(*move, protocol);
+                    continue;
+                }
             }
             search_controller.start(position, limits);
         } else if (tokens[0] == "stop" && tokens.size() == 1) {

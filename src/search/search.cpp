@@ -5,7 +5,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 
 #include "chess/movegen.hpp"
 #include "chess/zobrist.hpp"
@@ -23,7 +22,6 @@ constexpr Score kRazorMargin = 200;
 constexpr Score kFutilityMargin = 100;
 constexpr Score kAspirationWindow = 16;
 constexpr std::uint64_t kDeadlineCheckInterval = 1024;
-constexpr std::uint16_t kFiftyMoveRuleHalfmoves = 100;
 // ponytail: bound quiescence extensions at eight plies; replace with
 // repetition-aware extensions if baseline strength needs more horizon.
 constexpr int kMaxQuiescencePly = 8;
@@ -92,7 +90,7 @@ bool is_capture(const chess::Position& position, const chess::Move& move) {
 bool tt_reuse_allowed(const chess::Position& position) {
     // Repetition is checked before TT probing. The halfmove clock is not part
     // of the Zobrist key, so avoid reusing scores at the 50-move threshold.
-    return position.halfmove_clock() < kFiftyMoveRuleHalfmoves;
+    return position.halfmove_clock() < chess::kFiftyMoveRuleHalfmoves;
 }
 
 bool has_non_pawn_material(const chess::Position& position) {
@@ -106,16 +104,12 @@ bool has_non_pawn_material(const chess::Position& position) {
 struct NullMoveState {
     chess::Color side_to_move;
     std::optional<chess::Square> en_passant_square;
-    std::uint16_t halfmove_clock;
-    std::uint16_t fullmove_number;
     std::uint64_t key;
 };
 
 void make_null_move(chess::Position& position, NullMoveState& state) {
     state.side_to_move = position.side_to_move();
     state.en_passant_square = position.en_passant_square();
-    state.halfmove_clock = position.halfmove_clock();
-    state.fullmove_number = position.fullmove_number();
     state.key = position.key();
     auto key = state.key;
     const auto& keys = chess::zobrist_keys();
@@ -125,16 +119,6 @@ void make_null_move(chess::Position& position, NullMoveState& state) {
     }
     key ^= keys.side_to_move;
     position.set_en_passant_square(std::nullopt);
-    if (position.halfmove_clock() <
-        std::numeric_limits<std::uint16_t>::max()) {
-        position.set_halfmove_clock(
-            static_cast<std::uint16_t>(position.halfmove_clock() + 1U));
-    }
-    if (position.side_to_move() == chess::Color::Black &&
-        position.fullmove_number() < std::numeric_limits<std::uint16_t>::max()) {
-        position.set_fullmove_number(
-            static_cast<std::uint16_t>(position.fullmove_number() + 1U));
-    }
     position.set_side_to_move(chess::opposite(position.side_to_move()));
     position.set_key(key);
 }
@@ -142,8 +126,6 @@ void make_null_move(chess::Position& position, NullMoveState& state) {
 void unmake_null_move(chess::Position& position, const NullMoveState& state) {
     position.set_side_to_move(state.side_to_move);
     position.set_en_passant_square(state.en_passant_square);
-    position.set_halfmove_clock(state.halfmove_clock);
-    position.set_fullmove_number(state.fullmove_number);
     position.set_key(state.key);
 }
 
@@ -217,6 +199,13 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
         return 0;
     }
 
+    auto moves = chess::generate_legal_moves(position);
+    if (moves.size == 0) {
+        return terminal_score(position, moves, ply);
+    }
+    if (position.halfmove_clock() >= chess::kFiftyMoveRuleHalfmoves) {
+        return 0;
+    }
     if (chess::is_threefold_repetition(position)) {
         return 0;
     }
@@ -270,10 +259,6 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
     // Heuristic pruning is limited to non-PV shallow non-root nodes. PV nodes
     // and the first two plies always search every candidate, and razoring first
     // searches tactical moves in quiescence.
-    auto moves = chess::generate_legal_moves(position);
-    if (moves.size == 0) {
-        return terminal_score(position, moves, ply);
-    }
     if (!pv_node && !in_check && depth <= 2 && ply > 1) {
         static_eval = eval::evaluate_classical_fast(position);
         have_static_eval = true;
@@ -390,15 +375,18 @@ Score quiescence(chess::Position& position, Score alpha, Score beta, int ply,
 
     const auto side = position.side_to_move();
     const bool in_check = position.in_check(side);
-    bool has_legal_moves = false;
-    auto moves =
-        chess::generate_quiescence_moves(position, has_legal_moves);
-    if (!has_legal_moves) {
-        return terminal_score(position, moves, ply);
+    const auto legal_moves = chess::generate_legal_moves(position);
+    if (legal_moves.size == 0) {
+        return terminal_score(position, legal_moves, ply);
+    }
+    if (position.halfmove_clock() >= chess::kFiftyMoveRuleHalfmoves) {
+        return 0;
     }
     if (chess::is_threefold_repetition(position)) {
         return 0;
     }
+
+    auto moves = chess::generate_quiescence_moves(position);
 
     if (ply >= kMaxPly - 1) {
         return eval::evaluate_classical_fast(position);
@@ -472,6 +460,20 @@ bool search_root(chess::Position& position, const chess::MoveList& root_moves,
     }
 
     auto moves = root_moves;
+    // Keep a tie preference independent of the carried hint. Use the normal
+    // root ordering (captures/history), not the raw move-generation order.
+    auto canonical_moves = root_moves;
+    context.move_ordering.hash_move = std::nullopt;
+    order_moves(position, canonical_moves, context.move_ordering, 0);
+    const auto rank = [&](const chess::Move& move) {
+        for (std::uint16_t index = 0; index < canonical_moves.size; ++index) {
+            if (same_move(move, canonical_moves.moves[index])) {
+                return index;
+            }
+        }
+        return canonical_moves.size;
+    };
+    const auto original_alpha = alpha;
     context.move_ordering.hash_move = hash_move;
     Score iteration_score = -kInfinity;
     bool found_move = false;
@@ -479,6 +481,7 @@ bool search_root(chess::Position& position, const chess::MoveList& root_moves,
         context.move_ordering.hash_move = hash_move;
         pick_next_move(position, moves, context.move_ordering, 0, index);
         const auto move = moves.moves[index];
+        const bool prefer_tie = found_move && rank(move) < rank(best_move);
         chess::StateInfo state;
         chess::make_move(position, move, state);
         auto& child_pv = context.pv_table[1];
@@ -496,11 +499,28 @@ bool search_root(chess::Position& position, const chess::MoveList& root_moves,
                                  1, context, child_pv, child_length);
             }
         }
+        const bool resolve_tie = prefer_tie && score == iteration_score &&
+                                 score > original_alpha && score < beta;
+        if (!context.stopped && resolve_tie) {
+            // A null-window fail-low can equal the leader without proving a
+            // tie. First test the lower edge; only a verified contender needs
+            // the original full window to obtain its score and complete PV.
+            ++context.pvs_researches;
+            score = -negamax(position, depth - 1, -iteration_score,
+                             1 - iteration_score, 1,
+                             context, child_pv, child_length);
+            if (!context.stopped && score >= iteration_score) {
+                ++context.pvs_researches;
+                score = -negamax(position, depth - 1, -beta, -original_alpha, 1,
+                                 context, child_pv, child_length);
+            }
+        }
         chess::unmake_move(position, move, state);
         if (context.stopped) {
             return false;
         }
-        if (!found_move || score > iteration_score) {
+        if (!found_move || score > iteration_score ||
+            (score == iteration_score && resolve_tie)) {
             iteration_score = score;
             best_move = move;
             best_pv[0] = move;
@@ -562,6 +582,11 @@ void run_search(chess::Position& position, const SearchLimits& limits,
     }
 
     result.best_move = root_moves.moves[0];
+    if (position.halfmove_clock() >= chess::kFiftyMoveRuleHalfmoves) {
+        result.score = 0;
+        result.nodes = context.nodes;
+        return;
+    }
     if (chess::is_threefold_repetition(position)) {
         result.score = 0;
         result.nodes = context.nodes;
@@ -581,7 +606,7 @@ void run_search(chess::Position& position, const SearchLimits& limits,
             root_tt_move = entry->best_move;
         }
     }
-
+    std::optional<chess::Move> root_order_move = root_tt_move;
     for (int depth = 1; depth <= maximum_depth(limits); ++depth) {
         if (context.stopped) {
             break;
@@ -598,12 +623,10 @@ void run_search(chess::Position& position, const SearchLimits& limits,
             beta = std::min(kInfinity, best_score + kAspirationWindow);
         }
         for (;;) {
-            const auto ordering_move =
-                depth == 1 ? root_tt_move : std::nullopt;
             if (!search_root(position, root_moves, depth, alpha, beta, context,
                              iteration_best_move, iteration_score,
                              iteration_pv, iteration_pv_length,
-                             ordering_move)) {
+                             root_order_move)) {
                 break;
             }
             if ((iteration_score <= alpha && alpha != -kInfinity) ||
@@ -629,6 +652,8 @@ void run_search(chess::Position& position, const SearchLimits& limits,
             }
         }
         result.best_move = iteration_best_move;
+        // Only accepted iterations replace the hint used by all root retries.
+        root_order_move = iteration_best_move;
         best_score = iteration_score;
         best_pv = iteration_pv;
         best_pv_length = iteration_pv_length;

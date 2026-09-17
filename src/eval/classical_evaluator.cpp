@@ -27,6 +27,9 @@ constexpr Score advanced_pawn_bonus = 5;
 constexpr Score pawn_shield_bonus = 8;
 constexpr Score king_attack_penalty = 8;
 constexpr Score king_in_check_penalty = 80;
+constexpr Score developed_minor_bonus = 4;
+constexpr Score early_queen_penalty = 2;
+constexpr Score max_early_queen_penalty = 16;
 
 int oriented_square(chess::Color color, chess::Square square) {
     const auto value = static_cast<int>(square);
@@ -54,7 +57,7 @@ Score piece_square_bonus(chess::PieceType type, chess::Square square,
         return static_cast<Score>(rank * 2 +
                                   (file == 0 || file == 7 ? 0 : 2));
     case chess::PieceType::Queen:
-        return static_cast<Score>(center * 2);
+        return 0;
     case chess::PieceType::King:
         return static_cast<Score>((rank <= 1 ? 12 : 0) - center * 2);
     case chess::PieceType::None:
@@ -166,6 +169,12 @@ std::optional<Score> terminal_score(const chess::Position& position) {
     const auto moves = chess::generate_legal_moves(position);
     if (moves.size == 0) {
         return position.in_check(side) ? -kMateScore : 0;
+    }
+    if (position.halfmove_clock() >= chess::kFiftyMoveRuleHalfmoves) {
+        return 0;
+    }
+    if (chess::is_threefold_repetition(position)) {
+        return 0;
     }
 
     auto opponent_position = position.copy_without_history();
@@ -279,6 +288,66 @@ std::optional<chess::Square> king_square(const chess::Position& position,
     return std::nullopt;
 }
 
+bool is_minor_home_square(chess::Color color, chess::PieceType type,
+                          chess::Square square) {
+    const auto rank = static_cast<std::uint8_t>(
+        color == chess::Color::White ? 0U : 7U);
+    switch (type) {
+    case chess::PieceType::Knight:
+        return square == chess::make_square(1U, rank) ||
+               square == chess::make_square(6U, rank);
+    case chess::PieceType::Bishop:
+        return square == chess::make_square(2U, rank) ||
+               square == chess::make_square(5U, rank);
+    default:
+        return false;
+    }
+}
+
+Score development_for(const chess::Position& position, chess::Color color) {
+    Score score = 0;
+    for (const auto type : {chess::PieceType::Knight,
+                            chess::PieceType::Bishop}) {
+        auto pieces = position.pieces(color, type);
+        while (pieces != 0U) {
+            const auto square = chess::pop_lsb(pieces);
+            if (!is_minor_home_square(color, type, square)) {
+                score += developed_minor_bonus;
+            }
+        }
+    }
+    return score;
+}
+
+Score early_queen_penalty_for(const chess::Position& position,
+                              chess::Color color) {
+    const auto rank = static_cast<std::uint8_t>(
+        color == chess::Color::White ? 0U : 7U);
+    const auto queen_home = chess::square_bit(chess::make_square(3U, rank));
+    const auto queens = position.pieces(color, chess::PieceType::Queen);
+    if ((queens & ~queen_home) == 0U) {
+        return 0;
+    }
+
+    int undeveloped_count = 0;
+    for (const auto square : {chess::make_square(1U, rank),
+                              chess::make_square(2U, rank),
+                              chess::make_square(5U, rank),
+                              chess::make_square(6U, rank)}) {
+        const auto piece = position.piece_at(square);
+        if (piece == chess::make_piece(color, chess::PieceType::Knight) ||
+            piece == chess::make_piece(color, chess::PieceType::Bishop)) {
+            ++undeveloped_count;
+        }
+    }
+    if (undeveloped_count < 3) {
+        return 0;
+    }
+    return -std::min(max_early_queen_penalty,
+                     static_cast<Score>(undeveloped_count) *
+                         early_queen_penalty);
+}
+
 bool on_board(int file, int rank) {
     return file >= 0 && file < 8 && rank >= 0 && rank < 8;
 }
@@ -341,6 +410,10 @@ Score white_perspective_score(const chess::Position& position) {
              pawn_structure_for(position, chess::Color::Black);
     score += king_safety_for(position, chess::Color::White) -
              king_safety_for(position, chess::Color::Black);
+    score += development_for(position, chess::Color::White) -
+             development_for(position, chess::Color::Black);
+    score += early_queen_penalty_for(position, chess::Color::White) -
+             early_queen_penalty_for(position, chess::Color::Black);
     return std::clamp(score, -kNormalEvaluationLimit,
                       kNormalEvaluationLimit);
 }

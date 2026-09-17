@@ -36,8 +36,10 @@ int main() {
         "setoption name Hash value 48\n"
         "setoption name Threads value 1\n"
         "setoption name NNUEFile value a network.nnue\n"
+        "setoption name OwnBook value true\n"
         "setoption name Hash value 0\n"
         "setoption name Threads value 2\n"
+        "setoption name OwnBook value invalid\n"
         "setoption name NNUEFile\n"
         "setoption name NNUEFile network.nnue\n"
         "setoption name Unknown value network.nnue\nquit\n");
@@ -45,6 +47,7 @@ int main() {
     assert(controller.options().hash == 48);
     assert(controller.options().threads == 1);
     assert(controller.options().nnue_file == "a network.nnue");
+    assert(controller.options().own_book);
     assert(protocol.str().empty());
     assert(!diagnostics.str().empty());
     const auto errors_before_clear = diagnostics.str();

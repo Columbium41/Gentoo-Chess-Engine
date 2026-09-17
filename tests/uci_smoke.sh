@@ -47,16 +47,18 @@ NR == 2 && $0 != "id author chess-engine" { fail() }
 NR == 3 && $0 != "option name Hash type spin default 16 min 1 max 1024" { fail() }
 NR == 4 && $0 != "option name Threads type spin default 1 min 1 max 1" { fail() }
 NR == 5 && $0 != "option name NNUEFile type string default <empty>" { fail() }
-NR == 6 && $0 != "uciok" { fail() }
-NR == 7 && $0 != "readyok" { fail() }
-NR == 8 && $0 != "bestmove b1c3" { fail() }
-NR == 9 && !info_line($0) { fail() }
-NR == 10 && $0 != "bestmove d1h5" { fail() }
+NR == 6 && $0 != "option name OwnBook type check default false" { fail() }
+NR == 7 && $0 != "option name BookFile type string default <empty>" { fail() }
+NR == 8 && $0 != "uciok" { fail() }
+NR == 9 && $0 != "readyok" { fail() }
+NR == 10 && $0 != "bestmove b1c3" { fail() }
 NR == 11 && !info_line($0) { fail() }
-NR == 12 && $0 != "bestmove d1d8" { fail() }
-NR == 13 && $0 != "bestmove 0000" { fail() }
-NR == 14 && $0 != "bestmove 0000" { fail() }
-END { exit failed || NR != 14 }
+NR == 12 && $0 != "bestmove d1h5" { fail() }
+NR == 13 && !info_line($0) { fail() }
+NR == 14 && $0 != "bestmove d1d8" { fail() }
+NR == 15 && $0 != "bestmove 0000" { fail() }
+NR == 16 && $0 != "bestmove 0000" { fail() }
+END { exit failed || NR != 16 }
 ' "$output"
 
 expected_diagnostics='invalid option: unknown option or value out of range

@@ -3,6 +3,8 @@
 
 import argparse
 import json
+import math
+import platform
 import random
 import sys
 import time
@@ -33,6 +35,10 @@ def build_parser():
     parser.add_argument("--output", type=Path,
                         default=Path("training/match-results.json"))
     parser.add_argument("--pgn", type=Path)
+    parser.add_argument("--openings", type=Path)
+    parser.add_argument("--opponent-elo", type=int)
+    parser.add_argument("--own-book", choices=("true", "false"))
+    parser.add_argument("--book-file", type=Path)
     return parser
 
 
@@ -65,8 +71,85 @@ def result_for_failed_color(chess, failed_color):
     return "1/2-1/2"
 
 
+def load_opening_fens(path: Path) -> list[str]:
+    """Return validated FENs from an opening fixture."""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    try:
+        import chess
+    except ModuleNotFoundError as error:
+        raise ValueError("validating openings requires python-chess") from error
+    fens = []
+    for line_number, line in enumerate(lines, 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        fen = line.split(";", 1)[0].strip()
+        try:
+            chess.Board(fen)
+        except ValueError as error:
+            raise ValueError(f"invalid FEN on line {line_number}: {fen}") from error
+        fens.append(fen)
+    if not fens:
+        raise ValueError(f"opening file contains no FENs: {path}")
+    return fens
+
+
+def score_to_elo(score: float, games: int) -> float:
+    if games < 1 or not 0 <= score <= 1:
+        raise ValueError("score must be between 0 and 1 and games must be positive")
+    p = (score * games + 0.5) / (games + 1) if score in (0, 1) else score
+    return 400 * math.log10(p / (1 - p))
+
+
+def elo_interval(score: float, games: int) -> tuple[float, float]:
+    if games < 1 or not 0 <= score <= 1:
+        raise ValueError("score must be between 0 and 1 and games must be positive")
+    p = (score * games + 0.5) / (games + 1) if score in (0, 1) else score
+    margin = 1.96 * math.sqrt(p * (1 - p) / games)
+    low, high = max(1e-9, p - margin), min(1 - 1e-9, p + margin)
+    return (score_to_elo(low, 1), score_to_elo(high, 1))
+
+
+def select_openings(fens, games, seed):
+    chooser = random.Random(seed)
+    return [chooser.choice(fens) for _ in range(games)]
+
+
+def select_color_assignments(games, seed):
+    assignments = [index % 2 == 0 for index in range(games)]
+    random.Random(seed).shuffle(assignments)
+    return assignments
+
+
+def configure_engine(engine, args):
+    options = {}
+    if args.own_book is not None:
+        options["OwnBook"] = args.own_book == "true"
+    if args.book_file is not None:
+        options["BookFile"] = str(args.book_file)
+    if options:
+        engine.configure(options)
+
+
+def engine_identity(engine, path):
+    """Return JSON-safe UCI identity data, with truthful fallbacks."""
+    reported = {}
+    try:
+        candidate = getattr(engine, "id", {})
+        if isinstance(candidate, dict):
+            reported = candidate
+    except Exception:
+        pass
+    return {
+        "name": str(reported.get("name", "unknown")),
+        "version": str(reported.get("version", "unknown")),
+        "author": str(reported["author"]) if "author" in reported else "unknown",
+        "path": str(path),
+    }
+
+
 def run_game(chess, engine_module, pgn_module, engine_a, engine_b,
-             game_number, white_is_a, args):
+             game_number, white_is_a, args, opening_fen=None):
     white_path = engine_a if white_is_a else engine_b
     black_path = engine_b if white_is_a else engine_a
     game = pgn_module.Game()
@@ -78,11 +161,16 @@ def run_game(chess, engine_module, pgn_module, engine_a, engine_b,
         "Black": "engine-b" if white_is_a else "engine-a",
         "Seed": str(args.seed),
         "Depth": str(args.depth),
+        "OpeningFEN": opening_fen or "startpos",
     })
-    board = chess.Board()
+    if opening_fen:
+        game.headers.update({"SetUp": "1", "FEN": opening_fen})
+    board = chess.Board(opening_fen) if opening_fen else chess.Board()
     node = game
     white_engine = None
     black_engine = None
+    identities = {"engine_a": {"name": "unknown", "version": "unknown", "author": "unknown", "path": str(engine_a)},
+                  "engine_b": {"name": "unknown", "version": "unknown", "author": "unknown", "path": str(engine_b)}}
     failed_color = None
     failure = None
     active_color = None
@@ -97,9 +185,13 @@ def run_game(chess, engine_module, pgn_module, engine_a, engine_b,
         active_color = chess.WHITE
         white_engine = engine_module.SimpleEngine.popen_uci(
             str(white_path), timeout=timeout_seconds)
+        identities["engine_a" if white_is_a else "engine_b"] = engine_identity(white_engine, white_path)
+        configure_engine(white_engine, args)
         active_color = chess.BLACK
         black_engine = engine_module.SimpleEngine.popen_uci(
             str(black_path), timeout=timeout_seconds)
+        identities["engine_b" if white_is_a else "engine_a"] = engine_identity(black_engine, black_path)
+        configure_engine(black_engine, args)
         for _ in range(args.max_plies):
             if board.outcome(claim_draw=True) is not None:
                 break
@@ -162,6 +254,8 @@ def run_game(chess, engine_module, pgn_module, engine_a, engine_b,
         "time_forfeit": is_time_forfeit,
         "error": error_text,
         "pgn": pgn_text,
+        "OpeningFEN": opening_fen or "startpos",
+        "engine_identities": identities,
     }
 
 
@@ -171,14 +265,20 @@ def run_match(args):
         if not engine_path.is_file():
             raise SystemExit(f"engine is not a file: {engine_path}")
 
-    color_assignments = [index % 2 == 0 for index in range(args.games)]
-    random.Random(args.seed).shuffle(color_assignments)
+    color_assignments = select_color_assignments(args.games, args.seed)
+    try:
+        openings = load_opening_fens(args.openings) if args.openings else None
+    except (OSError, UnicodeError, ValueError) as error:
+        raise SystemExit(f"cannot read openings: {args.openings}: {error}") from error
+    selected_openings = select_openings(openings, args.games, args.seed) if openings else [None] * args.games
     games = [
         run_game(chess, engine_module, pgn_module, args.engine_a,
-                 args.engine_b, index + 1, white_is_a, args)
+                 args.engine_b, index + 1, white_is_a, args,
+                 selected_openings[index])
         for index, white_is_a in enumerate(color_assignments)
     ]
     summary = {
+        "results": [game["result"] for game in games],
         "engine_a_wins": sum(
             game["result"] == ("1-0" if game["white"] == "engine-a" else "0-1")
             for game in games),
@@ -189,6 +289,21 @@ def run_match(args):
         "crashes": sum(game["crash"] for game in games),
         "time_forfeits": sum(game["time_forfeit"] for game in games),
     }
+    score = (summary["engine_a_wins"] + 0.5 * summary["draws"]) / args.games
+    summary.update({"raw_score": score, "corrected_score":
+                    (score * args.games + 0.5) / (args.games + 1)
+                    if score in (0, 1) else score,
+                    "relative_elo": score_to_elo(score, args.games),
+                    "relative_elo_interval": elo_interval(score, args.games)})
+    if args.opponent_elo is not None:
+        summary["absolute_elo_estimate"] = args.opponent_elo + summary["relative_elo"]
+    identities = {}
+    for side, path in (("engine_a", args.engine_a), ("engine_b", args.engine_b)):
+        identities[side] = next(
+            (game["engine_identities"][side] for game in games
+             if game["engine_identities"][side]["name"] != "unknown"),
+            {"name": "unknown", "version": "unknown", "author": "unknown", "path": str(path)},
+        )
     config = {
         "engine_a": str(args.engine_a),
         "engine_b": str(args.engine_b),
@@ -200,6 +315,21 @@ def run_match(args):
         "seed": args.seed,
         "python": sys.version.split()[0],
         "python_chess": getattr(chess, "__version__", "unknown"),
+        "openings": str(args.openings) if args.openings else None,
+        "opponent_elo": args.opponent_elo,
+        "own_book": args.own_book,
+        "book_file": str(args.book_file) if args.book_file else None,
+        "engine_a_identity": identities["engine_a"],
+        "engine_b_identity": identities["engine_b"],
+        "hardware": {
+            "system": platform.system(), "release": platform.release(),
+            "machine": platform.machine(), "processor": platform.processor(),
+        },
+        "resource_limits": {
+            "depth": args.depth, "move_time_ms": args.move_time_ms,
+            "timeout_ms": args.timeout_ms, "max_plies": args.max_plies,
+        },
+        "evaluator": {"name": "classical", "nnue": "unimplemented"},
     }
     payload = {"config": config, "summary": summary, "games": games}
     args.output.parent.mkdir(parents=True, exist_ok=True)
