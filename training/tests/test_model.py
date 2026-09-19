@@ -48,6 +48,25 @@ class ModelTest(unittest.TestCase):
             final = loss_function(model(white, black), target).item()
         self.assertLess(final, initial * 0.1)
 
+    def test_tiny_golden_fixture_matches_cpp_reference(self):
+        model = NnueModel(feature_count=40960, accumulator_size=4, hidden_size=2)
+        with torch.no_grad():
+            for parameter in model.parameters():
+                parameter.zero_()
+            model.white_transformer.weight[2572, 0] = 1.0
+            model.black_transformer.weight[2572, 1] = 1.0
+            model.linear1.weight[0, 0] = 1.0
+            model.linear1.weight[1, 1] = 1.0
+            model.linear2.weight[0, 0] = 1.0
+            model.linear2.weight[1, 1] = 1.0
+            model.output.weight[0, 0] = 1.0
+            model.output.weight[0, 1] = 2.0
+
+        white_to_move = model([[2572]], [[2572]], side_to_move=True)
+        black_to_move = model([[2572]], [[2572]], side_to_move=False)
+        self.assertAlmostEqual(white_to_move.item(), 1.0, places=6)
+        self.assertAlmostEqual(black_to_move.item(), 2.0, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()

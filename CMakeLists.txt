@@ -10,6 +10,8 @@ add_library(chess_core STATIC
     src/chess/fen.cpp
     src/chess/movegen.cpp
     src/chess/position.cpp
+    src/nnue/accumulator.cpp
+    src/nnue/nnue.cpp
     src/search/move_ordering.cpp
     src/search/search.cpp
     src/search/transposition_table.cpp
@@ -160,6 +162,10 @@ if(BUILD_TESTING)
     target_link_libraries(uci_book_test PRIVATE chess_core)
     add_test(NAME uci_book COMMAND uci_book_test)
 
+    add_executable(nnue_golden_test tests/nnue/nnue_golden_test.cpp)
+    target_link_libraries(nnue_golden_test PRIVATE chess_core)
+    add_test(NAME nnue_golden COMMAND nnue_golden_test)
+
     set(chess_test_targets
         chess_bitboard_test
         opening_book_test
@@ -175,6 +181,7 @@ if(BUILD_TESTING)
         search_controller_test
         uci_options_test
         uci_book_test
+        nnue_golden_test
     )
     foreach(chess_test_target IN LISTS chess_test_targets)
         if(MSVC)

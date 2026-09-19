@@ -1,0 +1,272 @@
+#include "nnue/nnue.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <fstream>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+#include "nnue/accumulator.hpp"
+
+namespace nnue {
+
+namespace {
+
+constexpr const char* kMagic = "chess-engine-nnue-f32-v1";
+
+[[noreturn]] void malformed(const std::filesystem::path& path,
+                            const std::string& detail) {
+    throw std::runtime_error("invalid NNUE reference file '" + path.string() +
+                             "': " + detail);
+}
+
+void expect_token(std::istream& input, const std::filesystem::path& path,
+                  const char* expected) {
+    std::string token;
+    if (!(input >> token) || token != expected) {
+        malformed(path, std::string("expected '") + expected + "'");
+    }
+}
+
+std::size_t read_dimension(std::istream& input,
+                           const std::filesystem::path& path,
+                           const char* name, std::size_t maximum) {
+    expect_token(input, path, name);
+    std::size_t value = 0;
+    if (!(input >> value) || value == 0U || value > maximum) {
+        malformed(path, std::string("invalid ") + name);
+    }
+    return value;
+}
+
+void read_vector(std::istream& input, const std::filesystem::path& path,
+                 const char* name, std::vector<float>& values) {
+    for (auto& value : values) {
+        if (!(input >> value) || !std::isfinite(value)) {
+            malformed(path, std::string("invalid value in ") + name);
+        }
+    }
+}
+
+void read_feature_row(std::istream& input, const std::filesystem::path& path,
+                      const char* name, std::vector<float>& transformer,
+                      std::size_t feature_count,
+                      std::size_t accumulator_size) {
+    std::size_t feature = 0;
+    if (!(input >> feature) || feature >= feature_count) {
+        malformed(path, std::string("invalid feature in ") + name);
+    }
+    const auto offset = feature * accumulator_size;
+    for (std::size_t channel = 0; channel < accumulator_size; ++channel) {
+        float value = 0.0F;
+        if (!(input >> value) || !std::isfinite(value)) {
+            malformed(path, std::string("invalid value in ") + name);
+        }
+        transformer[offset + channel] = value;
+    }
+}
+
+void validate_dimensions(const NetworkParameters& parameters,
+                         const std::filesystem::path& path) {
+    const auto expected_transformer =
+        parameters.feature_count * parameters.accumulator_size;
+    const auto expected_linear1 =
+        parameters.hidden_size * parameters.accumulator_size * 2U;
+    const auto expected_linear2 =
+        parameters.hidden_size * parameters.hidden_size;
+    if (parameters.white_bias.size() != parameters.accumulator_size ||
+        parameters.black_bias.size() != parameters.accumulator_size ||
+        parameters.white_transformer.size() != expected_transformer ||
+        parameters.black_transformer.size() != expected_transformer ||
+        parameters.linear1.size() != expected_linear1 ||
+        parameters.linear1_bias.size() != parameters.hidden_size ||
+        parameters.linear2.size() != expected_linear2 ||
+        parameters.linear2_bias.size() != parameters.hidden_size ||
+        parameters.output.size() != parameters.hidden_size) {
+        malformed(path, "weight dimensions do not match the header");
+    }
+}
+
+}  // namespace
+
+NnueNetwork::NnueNetwork(NetworkParameters parameters)
+    : parameters_(std::move(parameters)) {}
+
+NnueNetwork NnueNetwork::load(const std::filesystem::path& weights) {
+    std::ifstream input(weights);
+    if (!input) {
+        throw std::runtime_error("unable to open NNUE file '" +
+                                 weights.string() + "'");
+    }
+
+    std::string magic;
+    if (!(input >> magic) || magic != kMagic) {
+        malformed(weights, "bad magic");
+    }
+
+    NetworkParameters parameters;
+    parameters.feature_count =
+        read_dimension(input, weights, "feature_count", kFeatureCount);
+    parameters.accumulator_size =
+        read_dimension(input, weights, "accumulator_size", kAccumulatorSize);
+    parameters.hidden_size =
+        read_dimension(input, weights, "hidden_size", kHiddenSize);
+
+    expect_token(input, weights, "output_scale");
+    if (!(input >> parameters.output_scale) ||
+        !std::isfinite(parameters.output_scale)) {
+        malformed(weights, "invalid output scale");
+    }
+
+    const auto transformer_size =
+        parameters.feature_count * parameters.accumulator_size;
+    parameters.white_bias.resize(parameters.accumulator_size);
+    parameters.black_bias.resize(parameters.accumulator_size);
+    parameters.white_transformer.assign(transformer_size, 0.0F);
+    parameters.black_transformer.assign(transformer_size, 0.0F);
+    parameters.linear1.resize(parameters.hidden_size *
+                               parameters.accumulator_size * 2U);
+    parameters.linear1_bias.resize(parameters.hidden_size);
+    parameters.linear2.resize(parameters.hidden_size * parameters.hidden_size);
+    parameters.linear2_bias.resize(parameters.hidden_size);
+    parameters.output.resize(parameters.hidden_size);
+
+    bool has_white_bias = false;
+    bool has_black_bias = false;
+    bool has_linear1 = false;
+    bool has_linear1_bias = false;
+    bool has_linear2 = false;
+    bool has_linear2_bias = false;
+    bool has_output = false;
+    bool has_output_bias = false;
+
+    std::string token;
+    while (input >> token) {
+        if (token == "white_bias") {
+            for (auto& value : parameters.white_bias) {
+                if (!(input >> value) || !std::isfinite(value)) {
+                    malformed(weights, "invalid value in white_bias");
+                }
+            }
+            has_white_bias = true;
+        } else if (token == "black_bias") {
+            for (auto& value : parameters.black_bias) {
+                if (!(input >> value) || !std::isfinite(value)) {
+                    malformed(weights, "invalid value in black_bias");
+                }
+            }
+            has_black_bias = true;
+        } else if (token == "white_feature") {
+            read_feature_row(input, weights, "white_feature",
+                             parameters.white_transformer,
+                             parameters.feature_count,
+                             parameters.accumulator_size);
+        } else if (token == "black_feature") {
+            read_feature_row(input, weights, "black_feature",
+                             parameters.black_transformer,
+                             parameters.feature_count,
+                             parameters.accumulator_size);
+        } else if (token == "linear1") {
+            read_vector(input, weights, "linear1", parameters.linear1);
+            has_linear1 = true;
+        } else if (token == "linear1_bias") {
+            read_vector(input, weights, "linear1_bias",
+                        parameters.linear1_bias);
+            has_linear1_bias = true;
+        } else if (token == "linear2") {
+            read_vector(input, weights, "linear2", parameters.linear2);
+            has_linear2 = true;
+        } else if (token == "linear2_bias") {
+            read_vector(input, weights, "linear2_bias",
+                        parameters.linear2_bias);
+            has_linear2_bias = true;
+        } else if (token == "output") {
+            read_vector(input, weights, "output", parameters.output);
+            has_output = true;
+        } else if (token == "output_bias") {
+            if (!(input >> parameters.output_bias) ||
+                !std::isfinite(parameters.output_bias)) {
+                malformed(weights, "invalid output_bias");
+            }
+            has_output_bias = true;
+        } else if (token == "end") {
+            break;
+        } else {
+            malformed(weights, "unknown section '" + token + "'");
+        }
+    }
+
+    if (!input.eof() && input.fail()) {
+        malformed(weights, "truncated file");
+    }
+    if (!has_white_bias || !has_black_bias || !has_linear1 ||
+        !has_linear1_bias || !has_linear2 || !has_linear2_bias || !has_output ||
+        !has_output_bias) {
+        malformed(weights, "missing required section");
+    }
+    validate_dimensions(parameters, weights);
+    return NnueNetwork(std::move(parameters));
+}
+
+float NnueNetwork::evaluate_float(const chess::Position& position) const {
+    Accumulator accumulator(*this);
+    accumulator.rebuild(position);
+
+    std::array<float, kAccumulatorSize * 2U> input{};
+    const auto white = accumulator.values(chess::Color::White);
+    const auto black = accumulator.values(chess::Color::Black);
+    const auto first = position.side_to_move() == chess::Color::White ? white
+                                                                        : black;
+    const auto second = position.side_to_move() == chess::Color::White ? black
+                                                                         : white;
+    for (std::size_t index = 0; index < parameters_.accumulator_size; ++index) {
+        input[index] = std::clamp(first[index], 0.0F, 1.0F);
+        input[parameters_.accumulator_size + index] =
+            std::clamp(second[index], 0.0F, 1.0F);
+    }
+
+    std::array<float, kHiddenSize> hidden{};
+    const auto input_size = parameters_.accumulator_size * 2U;
+    for (std::size_t row = 0; row < parameters_.hidden_size; ++row) {
+        float value = parameters_.linear1_bias[row];
+        const auto offset = row * input_size;
+        for (std::size_t column = 0; column < input_size; ++column) {
+            value += parameters_.linear1[offset + column] * input[column];
+        }
+        hidden[row] = std::clamp(value, 0.0F, 1.0F);
+    }
+
+    std::array<float, kHiddenSize> second_hidden{};
+    for (std::size_t row = 0; row < parameters_.hidden_size; ++row) {
+        float value = parameters_.linear2_bias[row];
+        const auto offset = row * parameters_.hidden_size;
+        for (std::size_t column = 0; column < parameters_.hidden_size;
+             ++column) {
+            value += parameters_.linear2[offset + column] * hidden[column];
+        }
+        second_hidden[row] = std::clamp(value, 0.0F, 1.0F);
+    }
+
+    float output = parameters_.output_bias;
+    for (std::size_t index = 0; index < parameters_.hidden_size; ++index) {
+        output += parameters_.output[index] * second_hidden[index];
+    }
+    return output * parameters_.output_scale;
+}
+
+Score NnueNetwork::evaluate(const chess::Position& position) const {
+    const auto value = std::lround(evaluate_float(position));
+    if (value > static_cast<long>(std::numeric_limits<Score>::max())) {
+        return std::numeric_limits<Score>::max();
+    }
+    if (value < static_cast<long>(std::numeric_limits<Score>::min())) {
+        return std::numeric_limits<Score>::min();
+    }
+    return static_cast<Score>(value);
+}
+
+}  // namespace nnue
