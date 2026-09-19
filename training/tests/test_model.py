@@ -1,0 +1,53 @@
+import unittest
+
+try:
+    import torch
+except ModuleNotFoundError:
+    torch = None
+
+
+if torch is not None:
+    from training.nnue.model import NnueModel
+    from training.nnue.spec import ACCUMULATOR_SIZE, FEATURE_COUNT, HIDDEN_SIZE
+
+
+@unittest.skipUnless(torch is not None, "PyTorch is not installed")
+class ModelTest(unittest.TestCase):
+    def test_default_model_has_reference_dimensions(self):
+        model = NnueModel()
+        self.assertEqual(model.white_transformer.num_embeddings, FEATURE_COUNT)
+        self.assertEqual(model.black_transformer.num_embeddings, FEATURE_COUNT)
+        self.assertEqual(model.white_transformer.embedding_dim, ACCUMULATOR_SIZE)
+        self.assertEqual(model.linear1.in_features, ACCUMULATOR_SIZE * 2)
+        self.assertEqual(model.linear1.out_features, HIDDEN_SIZE)
+        self.assertEqual(model.linear2.in_features, HIDDEN_SIZE)
+        self.assertEqual(model.linear2.out_features, HIDDEN_SIZE)
+        self.assertEqual(model.output.out_features, 1)
+
+        result = model([[0, 1]], [[2, 3]])
+        self.assertEqual(tuple(result.shape), (1, 1))
+
+    def test_model_overfits_deterministic_tiny_dataset(self):
+        torch.manual_seed(7)
+        model = NnueModel(feature_count=16, accumulator_size=4, hidden_size=8)
+        white = [[0], [1], [2], [3]]
+        black = [[4], [5], [6], [7]]
+        target = torch.tensor([[0.15], [0.35], [0.65], [0.85]])
+        optimizer = torch.optim.Adam(model.parameters(), lr=0.03)
+        loss_function = torch.nn.MSELoss()
+
+        with torch.no_grad():
+            initial = loss_function(model(white, black), target).item()
+        for _ in range(250):
+            optimizer.zero_grad()
+            loss = loss_function(model(white, black), target)
+            loss.backward()
+            optimizer.step()
+
+        with torch.no_grad():
+            final = loss_function(model(white, black), target).item()
+        self.assertLess(final, initial * 0.1)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,108 @@
+"""Small PyTorch reference model for the HalfKP feature layout."""
+
+from __future__ import annotations
+
+try:
+    import torch
+    from torch import nn
+except ModuleNotFoundError:  # pragma: no cover - exercised by dependency checks
+    torch = None
+    nn = None
+
+from .spec import ACCUMULATOR_SIZE, FEATURE_COUNT, HIDDEN_SIZE
+
+
+_ModuleBase = nn.Module if nn is not None else object
+
+
+class NnueModel(_ModuleBase):
+    """Reference HalfKP network with a deterministic side-to-move convention.
+
+    ``white_features`` and ``black_features`` always retain their perspective
+    names. ``side_to_move`` selects which accumulator is presented first to
+    the dense stack, so the scalar output is from that side's perspective.
+    """
+
+    def __init__(
+        self,
+        feature_count: int = FEATURE_COUNT,
+        accumulator_size: int = ACCUMULATOR_SIZE,
+        hidden_size: int = HIDDEN_SIZE,
+    ) -> None:
+        if torch is None or nn is None:
+            raise RuntimeError("NnueModel requires PyTorch")
+        if feature_count < 1 or accumulator_size < 1 or hidden_size < 1:
+            raise ValueError("model dimensions must be positive")
+        super().__init__()
+        self.white_transformer = nn.Embedding(feature_count, accumulator_size)
+        self.black_transformer = nn.Embedding(feature_count, accumulator_size)
+        self.white_bias = nn.Parameter(torch.zeros(accumulator_size))
+        self.black_bias = nn.Parameter(torch.zeros(accumulator_size))
+        self.linear1 = nn.Linear(accumulator_size * 2, hidden_size)
+        self.linear2 = nn.Linear(hidden_size, hidden_size)
+        self.output = nn.Linear(hidden_size, 1)
+
+    @staticmethod
+    def _feature_batch(features: object) -> list[list[int]]:
+        if torch is not None and isinstance(features, torch.Tensor):
+            if features.is_sparse:
+                if features.ndim != 2:
+                    raise ValueError("sparse features must have two dimensions")
+                sparse = features.coalesce()
+                batch = [[] for _ in range(features.shape[0])]
+                rows, columns = sparse.indices()
+                for row, column in zip(rows.tolist(), columns.tolist()):
+                    batch[row].append(int(column))
+                return batch
+            if features.ndim == 1:
+                return [features.to(dtype=torch.long).tolist()]
+            if features.ndim == 2:
+                return [row.to(dtype=torch.long).tolist() for row in features]
+            raise ValueError("features must be a one- or two-dimensional tensor")
+
+        values = list(features)  # type: ignore[arg-type]
+        if not values:
+            return [[]]
+        if isinstance(values[0], int):
+            return [[int(value) for value in values]]
+        return [[int(value) for value in row] for row in values]
+
+    @staticmethod
+    def _clipped_relu(values):
+        return torch.clamp(values, min=0.0, max=1.0)
+
+    def _accumulate(self, transformer, bias, features: object):
+        batches = self._feature_batch(features)
+        rows = []
+        for active in batches:
+            if any(index < 0 or index >= transformer.num_embeddings for index in active):
+                raise ValueError("feature index is outside the configured layout")
+            if active:
+                indices = torch.tensor(
+                    active,
+                    dtype=torch.long,
+                    device=transformer.weight.device,
+                )
+                value = transformer(indices).sum(dim=0)
+            else:
+                value = torch.zeros_like(bias)
+            rows.append(value + bias)
+        return self._clipped_relu(torch.stack(rows))
+
+    def forward(
+        self,
+        white_features: object,
+        black_features: object,
+        side_to_move: bool = True,
+    ):
+        white = self._accumulate(
+            self.white_transformer, self.white_bias, white_features
+        )
+        black = self._accumulate(
+            self.black_transformer, self.black_bias, black_features
+        )
+        first, second = (white, black) if side_to_move else (black, white)
+        values = torch.cat((first, second), dim=1)
+        values = self._clipped_relu(self.linear1(values))
+        values = self._clipped_relu(self.linear2(values))
+        return self.output(values)
