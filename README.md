@@ -25,6 +25,25 @@ a later phase.
 `OwnBook` to `true` to return a legal book move at the root before search. A
 book uses UTF-8 text with this grammar:
 
+The curated Lichess source is a 24-line CC0 snapshot of Lichess
+`chess-openings` (`https://github.com/lichess-org/chess-openings`), from
+upstream commit `4b8622759e7ae6f93f011cc6c83a3823401ab45e`; the snapshot was
+retrieved on `2026-09-17` (UTC). To
+reproduce the ignored local `build/lichess-openings.book` output, install the
+dependency and run:
+
+```sh
+python3.11 -m pip install python-chess
+python3.11 tools/build_opening_book.py \
+  tools/curated_lichess_openings.pgn \
+  build/lichess-openings.book \
+  --max-plies 12 \
+  --min-weight 1
+```
+
+The generated `build/lichess-openings.book` is ignored and must be regenerated
+locally; the engine does not fetch Lichess data at runtime.
+
 ```text
 # chess-engine-book-v1
 <four-field FEN> ; <UCI move> ; <positive uint16 weight>
@@ -45,6 +64,17 @@ printf '%s\n' \
   'go depth 5' \
   'quit' | ./build/chess_engine
 ```
+
+To opt in to the curated book, configure its absolute local path and enable
+book use:
+
+```text
+setoption name BookFile value /absolute/path/to/build/lichess-openings.book
+setoption name OwnBook value true
+```
+
+`BookFile` defaults to empty. Legal book moves are selected before search;
+positions not covered by the book fall back to normal search.
 
 ### Task 5 baseline note
 
