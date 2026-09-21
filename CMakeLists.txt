@@ -7,11 +7,13 @@ find_package(Threads REQUIRED)
 add_library(chess_core STATIC
     src/book/opening_book.cpp
     src/eval/classical_evaluator.cpp
+    src/eval/nnue_evaluator.cpp
     src/chess/fen.cpp
     src/chess/movegen.cpp
     src/chess/position.cpp
     src/nnue/accumulator.cpp
     src/nnue/nnue.cpp
+    src/nnue/weight_file.cpp
     src/search/move_ordering.cpp
     src/search/search.cpp
     src/search/transposition_table.cpp
@@ -166,6 +168,14 @@ if(BUILD_TESTING)
     target_link_libraries(nnue_golden_test PRIVATE chess_core)
     add_test(NAME nnue_golden COMMAND nnue_golden_test)
 
+    add_executable(weight_file_test tests/nnue/weight_file_test.cpp)
+    target_link_libraries(weight_file_test PRIVATE chess_core)
+    add_test(NAME weight_file COMMAND weight_file_test)
+
+    add_executable(uci_nnue_test tests/nnue/uci_nnue_test.cpp)
+    target_link_libraries(uci_nnue_test PRIVATE chess_core)
+    add_test(NAME uci_nnue COMMAND uci_nnue_test)
+
     set(chess_test_targets
         chess_bitboard_test
         opening_book_test
@@ -182,6 +192,8 @@ if(BUILD_TESTING)
         uci_options_test
         uci_book_test
         nnue_golden_test
+        weight_file_test
+        uci_nnue_test
     )
     foreach(chess_test_target IN LISTS chess_test_targets)
         if(MSVC)

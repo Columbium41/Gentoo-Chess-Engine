@@ -6,6 +6,7 @@
 
 #include "book/opening_book.hpp"
 #include "chess/types.hpp"
+#include "eval/evaluator.hpp"
 #include "search/search_limits.hpp"
 
 namespace uci {
@@ -13,7 +14,6 @@ namespace uci {
 struct Options {
     int hash = 16;
     int threads = 1;
-    // Configuration only; NNUE loading belongs to the later NNUE phase.
     std::string nnue_file;
     bool own_book = false;
     std::string book_file;
@@ -31,6 +31,7 @@ public:
 
 private:
     Options options_;
+    eval::Evaluator evaluator_;
     book::OpeningBook opening_book_;
 };
 

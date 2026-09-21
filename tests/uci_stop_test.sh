@@ -103,6 +103,8 @@ try:
         send('go infinite')
         barrier(before)
         send(command)
+        if command.startswith('setoption name NNUEFile value a '):
+            assert receive(err).startswith('invalid option:'), command
         if command.startswith('go '):
             send('isready')
             until('readyok')

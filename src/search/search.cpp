@@ -31,6 +31,7 @@ using PrincipalVariation = std::array<chess::Move, kMaxPly>;
 struct SearchContext {
     const SearchLimits& limits;
     TranspositionTable* transposition_table;
+    const eval::Evaluator* evaluator;
     std::uint64_t nodes = 0;
     std::uint32_t pvs_researches = 0;
     std::uint32_t aspiration_researches = 0;
@@ -45,8 +46,10 @@ struct SearchContext {
     std::array<int, kMaxPly> pv_lengths{};
 
     SearchContext(const SearchLimits& search_limits,
-                  TranspositionTable* table)
-        : limits(search_limits), transposition_table(table) {
+                  TranspositionTable* table,
+                  const eval::Evaluator* selected_evaluator)
+        : limits(search_limits), transposition_table(table),
+          evaluator(selected_evaluator) {
         if (limits.move_time) {
             deadline = std::chrono::steady_clock::now() + *limits.move_time;
         }
@@ -81,6 +84,12 @@ struct SearchContext {
         return true;
     }
 };
+
+Score evaluate_fast(const chess::Position& position,
+                   const eval::Evaluator* evaluator) {
+    return evaluator == nullptr ? eval::evaluate_classical_fast(position)
+                                 : evaluator->evaluate_fast(position);
+}
 
 bool is_capture(const chess::Position& position, const chess::Move& move) {
     return move.flag == chess::MoveFlag::EnPassant ||
@@ -260,7 +269,7 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
     // and the first two plies always search every candidate, and razoring first
     // searches tactical moves in quiescence.
     if (!pv_node && !in_check && depth <= 2 && ply > 1) {
-        static_eval = eval::evaluate_classical_fast(position);
+        static_eval = evaluate_fast(position, context.evaluator);
         have_static_eval = true;
         if (static_eval + kRazorMargin * depth <= alpha) {
             auto& razor_pv =
@@ -389,16 +398,16 @@ Score quiescence(chess::Position& position, Score alpha, Score beta, int ply,
     auto moves = chess::generate_quiescence_moves(position);
 
     if (ply >= kMaxPly - 1) {
-        return eval::evaluate_classical_fast(position);
+        return evaluate_fast(position, context.evaluator);
     }
     if (quiescence_ply >= kMaxQuiescencePly && !in_check) {
-        return eval::evaluate_classical_fast(position);
+        return evaluate_fast(position, context.evaluator);
     }
 
     Score best_score = -kInfinity;
     bool found_move = false;
     if (!in_check) {
-        const auto stand_pat = eval::evaluate_classical_fast(position);
+        const auto stand_pat = evaluate_fast(position, context.evaluator);
         if (stand_pat >= beta) {
             return stand_pat;
         }
@@ -557,7 +566,8 @@ int maximum_depth(const SearchLimits& limits) {
 }
 
 void run_search(chess::Position& position, const SearchLimits& limits,
-                SearchResult& result, TranspositionTable* transposition_table) {
+                SearchResult& result, TranspositionTable* transposition_table,
+                const eval::Evaluator* evaluator) {
     result.best_move = {};
     result.score = 0;
     result.depth = 0;
@@ -569,7 +579,7 @@ void run_search(chess::Position& position, const SearchLimits& limits,
     result.futility_prunes = 0;
     result.razor_prunes = 0;
     result.principal_variation.clear();
-    SearchContext context(limits, transposition_table);
+    SearchContext context(limits, transposition_table, evaluator);
     position.reserve_history(
         position.history().size() + static_cast<std::size_t>(kMaxPly));
     const auto root_moves = chess::generate_legal_moves(position);
@@ -598,7 +608,7 @@ void run_search(chess::Position& position, const SearchLimits& limits,
     }
     PrincipalVariation best_pv{};
     int best_pv_length = 0;
-    Score best_score = eval::evaluate_classical_fast(position);
+    Score best_score = evaluate_fast(position, evaluator);
     std::optional<chess::Move> root_tt_move;
     if (transposition_table != nullptr && tt_reuse_allowed(position)) {
         if (const auto* entry = transposition_table->probe(position.key());
@@ -700,6 +710,10 @@ void SearchStorage::set_position(const chess::Position& position) {
     position_ = position;
 }
 
+void SearchStorage::set_evaluator(const eval::Evaluator* evaluator) noexcept {
+    evaluator_ = evaluator;
+}
+
 void SearchStorage::resize_transposition_table(std::size_t megabytes) {
     transposition_table_.resize_megabytes(megabytes);
 }
@@ -718,14 +732,14 @@ const SearchResult& SearchStorage::result() const noexcept {
 
 SearchResult search(chess::Position position, const SearchLimits& limits) {
     SearchResult result;
-    run_search(position, limits, result, nullptr);
+    run_search(position, limits, result, nullptr, nullptr);
     return result;
 }
 
 void search(SearchStorage& storage, const SearchLimits& limits) {
     storage.transposition_table_.new_search();
     run_search(storage.position_, limits, storage.result_,
-               &storage.transposition_table_);
+               &storage.transposition_table_, storage.evaluator_);
 }
 
 SearchController::SearchController(
@@ -762,6 +776,13 @@ void SearchController::start(chess::Position position, SearchLimits limits) {
         searching_.store(false);
         throw;
     }
+}
+
+void SearchController::set_evaluator(const eval::Evaluator* evaluator) {
+    request_stop();
+    wait();
+    evaluator_ = evaluator;
+    storage_.set_evaluator(evaluator);
 }
 
 void SearchController::set_hash_size(std::size_t megabytes) {

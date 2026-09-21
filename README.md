@@ -16,8 +16,9 @@ tracking, a deterministic classical evaluator, a bounded legal alpha-beta
 search API, transposition tables, move ordering, and validated pruning. The
 UCI runtime supports positions, bounded and asynchronous search, stop/quit
 handling, clocks, and the single-threaded `Hash`, `Threads`, `NNUEFile`,
-`OwnBook`, and `BookFile` configuration options. NNUE loading remains part of
-a later phase.
+`OwnBook`, and `BookFile` configuration options. `NNUEFile` accepts the
+versioned little-endian quantized NNUE format; a valid file selects NNUE
+evaluation, while an empty option retains the classical evaluator.
 
 ## Opening books
 
@@ -121,7 +122,9 @@ The match runner writes a JSON result manifest and a PGN file, recording the
 engine configuration, seed, opening FENs, results, crashes, and time forfeits.
 The manifest also records each engine's UCI-reported name/version (or an
 explicit unknown/path fallback), hardware, resource limits, and the current
-classical evaluator configuration; NNUE is not implemented yet.
+classical evaluator configuration. Runtime NNUE selection is available through
+the UCI `NNUEFile` option; the match runner does not yet expose a separate
+NNUE-file command-line flag.
 Use `--openings PATH` for a validated FEN suite; selection is seeded and
 independent of alternating color assignment. Non-start opening games also
 write standard PGN `SetUp`/`FEN` headers for replay. `--own-book true|false` and

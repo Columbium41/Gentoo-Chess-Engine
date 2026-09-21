@@ -46,7 +46,7 @@ int main() {
     controller.run(input, protocol, diagnostics);
     assert(controller.options().hash == 48);
     assert(controller.options().threads == 1);
-    assert(controller.options().nnue_file == "a network.nnue");
+    assert(controller.options().nnue_file.empty());
     assert(controller.options().own_book);
     assert(protocol.str().empty());
     assert(!diagnostics.str().empty());

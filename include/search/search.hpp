@@ -35,6 +35,7 @@ public:
     SearchStorage();
 
     void set_position(const chess::Position& position);
+    void set_evaluator(const eval::Evaluator* evaluator) noexcept;
     void resize_transposition_table(std::size_t megabytes);
     void clear_transposition_table();
     std::size_t transposition_table_capacity() const noexcept;
@@ -44,6 +45,7 @@ private:
     chess::Position position_;
     SearchResult result_;
     TranspositionTable transposition_table_;
+    const eval::Evaluator* evaluator_ = nullptr;
 
     friend void search(SearchStorage& storage, const SearchLimits& limits);
 };
@@ -60,6 +62,7 @@ public:
     ~SearchController();
 
     void start(chess::Position position, SearchLimits limits);
+    void set_evaluator(const eval::Evaluator* evaluator);
     void set_hash_size(std::size_t megabytes);
     void new_game();
     void request_stop();
@@ -69,6 +72,7 @@ public:
 private:
     SearchStorage storage_;
     std::function<void(const SearchResult&)> completion_;
+    const eval::Evaluator* evaluator_ = nullptr;
     std::atomic<bool> stop_{false};
     std::atomic<bool> searching_{false};
     std::jthread worker_;

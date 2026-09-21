@@ -6,8 +6,10 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <ios>
 #include <istream>
+#include <memory>
 #include <mutex>
 #include <ostream>
 #include <string>
@@ -16,6 +18,7 @@
 
 #include "chess/fen.hpp"
 #include "chess/movegen.hpp"
+#include "nnue/weight_file.hpp"
 #include "search/search.hpp"
 
 namespace uci {
@@ -441,6 +444,7 @@ int UciController::run(std::istream& input, std::ostream& protocol,
         const std::lock_guard lock(protocol_mutex);
         report_search(result, result.best_move.from == result.best_move.to, protocol);
     });
+    search_controller.set_evaluator(&evaluator_);
     const auto stop_search = [&] {
         search_controller.request_stop();
         search_controller.wait();
@@ -488,6 +492,9 @@ int UciController::run(std::istream& input, std::ostream& protocol,
             const bool changing_book_file =
                 tokens.size() >= 3 && tokens[1] == "name" &&
                 tokens[2] == "BookFile";
+            const bool changing_nnue_file =
+                tokens.size() >= 3 && tokens[1] == "name" &&
+                tokens[2] == "NNUEFile";
             if (changing_book_file && candidate.book_file.empty()) {
                 opening_book_.clear();
             } else if (changing_book_file) {
@@ -497,6 +504,21 @@ int UciController::run(std::istream& input, std::ostream& protocol,
                     continue;
                 }
                 opening_book_ = std::move(candidate_book);
+            }
+            if (changing_nnue_file) {
+                if (candidate.nnue_file.empty()) {
+                    evaluator_.clear_nnue();
+                } else {
+                    try {
+                        auto network = std::make_shared<const nnue::NnueNetwork>(
+                            nnue::WeightFile::load_network(candidate.nnue_file));
+                        evaluator_.set_nnue(std::move(network));
+                    } catch (const std::exception& exception) {
+                        diagnose("option", exception.what());
+                        continue;
+                    }
+                }
+                search_controller.new_game();
             }
             options_ = std::move(candidate);
             if (options_.hash != previous_hash) {

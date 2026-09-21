@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "nnue/accumulator.hpp"
+#include "nnue/weight_file.hpp"
 
 namespace nnue {
 
@@ -96,7 +97,20 @@ void validate_dimensions(const NetworkParameters& parameters,
 NnueNetwork::NnueNetwork(NetworkParameters parameters)
     : parameters_(std::move(parameters)) {}
 
+NnueNetwork NnueNetwork::from_parameters(NetworkParameters parameters) {
+    return NnueNetwork(std::move(parameters));
+}
+
 NnueNetwork NnueNetwork::load(const std::filesystem::path& weights) {
+    {
+        std::ifstream binary(weights, std::ios::binary);
+        std::array<unsigned char, kWeightFileMagic.size()> magic{};
+        if (binary.read(reinterpret_cast<char*>(magic.data()),
+                        static_cast<std::streamsize>(magic.size())) &&
+            std::equal(magic.begin(), magic.end(), kWeightFileMagic.begin())) {
+            return WeightFile::load_network(weights);
+        }
+    }
     std::ifstream input(weights);
     if (!input) {
         throw std::runtime_error("unable to open NNUE file '" +

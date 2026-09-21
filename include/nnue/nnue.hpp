@@ -38,10 +38,9 @@ struct NetworkParameters {
 
 class NnueNetwork {
 public:
-    // Load the interim whitespace-delimited float reference format used by
-    // Task 5.2. Its magic is chess-engine-nnue-f32-v1; Task 5.3 replaces it
-    // with the versioned little-endian production format.
+    // Load either the Task 5.2 text fixture or the Task 5.3 binary format.
     static NnueNetwork load(const std::filesystem::path& weights);
+    static NnueNetwork from_parameters(NetworkParameters parameters);
 
     Score evaluate(const chess::Position& position) const;
     float evaluate_float(const chess::Position& position) const;
