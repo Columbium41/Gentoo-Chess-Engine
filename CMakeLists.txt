@@ -176,6 +176,11 @@ if(BUILD_TESTING)
     target_link_libraries(uci_nnue_test PRIVATE chess_core)
     add_test(NAME uci_nnue COMMAND uci_nnue_test)
 
+    add_executable(nnue_export_integration_test
+        tests/nnue/export_integration_test.cpp)
+    target_link_libraries(nnue_export_integration_test PRIVATE chess_core)
+    add_test(NAME nnue_export_integration COMMAND nnue_export_integration_test)
+
     set(chess_test_targets
         chess_bitboard_test
         opening_book_test
@@ -194,6 +199,7 @@ if(BUILD_TESTING)
         nnue_golden_test
         weight_file_test
         uci_nnue_test
+        nnue_export_integration_test
     )
     foreach(chess_test_target IN LISTS chess_test_targets)
         if(MSVC)

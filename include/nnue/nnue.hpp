@@ -14,8 +14,8 @@ inline constexpr std::size_t kFeatureCount = 40960;
 inline constexpr std::size_t kAccumulatorSize = 256;
 inline constexpr std::size_t kHiddenSize = 32;
 
-// The unquantized reference path uses the same raw output units as the
-// Python model. Task 5.3 owns the production quantized-file scale.
+// The model emits normalized evaluator units. output_scale converts those
+// units to the integer runtime score, always from the side-to-move view.
 inline constexpr float kDefaultOutputScale = 1.0F;
 
 struct NetworkParameters {

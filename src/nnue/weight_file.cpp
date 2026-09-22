@@ -198,10 +198,8 @@ std::vector<float> read_values(std::span<const std::uint8_t> payload,
     return values;
 }
 
-}  // namespace
-
-NetworkParameters WeightFile::load(const std::filesystem::path& path) {
-    const auto bytes = read_file(path);
+WeightFileMetadata parse_metadata(std::span<const std::uint8_t> bytes,
+                                  const std::filesystem::path& path) {
     if (bytes.size() < kWeightFileHeaderSize) {
         malformed(path, "truncated header");
     }
@@ -213,95 +211,127 @@ NetworkParameters WeightFile::load(const std::filesystem::path& path) {
     }
 
     std::size_t offset = kWeightFileMagic.size();
-    const auto version = read_u16(header, offset);
-    if (version != kWeightFileVersion) {
+    WeightFileMetadata metadata;
+    metadata.version = read_u16(header, offset);
+    if (metadata.version != kWeightFileVersion) {
         malformed(path, "unsupported version");
     }
-    if (read_u16(header, offset) != kWeightFileHeaderSize) {
+    metadata.header_size = read_u16(header, offset);
+    if (metadata.header_size != kWeightFileHeaderSize) {
         malformed(path, "unsupported header size");
     }
-    if (read_u32(header, offset) != kHalfKpFeatureLayoutId) {
+    metadata.feature_layout_id = read_u32(header, offset);
+    if (metadata.feature_layout_id != kHalfKpFeatureLayoutId) {
         malformed(path, "unsupported feature layout");
     }
 
-    NetworkParameters parameters;
-    parameters.feature_count = read_u32(header, offset);
-    parameters.accumulator_size = read_u16(header, offset);
-    parameters.hidden_size = read_u16(header, offset);
-    const auto transformer_bits = header[offset++];
-    const auto dense_bits = header[offset++];
+    metadata.feature_count = read_u32(header, offset);
+    metadata.accumulator_size = read_u16(header, offset);
+    metadata.hidden_size = read_u16(header, offset);
+    metadata.transformer_bits = header[offset++];
+    metadata.dense_bits = header[offset++];
     offset += 2U;
-    const auto transformer_scale = read_f32(header, offset);
-    const auto dense_scale = read_f32(header, offset);
-    parameters.output_scale = read_f32(header, offset);
-    const auto payload_size = read_u64(header, offset);
-    const auto expected_checksum = read_u32(header, offset);
+    metadata.scales.transformer = read_f32(header, offset);
+    metadata.scales.dense = read_f32(header, offset);
+    metadata.output_scale = read_f32(header, offset);
+    metadata.payload_size = read_u64(header, offset);
+    metadata.payload_checksum = read_u32(header, offset);
     offset += 4U;
     offset += 8U;
 
-    if (transformer_bits != 16U || dense_bits != 16U) {
+    if (metadata.transformer_bits != 16U || metadata.dense_bits != 16U) {
         malformed(path, "unsupported quantization");
     }
-    if (parameters.feature_count != kFeatureCount ||
-        parameters.accumulator_size == 0U ||
-        parameters.accumulator_size > kAccumulatorSize ||
-        parameters.hidden_size == 0U || parameters.hidden_size > kHiddenSize) {
+    if (metadata.feature_count != kFeatureCount ||
+        metadata.accumulator_size == 0U ||
+        metadata.accumulator_size > kAccumulatorSize ||
+        metadata.hidden_size == 0U || metadata.hidden_size > kHiddenSize) {
         malformed(path, "weight dimensions do not match HalfKP v1");
     }
-    if (!std::isfinite(transformer_scale) || transformer_scale <= 0.0F ||
-        !std::isfinite(dense_scale) || dense_scale <= 0.0F ||
-        !std::isfinite(parameters.output_scale) ||
-        parameters.output_scale <= 0.0F) {
+    if (!std::isfinite(metadata.scales.transformer) ||
+        metadata.scales.transformer <= 0.0F ||
+        !std::isfinite(metadata.scales.dense) || metadata.scales.dense <= 0.0F ||
+        !std::isfinite(metadata.output_scale) || metadata.output_scale <= 0.0F) {
         malformed(path, "invalid quantization scale");
     }
 
+    NetworkParameters dimensions;
+    dimensions.feature_count = metadata.feature_count;
+    dimensions.accumulator_size = metadata.accumulator_size;
+    dimensions.hidden_size = metadata.hidden_size;
     const auto expected_payload =
-        (transformer_count(parameters) + dense_count(parameters)) * 2U;
-    if (payload_size != expected_payload) {
+        (transformer_count(dimensions) + dense_count(dimensions)) * 2U;
+    if (metadata.payload_size != expected_payload) {
         malformed(path, "payload size does not match dimensions");
     }
     const auto expected_file_size =
-        static_cast<std::uint64_t>(kWeightFileHeaderSize) + payload_size;
+        static_cast<std::uint64_t>(kWeightFileHeaderSize) +
+        metadata.payload_size;
     if (static_cast<std::uint64_t>(bytes.size()) < expected_file_size) {
         malformed(path, "truncated payload");
     }
     if (static_cast<std::uint64_t>(bytes.size()) > expected_file_size) {
         malformed(path, "unexpected trailing data");
     }
-
     const auto payload = std::span<const std::uint8_t>(
         bytes.data() + kWeightFileHeaderSize,
-        static_cast<std::size_t>(payload_size));
-    if (crc32(payload) != expected_checksum) {
+        static_cast<std::size_t>(metadata.payload_size));
+    if (crc32(payload) != metadata.payload_checksum) {
         malformed(path, "checksum failure");
     }
+    return metadata;
+}
 
-    offset = 0;
+}  // namespace
+
+WeightFileMetadata WeightFile::inspect(const std::filesystem::path& path) {
+    return parse_metadata(read_file(path), path);
+}
+
+NetworkParameters WeightFile::load(const std::filesystem::path& path) {
+    const auto bytes = read_file(path);
+    const auto metadata = parse_metadata(bytes, path);
+    NetworkParameters parameters;
+    parameters.feature_count = metadata.feature_count;
+    parameters.accumulator_size = metadata.accumulator_size;
+    parameters.hidden_size = metadata.hidden_size;
+    parameters.output_scale = metadata.output_scale;
+    const auto payload = std::span<const std::uint8_t>(
+        bytes.data() + kWeightFileHeaderSize,
+        static_cast<std::size_t>(metadata.payload_size));
+
+    std::size_t offset = 0;
     parameters.white_bias =
         read_values(payload, offset, parameters.accumulator_size,
-                    transformer_scale);
+                    metadata.scales.transformer);
     parameters.black_bias =
         read_values(payload, offset, parameters.accumulator_size,
-                    transformer_scale);
+                    metadata.scales.transformer);
     const auto transformer_size =
         parameters.feature_count * parameters.accumulator_size;
     parameters.white_transformer =
-        read_values(payload, offset, transformer_size, transformer_scale);
+        read_values(payload, offset, transformer_size,
+                    metadata.scales.transformer);
     parameters.black_transformer =
-        read_values(payload, offset, transformer_size, transformer_scale);
+        read_values(payload, offset, transformer_size,
+                    metadata.scales.transformer);
     parameters.linear1 = read_values(
         payload, offset, parameters.hidden_size * parameters.accumulator_size * 2U,
-        dense_scale);
+        metadata.scales.dense);
     parameters.linear1_bias =
-        read_values(payload, offset, parameters.hidden_size, dense_scale);
+        read_values(payload, offset, parameters.hidden_size,
+                    metadata.scales.dense);
     parameters.linear2 = read_values(
         payload, offset, parameters.hidden_size * parameters.hidden_size,
-        dense_scale);
+        metadata.scales.dense);
     parameters.linear2_bias =
-        read_values(payload, offset, parameters.hidden_size, dense_scale);
+        read_values(payload, offset, parameters.hidden_size,
+                    metadata.scales.dense);
     parameters.output =
-        read_values(payload, offset, parameters.hidden_size, dense_scale);
-    parameters.output_bias = read_scaled_i16(payload, offset, dense_scale);
+        read_values(payload, offset, parameters.hidden_size,
+                    metadata.scales.dense);
+    parameters.output_bias =
+        read_scaled_i16(payload, offset, metadata.scales.dense);
     if (offset != payload.size()) {
         malformed(path, "payload decoding did not consume all data");
     }

@@ -159,6 +159,10 @@ void assert_rejected(const std::filesystem::path& path,
 
 int main() {
     const auto path = write_binary_fixture();
+    const auto metadata = nnue::WeightFile::inspect(path);
+    assert(metadata.version == nnue::kWeightFileVersion);
+    assert(metadata.scales.transformer == 1.0F);
+    assert(metadata.scales.dense == 1.0F);
     const auto network = nnue::NnueNetwork::load(path);
     assert(network.evaluate(chess::Position::startpos()) == 1);
 

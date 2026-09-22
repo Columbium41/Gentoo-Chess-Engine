@@ -16,14 +16,32 @@ inline constexpr std::uint32_t kHalfKpFeatureLayoutId = 1;
 
 // The fixed header is little-endian. The payload stores signed int16 values
 // in white/black bias, white/black transformer, linear1, linear1 bias,
-// linear2, linear2 bias, output, and output bias order.
+// linear2, linear2 bias, output, and output bias order. Python exporters must
+// preserve this v1 contract; provenance and score-unit metadata live beside
+// the binary file.
 struct QuantizationScales {
     float transformer = 1.0F;
     float dense = 1.0F;
 };
 
+struct WeightFileMetadata {
+    std::uint16_t version = 0;
+    std::uint16_t header_size = 0;
+    std::uint32_t feature_layout_id = 0;
+    std::size_t feature_count = 0;
+    std::size_t accumulator_size = 0;
+    std::size_t hidden_size = 0;
+    std::uint8_t transformer_bits = 0;
+    std::uint8_t dense_bits = 0;
+    QuantizationScales scales;
+    float output_scale = 0.0F;
+    std::uint64_t payload_size = 0;
+    std::uint32_t payload_checksum = 0;
+};
+
 class WeightFile {
 public:
+    static WeightFileMetadata inspect(const std::filesystem::path& path);
     static NetworkParameters load(const std::filesystem::path& path);
     static NnueNetwork load_network(const std::filesystem::path& path);
     static void save(const std::filesystem::path& path,
