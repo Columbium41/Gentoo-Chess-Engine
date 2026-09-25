@@ -14,6 +14,14 @@
 
 namespace search {
 
+class SearchStorage;
+
+#ifdef CHESS_ENGINE_NNUE_TEST_ACCESS
+namespace nnue_test_access {
+struct SearchStorageAccess;
+}  // namespace nnue_test_access
+#endif
+
 struct SearchResult {
     chess::Move best_move{};
     Score score = 0;
@@ -46,8 +54,12 @@ private:
     SearchResult result_;
     TranspositionTable transposition_table_;
     const eval::Evaluator* evaluator_ = nullptr;
+    bool nnue_rebuild_reference_ = false;
 
     friend void search(SearchStorage& storage, const SearchLimits& limits);
+#ifdef CHESS_ENGINE_NNUE_TEST_ACCESS
+    friend struct nnue_test_access::SearchStorageAccess;
+#endif
 };
 
 void search(SearchStorage& storage, const SearchLimits& limits);

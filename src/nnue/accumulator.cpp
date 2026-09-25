@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <stdexcept>
+#include <utility>
 
 namespace nnue {
 
@@ -46,6 +47,30 @@ void validate_feature_index(const NetworkParameters& parameters,
 }
 
 }  // namespace
+
+Accumulator::Accumulator(const NnueNetwork& network) noexcept
+    : network_(&network), network_identity_(network.identity_),
+      accumulator_size_(network.parameters_.accumulator_size) {}
+
+Accumulator::Accumulator(std::shared_ptr<const NnueNetwork> network) noexcept
+    : network_(network.get()), network_owner_(std::move(network)),
+      accumulator_size_(network_ == nullptr ? kAccumulatorSize
+                                             : network_->parameters_.accumulator_size) {
+    if (network_ != nullptr) {
+        network_identity_ = network_->identity_;
+    }
+}
+
+void Accumulator::require_live_network() const {
+    if (network_ == nullptr || network_identity_.expired()) {
+        throw std::logic_error("NNUE accumulator has no live network");
+    }
+}
+
+bool Accumulator::is_compatible(const NnueNetwork& network) const noexcept {
+    const auto identity = network_identity_.lock();
+    return identity != nullptr && identity == network.identity_;
+}
 
 FeatureIndex feature_index(chess::Square king_square, int relative_color,
                            chess::PieceType piece_type,
@@ -110,6 +135,7 @@ void Accumulator::rebuild_perspective(std::size_t perspective,
                                       const FeatureList& features) {
     features_[perspective] = features;
     values_[perspective].fill(0.0F);
+    precise_values_[perspective].fill(0.0);
     if (network_ == nullptr) {
         return;
     }
@@ -125,7 +151,7 @@ void Accumulator::rebuild_perspective(std::size_t perspective,
     assert(bias.size() == parameters.accumulator_size);
     for (std::size_t channel = 0; channel < parameters.accumulator_size;
          ++channel) {
-        values_[perspective][channel] = bias[channel];
+        precise_values_[perspective][channel] = bias[channel];
     }
     for (std::size_t index = 0; index < features.size; ++index) {
         const auto feature = features.indices[index];
@@ -134,8 +160,13 @@ void Accumulator::rebuild_perspective(std::size_t perspective,
                              parameters.accumulator_size;
         for (std::size_t channel = 0; channel < parameters.accumulator_size;
              ++channel) {
-            values_[perspective][channel] += transformer[offset + channel];
+            precise_values_[perspective][channel] += transformer[offset + channel];
         }
+    }
+    for (std::size_t channel = 0; channel < parameters.accumulator_size;
+         ++channel) {
+        values_[perspective][channel] =
+            static_cast<float>(precise_values_[perspective][channel]);
     }
 }
 
@@ -154,8 +185,35 @@ void Accumulator::add_transformer_row(std::size_t perspective,
                         parameters.accumulator_size;
     for (std::size_t channel = 0; channel < parameters.accumulator_size;
          ++channel) {
-        values_[perspective][channel] += sign * transformer[offset + channel];
+        precise_values_[perspective][channel] +=
+            static_cast<double>(sign) * transformer[offset + channel];
+        values_[perspective][channel] =
+            static_cast<float>(precise_values_[perspective][channel]);
     }
+}
+
+void Accumulator::add_feature(std::size_t perspective, FeatureIndex index) {
+    auto& features = features_[perspective];
+    const auto end = features.indices.begin() +
+                     static_cast<std::ptrdiff_t>(features.size);
+    const auto insertion = std::lower_bound(features.indices.begin(), end, index);
+    assert(insertion == end || *insertion != index);
+    assert(features.size < features.indices.size());
+    std::move_backward(insertion, end, end + 1);
+    *insertion = index;
+    ++features.size;
+    add_transformer_row(perspective, index, 1.0F);
+}
+
+void Accumulator::remove_feature(std::size_t perspective, FeatureIndex index) {
+    auto& features = features_[perspective];
+    const auto end = features.indices.begin() +
+                     static_cast<std::ptrdiff_t>(features.size);
+    const auto removal = std::lower_bound(features.indices.begin(), end, index);
+    assert(removal != end && *removal == index);
+    std::move(removal + 1, end, removal);
+    --features.size;
+    add_transformer_row(perspective, index, -1.0F);
 }
 
 bool Accumulator::same_features(const FeatureList& lhs,
@@ -170,6 +228,7 @@ bool Accumulator::same_features(const FeatureList& lhs,
 }
 
 void Accumulator::rebuild(const chess::Position& position) {
+    require_live_network();
     for (const auto perspective : {chess::Color::White, chess::Color::Black}) {
         const auto index = perspective_index(perspective);
         rebuild_perspective(index, collect_features(position, perspective));
@@ -178,6 +237,7 @@ void Accumulator::rebuild(const chess::Position& position) {
 
 void Accumulator::update(const chess::Position& before, chess::Move move,
                          const chess::Position& after) {
+    require_live_network();
     (void)move;
     for (const auto perspective : {chess::Color::White, chess::Color::Black}) {
         const auto index = perspective_index(perspective);
@@ -215,11 +275,94 @@ void Accumulator::update(const chess::Position& before, chess::Move move,
     }
 }
 
-bool Accumulator::equals_rebuild(const chess::Position& position) const {
-    Accumulator rebuilt;
-    if (network_ != nullptr) {
-        rebuilt.network_ = network_;
+void Accumulator::update(const chess::Position& after, chess::Move move,
+                         const chess::StateInfo& state) {
+    require_live_network();
+    apply_move(after, move, state, false);
+}
+
+void Accumulator::restore(const chess::Position& before, chess::Move move,
+                          const chess::StateInfo& state) {
+    require_live_network();
+    apply_move(before, move, state, true);
+}
+
+void Accumulator::apply_move(const chess::Position& position,
+                             chess::Move move,
+                             const chess::StateInfo& state, bool reverse) {
+    const auto moving_color = chess::piece_color(state.moving_piece);
+    const auto moving_type = chess::piece_type(state.moving_piece);
+    const auto moved_piece = move.flag == chess::MoveFlag::Promotion
+                                 ? chess::make_piece(moving_color, move.promotion)
+                                 : state.moving_piece;
+
+    for (const auto perspective : {chess::Color::White, chess::Color::Black}) {
+        const auto index = perspective_index(perspective);
+        if (moving_type == chess::PieceType::King &&
+            moving_color == perspective) {
+            rebuild_perspective(index, collect_features(position, perspective));
+            continue;
+        }
+
+        const auto feature_for = [&](chess::Piece piece, chess::Square square) {
+            const auto oriented_square = perspective == chess::Color::White
+                                             ? square
+                                             : mirror_rank(square);
+            const auto oriented_king = perspective == chess::Color::White
+                                          ? features_[index].king_square
+                                          : mirror_rank(features_[index].king_square);
+            const auto relative_color = chess::piece_color(piece) == perspective
+                                            ? 0
+                                            : 1;
+            return feature_index(oriented_king, relative_color,
+                                 chess::piece_type(piece), oriented_square);
+        };
+
+        if (moving_type != chess::PieceType::King) {
+            if (reverse) {
+                remove_feature(index, feature_for(moved_piece, move.to));
+                add_feature(index, feature_for(state.moving_piece, move.from));
+            } else {
+                remove_feature(index,
+                               feature_for(state.moving_piece, move.from));
+                add_feature(index, feature_for(moved_piece, move.to));
+            }
+        }
+        if (state.captured_piece != chess::Piece::Empty) {
+            if (reverse) {
+                add_feature(index, feature_for(state.captured_piece,
+                                               state.captured_square));
+            } else {
+                remove_feature(index, feature_for(state.captured_piece,
+                                                  state.captured_square));
+            }
+        }
+        if (move.flag == chess::MoveFlag::Castle) {
+            const auto rank = moving_color == chess::Color::White ? 0U : 7U;
+            const auto rook_from = chess::make_square(
+                chess::file_of(move.to) == 6U ? 7U : 0U,
+                static_cast<std::uint8_t>(rank));
+            const auto rook_to = chess::make_square(
+                chess::file_of(move.to) == 6U ? 5U : 3U,
+                static_cast<std::uint8_t>(rank));
+            const auto rook = chess::make_piece(moving_color,
+                                                 chess::PieceType::Rook);
+            if (reverse) {
+                remove_feature(index, feature_for(rook, rook_to));
+                add_feature(index, feature_for(rook, rook_from));
+            } else {
+                remove_feature(index, feature_for(rook, rook_from));
+                add_feature(index, feature_for(rook, rook_to));
+            }
+        }
     }
+}
+
+bool Accumulator::equals_rebuild(const chess::Position& position) const {
+    if (network_ == nullptr || network_identity_.expired()) {
+        return false;
+    }
+    Accumulator rebuilt(*this);
     rebuilt.rebuild(position);
 
     for (const auto perspective : {chess::Color::White, chess::Color::Black}) {
@@ -243,11 +386,8 @@ bool Accumulator::equals_rebuild(const chess::Position& position) const {
 }
 
 std::span<const float> Accumulator::values(chess::Color color) const noexcept {
-    const auto size = network_ == nullptr
-                          ? kAccumulatorSize
-                          : network_->parameters().accumulator_size;
     return std::span<const float>(values_[perspective_index(color)].data(),
-                                  size);
+                                  accumulator_size_);
 }
 
 std::span<const FeatureIndex> Accumulator::features(

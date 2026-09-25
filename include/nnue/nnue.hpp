@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <memory>
 #include <vector>
 
 #include "chess/position.hpp"
@@ -9,6 +10,9 @@
 namespace nnue {
 
 using Score = int;
+
+class Accumulator;
+struct NetworkIdentity {};
 
 inline constexpr std::size_t kFeatureCount = 40960;
 inline constexpr std::size_t kAccumulatorSize = 256;
@@ -44,15 +48,25 @@ public:
 
     Score evaluate(const chess::Position& position) const;
     float evaluate_float(const chess::Position& position) const;
+    Score evaluate(const Accumulator& accumulator,
+                   chess::Color side_to_move) const;
+
+    NnueNetwork(const NnueNetwork& other);
+    NnueNetwork& operator=(const NnueNetwork& other);
+    NnueNetwork(NnueNetwork&& other);
+    NnueNetwork& operator=(NnueNetwork&& other);
 
     const NetworkParameters& parameters() const noexcept {
         return parameters_;
     }
 
 private:
+    friend class Accumulator;
+
     explicit NnueNetwork(NetworkParameters parameters);
 
     NetworkParameters parameters_;
+    std::shared_ptr<const NetworkIdentity> identity_;
 };
 
 }  // namespace nnue

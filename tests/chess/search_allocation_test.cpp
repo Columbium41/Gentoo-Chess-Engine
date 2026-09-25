@@ -4,10 +4,12 @@
 #include <new>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include "chess/movegen.hpp"
 #include "chess/position.hpp"
 #include "eval/evaluator.hpp"
+#include "nnue/nnue.hpp"
 #include "search/search.hpp"
 
 namespace {
@@ -16,6 +18,24 @@ namespace {
 // around setup. This also checks SearchController's actual worker entry path.
 thread_local bool track_allocations = true;
 thread_local std::size_t allocation_count = 0;
+
+std::shared_ptr<const nnue::NnueNetwork> fixed_nnue_network() {
+    nnue::NetworkParameters parameters;
+    parameters.accumulator_size = 1;
+    parameters.hidden_size = 1;
+    parameters.white_bias.assign(1U, 0.0F);
+    parameters.black_bias.assign(1U, 0.0F);
+    parameters.white_transformer.assign(parameters.feature_count, 0.0F);
+    parameters.black_transformer.assign(parameters.feature_count, 0.0F);
+    parameters.linear1.assign(2U, 0.0F);
+    parameters.linear1_bias.assign(1U, 0.0F);
+    parameters.linear2.assign(1U, 0.0F);
+    parameters.linear2_bias.assign(1U, 0.0F);
+    parameters.output.assign(1U, 0.0F);
+    parameters.output_bias = 37.0F;
+    return std::make_shared<const nnue::NnueNetwork>(
+        nnue::NnueNetwork::from_parameters(std::move(parameters)));
+}
 
 }  // namespace
 
@@ -135,4 +155,32 @@ int main() {
         controller.wait();
     }
     assert(reports == 2);
+
+    const eval::Evaluator nnue_evaluator(fixed_nnue_network());
+    search::SearchStorage nnue_storage;
+    nnue_storage.set_position(controller_position);
+    nnue_storage.set_evaluator(&nnue_evaluator);
+    for (int iteration = 0; iteration < 2; ++iteration) {
+        allocation_count = 0;
+        track_allocations = true;
+        search::search(nnue_storage, controller_limits);
+        track_allocations = false;
+        assert(allocation_count == 0U);
+        assert(nnue_storage.result().depth == 1);
+    }
+
+    int nnue_reports = 0;
+    search::SearchController nnue_controller(
+        [&](const search::SearchResult& result) {
+            track_allocations = false;
+            assert(allocation_count == 0U);
+            assert(result.depth == 1);
+            ++nnue_reports;
+        });
+    nnue_controller.set_evaluator(&nnue_evaluator);
+    for (int iteration = 0; iteration < 2; ++iteration) {
+        nnue_controller.start(controller_position, controller_limits);
+        nnue_controller.wait();
+    }
+    assert(nnue_reports == 2);
 }

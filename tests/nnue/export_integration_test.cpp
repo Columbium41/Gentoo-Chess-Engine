@@ -1,7 +1,14 @@
 #include <cassert>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <string_view>
+#include <variant>
 
+#include "chess/fen.hpp"
 #include "chess/position.hpp"
 #include "nnue/nnue.hpp"
 #include "nnue/weight_file.hpp"
@@ -38,9 +45,76 @@ std::filesystem::path temporary_path() {
             ".nnue");
 }
 
+chess::Position position_from_fen(std::string_view fen) {
+    auto parsed = chess::parse_fen(fen);
+    assert(std::holds_alternative<chess::Position>(parsed));
+    return std::get<chess::Position>(std::move(parsed));
+}
+
+void assert_parity_cases(const std::filesystem::path& cases_path,
+                         const nnue::NnueNetwork& network, double tolerance) {
+    if (!std::isfinite(tolerance) || tolerance < 0.0) {
+        throw std::invalid_argument("parity tolerance must be non-negative");
+    }
+    std::ifstream input(cases_path);
+    if (!input) {
+        throw std::runtime_error("unable to open parity cases '" +
+                                 cases_path.string() + "'");
+    }
+
+    std::string line;
+    std::size_t line_number = 0;
+    std::size_t case_count = 0;
+    while (std::getline(input, line)) {
+        ++line_number;
+        if (line.empty() || line.front() == '#') {
+            continue;
+        }
+        const auto separator = line.find('\t');
+        if (separator == std::string::npos) {
+            throw std::runtime_error("parity case " +
+                                     std::to_string(line_number) +
+                                     " is missing its tab separator");
+        }
+
+        std::size_t parsed_characters = 0;
+        const auto expected = std::stod(line.substr(0, separator),
+                                        &parsed_characters);
+        if (parsed_characters != separator || !std::isfinite(expected)) {
+            throw std::runtime_error("parity case " +
+                                     std::to_string(line_number) +
+                                     " has an invalid expected score");
+        }
+        const auto fen = line.substr(separator + 1U);
+        const auto parsed = chess::parse_fen(fen);
+        if (!std::holds_alternative<chess::Position>(parsed)) {
+            throw std::runtime_error("parity case " +
+                                     std::to_string(line_number) +
+                                     " has an invalid FEN");
+        }
+        const auto actual = network.evaluate(
+            std::get<chess::Position>(parsed));
+        if (std::abs(static_cast<double>(actual) - expected) > tolerance) {
+            throw std::runtime_error(
+                "parity mismatch on case " + std::to_string(line_number) +
+                ": expected " + std::to_string(expected) + ", got " +
+                std::to_string(actual));
+        }
+        ++case_count;
+    }
+    if (case_count == 0U) {
+        throw std::runtime_error("parity cases file is empty");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc != 1 && argc != 2 && argc != 4) {
+        std::cerr << "usage: nnue_export_integration_test [network [cases "
+                     "tolerance]]\n";
+        return 2;
+    }
     const auto path = argc > 1 ? std::filesystem::path(argv[1])
                                : temporary_path();
     if (argc == 1) {
@@ -65,9 +139,24 @@ int main(int argc, char** argv) {
     const auto parameters = nnue::WeightFile::load(path);
     assert(parameters.output_scale == metadata.output_scale);
     const auto network = nnue::NnueNetwork::from_parameters(parameters);
-    const auto score = network.evaluate(chess::Position::startpos());
-    assert(score >= -30000 && score <= 30000);
-    if (argc == 1) {
+    if (argc > 1) {
+        if (argc == 4) {
+            try {
+                assert_parity_cases(argv[2], network, std::stod(argv[3]));
+            } catch (const std::exception& exception) {
+                std::cerr << exception.what() << '\n';
+                return 1;
+            }
+            return 0;
+        }
+        const auto white_to_move = position_from_fen(
+            "8/8/8/8/8/8/1p6/K1k5 w - - 0 1");
+        const auto black_to_move = position_from_fen(
+            "8/8/8/8/8/8/1p6/K1k5 b - - 0 1");
+        assert(network.evaluate(white_to_move) == 190);
+        assert(network.evaluate(black_to_move) == 70);
+    } else {
+        const auto score = network.evaluate(chess::Position::startpos());
         assert(score == 125);
         std::filesystem::remove(path);
     }

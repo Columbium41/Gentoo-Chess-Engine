@@ -1,0 +1,146 @@
+import json
+import os
+import random
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+try:
+    import chess
+except ModuleNotFoundError:
+    chess = None
+
+try:
+    import numpy
+except ModuleNotFoundError:
+    numpy = None
+
+try:
+    import torch
+except ModuleNotFoundError:
+    torch = None
+
+from training.nnue.export import export_checkpoint
+from training.nnue.features import feature_indices
+from training.nnue.model import NnueModel
+
+
+OUTPUT_SCALE = 100.0
+TRANSFORMER_SCALE = 0.001
+DENSE_SCALE = 0.001
+PARITY_TOLERANCE = 2.0
+
+
+def _missing_dependencies():
+    return [
+        name
+        for name, module in (("torch", torch), ("numpy", numpy), ("python-chess", chess))
+        if module is None
+    ]
+
+
+def _positions():
+    golden = [
+        "startpos",
+        "r1bqk2r/pppp1ppp/2n2n2/4p3/1b2P3/2N2N2/PPPP1PPP/R1BQKB1R w KQkq - 2 5",
+        "8/2p5/3p4/3P4/4k3/8/4K3/8 b - - 0 1",
+        "4k3/2p5/8/1P1p4/3P4/8/4K3/8 w - - 0 1",
+    ]
+    positions = [chess.Board() if fen == "startpos" else chess.Board(fen) for fen in golden]
+    randomizer = random.Random(0x5EED5EED)
+    for game in range(4):
+        board = chess.Board()
+        for _ in range(10 + game * 3):
+            moves = list(board.legal_moves)
+            if not moves or board.is_game_over():
+                break
+            board.push(moves[randomizer.randrange(len(moves))])
+        positions.append(board)
+    return positions
+
+
+def _write_cases(path, model):
+    with path.open("w", encoding="utf-8") as output:
+        for board in _positions():
+            white, black = feature_indices(board)
+            with torch.no_grad():
+                score = model(
+                    [white], [black], side_to_move=board.turn
+                ).item() * OUTPUT_SCALE
+            output.write(f"{score:.9f}\t{board.fen()}\n")
+
+
+class RealExportParityTest(unittest.TestCase):
+    def test_real_model_checkpoint_matches_cpp_on_golden_and_random_positions(self):
+        missing = _missing_dependencies()
+        if missing:
+            self.fail(
+                "REAL NNUE PARITY BLOCKED: missing dependencies: "
+                + ", ".join(missing)
+                + ". Install the training dependencies; this acceptance test is "
+                "required and is intentionally not skipped."
+            )
+
+        binary = Path(
+            os.environ.get(
+                "NNUE_EXPORT_INTEGRATION_TEST",
+                Path(__file__).resolve().parents[2]
+                / "build"
+                / "nnue_export_integration_test",
+            )
+        )
+        self.assertTrue(
+            binary.is_file(),
+            "REAL NNUE PARITY BLOCKED: required C++ integration executable is "
+            f"missing: {binary}",
+        )
+
+        torch.manual_seed(0x5EED5EED)
+        model = NnueModel(accumulator_size=4, hidden_size=4)
+        with torch.no_grad():
+            for parameter in model.parameters():
+                parameter.uniform_(-0.08, 0.08)
+        model.eval()
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            checkpoint = root / "real-model.pt"
+            network = root / "real-model.nnue"
+            manifest = root / "real-model.manifest.json"
+            cases = root / "real-model-cases.tsv"
+            torch.save(
+                {
+                    "state_dict": model.state_dict(),
+                    "metadata": {
+                        "parity_seed": 0x5EED5EED,
+                        "model": "NnueModel",
+                    },
+                },
+                checkpoint,
+            )
+            export_checkpoint(
+                checkpoint,
+                network,
+                manifest,
+                transformer_scale=TRANSFORMER_SCALE,
+                dense_scale=DENSE_SCALE,
+                output_scale=OUTPUT_SCALE,
+            )
+            _write_cases(cases, model)
+
+            saved_manifest = json.loads(manifest.read_text(encoding="utf-8"))
+            self.assertEqual(saved_manifest["architecture"]["accumulator_size"], 4)
+            self.assertEqual(saved_manifest["architecture"]["hidden_size"], 4)
+            self.assertEqual(saved_manifest["score_contract"]["output_scale"], OUTPUT_SCALE)
+            result = subprocess.run(
+                [str(binary), str(network), str(cases), str(PARITY_TOLERANCE)],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -19,6 +19,12 @@ Makefile
 /tools/*-results.tsv
 /training/match-results.json
 /training/match-results.pgn
+/training/.venv/
+/data/
+/checkpoints/
+/training/data/
+/training/checkpoints/
+*.nnue
 /training/__pycache__/
 *.py[cod]
 

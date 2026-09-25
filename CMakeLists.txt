@@ -181,6 +181,26 @@ if(BUILD_TESTING)
     target_link_libraries(nnue_export_integration_test PRIVATE chess_core)
     add_test(NAME nnue_export_integration COMMAND nnue_export_integration_test)
 
+    add_executable(nnue_transition_test
+        tests/nnue/nnue_transition_test.cpp)
+    target_link_libraries(nnue_transition_test PRIVATE chess_core)
+    if(CMAKE_BUILD_TYPE)
+        set(nnue_build_type "${CMAKE_BUILD_TYPE}")
+    else()
+        set(nnue_build_type "unknown")
+    endif()
+    target_compile_definitions(nnue_transition_test PRIVATE
+        NNUE_BUILD_TYPE="${nnue_build_type}"
+        CHESS_ENGINE_NNUE_TEST_ACCESS=1)
+    add_test(NAME nnue_transition COMMAND nnue_transition_test)
+
+    add_executable(nnue_search_integration_test
+        tests/nnue/nnue_search_integration_test.cpp)
+    target_link_libraries(nnue_search_integration_test PRIVATE chess_core)
+    target_compile_definitions(nnue_search_integration_test PRIVATE
+        CHESS_ENGINE_NNUE_TEST_ACCESS=1)
+    add_test(NAME nnue_search_integration COMMAND nnue_search_integration_test)
+
     set(chess_test_targets
         chess_bitboard_test
         opening_book_test
@@ -200,6 +220,8 @@ if(BUILD_TESTING)
         weight_file_test
         uci_nnue_test
         nnue_export_integration_test
+        nnue_transition_test
+        nnue_search_integration_test
     )
     foreach(chess_test_target IN LISTS chess_test_targets)
         if(MSVC)

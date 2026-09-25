@@ -5,9 +5,11 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 #include "chess/movegen.hpp"
 #include "chess/zobrist.hpp"
+#include "nnue/accumulator.hpp"
 #include "search/move_ordering.hpp"
 
 namespace search {
@@ -44,12 +46,19 @@ struct SearchContext {
     MoveOrderingState move_ordering{};
     std::array<PrincipalVariation, kMaxPly> pv_table{};
     std::array<int, kMaxPly> pv_lengths{};
+    std::array<chess::StateInfo, kMaxPly> move_states{};
+    std::optional<nnue::Accumulator> accumulator;
 
     SearchContext(const SearchLimits& search_limits,
                   TranspositionTable* table,
-                  const eval::Evaluator* selected_evaluator)
+                  const eval::Evaluator* selected_evaluator,
+                  bool nnue_rebuild_reference)
         : limits(search_limits), transposition_table(table),
           evaluator(selected_evaluator) {
+        if (!nnue_rebuild_reference && evaluator != nullptr &&
+            evaluator->uses_nnue()) {
+            accumulator.emplace(evaluator->make_accumulator());
+        }
         if (limits.move_time) {
             deadline = std::chrono::steady_clock::now() + *limits.move_time;
         }
@@ -86,9 +95,28 @@ struct SearchContext {
 };
 
 Score evaluate_fast(const chess::Position& position,
-                   const eval::Evaluator* evaluator) {
-    return evaluator == nullptr ? eval::evaluate_classical_fast(position)
-                                 : evaluator->evaluate_fast(position);
+                    const SearchContext& context) {
+    return context.evaluator == nullptr
+               ? eval::evaluate_classical_fast(position)
+               : context.evaluator->evaluate_fast(
+                     position, context.accumulator ? &*context.accumulator
+                                                  : nullptr);
+}
+
+void make_search_move(chess::Position& position, chess::Move move,
+                      chess::StateInfo& state, SearchContext& context) {
+    chess::make_move(position, move, state);
+    if (context.accumulator) {
+        context.accumulator->update(position, move, state);
+    }
+}
+
+void unmake_search_move(chess::Position& position, chess::Move move,
+                        const chess::StateInfo& state, SearchContext& context) {
+    chess::unmake_move(position, move, state);
+    if (context.accumulator) {
+        context.accumulator->restore(position, move, state);
+    }
 }
 
 bool is_capture(const chess::Position& position, const chess::Move& move) {
@@ -269,7 +297,7 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
     // and the first two plies always search every candidate, and razoring first
     // searches tactical moves in quiescence.
     if (!pv_node && !in_check && depth <= 2 && ply > 1) {
-        static_eval = evaluate_fast(position, context.evaluator);
+        static_eval = evaluate_fast(position, context);
         have_static_eval = true;
         if (static_eval + kRazorMargin * depth <= alpha) {
             auto& razor_pv =
@@ -301,13 +329,13 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
         const auto quiet = !is_capture(position, move) &&
                            move.promotion == chess::PieceType::None;
         const bool reduced = quiet && !in_check && depth >= 3 && index >= 3;
-        chess::StateInfo state;
-        chess::make_move(position, move, state);
+        auto& state = context.move_states[static_cast<std::size_t>(ply)];
+        make_search_move(position, move, state, context);
         const bool gives_check = position.in_check(chess::opposite(side));
         if (have_static_eval && quiet && !gives_check &&
             static_eval + kFutilityMargin * depth <= alpha) {
             ++context.futility_prunes;
-            chess::unmake_move(position, move, state);
+            unmake_search_move(position, move, state, context);
             continue;
         }
         auto& child_pv =
@@ -331,7 +359,7 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
                                  ply + 1, context, child_pv, child_length);
             }
         }
-        chess::unmake_move(position, move, state);
+        unmake_search_move(position, move, state, context);
 
         if (context.stopped) {
             return 0;
@@ -398,16 +426,16 @@ Score quiescence(chess::Position& position, Score alpha, Score beta, int ply,
     auto moves = chess::generate_quiescence_moves(position);
 
     if (ply >= kMaxPly - 1) {
-        return evaluate_fast(position, context.evaluator);
+        return evaluate_fast(position, context);
     }
     if (quiescence_ply >= kMaxQuiescencePly && !in_check) {
-        return evaluate_fast(position, context.evaluator);
+        return evaluate_fast(position, context);
     }
 
     Score best_score = -kInfinity;
     bool found_move = false;
     if (!in_check) {
-        const auto stand_pat = evaluate_fast(position, context.evaluator);
+        const auto stand_pat = evaluate_fast(position, context);
         if (stand_pat >= beta) {
             return stand_pat;
         }
@@ -423,8 +451,8 @@ Score quiescence(chess::Position& position, Score alpha, Score beta, int ply,
         context.move_ordering.hash_move = std::nullopt;
         pick_next_move(position, moves, context.move_ordering, ply, index);
         const auto move = moves.moves[index];
-        chess::StateInfo state;
-        chess::make_move(position, move, state);
+        auto& state = context.move_states[static_cast<std::size_t>(ply)];
+        make_search_move(position, move, state, context);
 
         auto& child_pv =
             context.pv_table[static_cast<std::size_t>(ply + 1)];
@@ -433,7 +461,7 @@ Score quiescence(chess::Position& position, Score alpha, Score beta, int ply,
         const auto score =
             -quiescence(position, -beta, -alpha, ply + 1,
                         quiescence_ply + 1, context, child_pv, child_length);
-        chess::unmake_move(position, move, state);
+        unmake_search_move(position, move, state, context);
         if (context.stopped) {
             return 0;
         }
@@ -491,8 +519,8 @@ bool search_root(chess::Position& position, const chess::MoveList& root_moves,
         pick_next_move(position, moves, context.move_ordering, 0, index);
         const auto move = moves.moves[index];
         const bool prefer_tie = found_move && rank(move) < rank(best_move);
-        chess::StateInfo state;
-        chess::make_move(position, move, state);
+        auto& state = context.move_states[0];
+        make_search_move(position, move, state, context);
         auto& child_pv = context.pv_table[1];
         auto& child_length = context.pv_lengths[1];
         Score score = 0;
@@ -524,7 +552,7 @@ bool search_root(chess::Position& position, const chess::MoveList& root_moves,
                                  context, child_pv, child_length);
             }
         }
-        chess::unmake_move(position, move, state);
+        unmake_search_move(position, move, state, context);
         if (context.stopped) {
             return false;
         }
@@ -567,7 +595,7 @@ int maximum_depth(const SearchLimits& limits) {
 
 void run_search(chess::Position& position, const SearchLimits& limits,
                 SearchResult& result, TranspositionTable* transposition_table,
-                const eval::Evaluator* evaluator) {
+                const eval::Evaluator* evaluator, bool nnue_rebuild_reference) {
     result.best_move = {};
     result.score = 0;
     result.depth = 0;
@@ -579,9 +607,13 @@ void run_search(chess::Position& position, const SearchLimits& limits,
     result.futility_prunes = 0;
     result.razor_prunes = 0;
     result.principal_variation.clear();
-    SearchContext context(limits, transposition_table, evaluator);
+    SearchContext context(limits, transposition_table, evaluator,
+                          nnue_rebuild_reference);
     position.reserve_history(
         position.history().size() + static_cast<std::size_t>(kMaxPly));
+    if (context.accumulator) {
+        context.accumulator->rebuild(position);
+    }
     const auto root_moves = chess::generate_legal_moves(position);
     if (root_moves.size == 0) {
         result.score = position.in_check(position.side_to_move())
@@ -608,7 +640,7 @@ void run_search(chess::Position& position, const SearchLimits& limits,
     }
     PrincipalVariation best_pv{};
     int best_pv_length = 0;
-    Score best_score = evaluate_fast(position, evaluator);
+    Score best_score = evaluate_fast(position, context);
     std::optional<chess::Move> root_tt_move;
     if (transposition_table != nullptr && tt_reuse_allowed(position)) {
         if (const auto* entry = transposition_table->probe(position.key());
@@ -732,14 +764,15 @@ const SearchResult& SearchStorage::result() const noexcept {
 
 SearchResult search(chess::Position position, const SearchLimits& limits) {
     SearchResult result;
-    run_search(position, limits, result, nullptr, nullptr);
+    run_search(position, limits, result, nullptr, nullptr, false);
     return result;
 }
 
 void search(SearchStorage& storage, const SearchLimits& limits) {
     storage.transposition_table_.new_search();
     run_search(storage.position_, limits, storage.result_,
-               &storage.transposition_table_, storage.evaluator_);
+               &storage.transposition_table_, storage.evaluator_,
+               storage.nnue_rebuild_reference_);
 }
 
 SearchController::SearchController(

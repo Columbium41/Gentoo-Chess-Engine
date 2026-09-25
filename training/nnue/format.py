@@ -260,3 +260,41 @@ def read_header(path: Path) -> WeightFileHeader:
     if zlib.crc32(payload) & 0xFFFFFFFF != header.payload_crc32:
         raise ValueError("NNUE payload checksum failure")
     return header
+
+
+def read_weight_file(
+    path: Path,
+) -> tuple[WeightFileHeader, dict[str, list[float] | float]]:
+    """Read the validated v1 payload in its documented dequantized order."""
+    header = read_header(path)
+    payload = path.read_bytes()[HEADER_SIZE:]
+    offset = 0
+
+    def read_values(count: int, scale: float) -> list[float]:
+        nonlocal offset
+        values = [
+            struct.unpack_from("<h", payload, offset + index * 2)[0] * scale
+            for index in range(count)
+        ]
+        offset += count * 2
+        return values
+
+    transformer_count = header.feature_count * header.accumulator_size
+    dense_input_count = header.hidden_size * header.accumulator_size * 2
+    values: dict[str, list[float] | float] = {
+        "white_bias": read_values(header.accumulator_size, header.transformer_scale),
+        "black_bias": read_values(header.accumulator_size, header.transformer_scale),
+        "white_transformer": read_values(transformer_count, header.transformer_scale),
+        "black_transformer": read_values(transformer_count, header.transformer_scale),
+        "linear1": read_values(dense_input_count, header.dense_scale),
+        "linear1_bias": read_values(header.hidden_size, header.dense_scale),
+        "linear2": read_values(
+            header.hidden_size * header.hidden_size, header.dense_scale
+        ),
+        "linear2_bias": read_values(header.hidden_size, header.dense_scale),
+        "output": read_values(header.hidden_size, header.dense_scale),
+    }
+    values["output_bias"] = read_values(1, header.dense_scale)[0]
+    if offset != len(payload):
+        raise ValueError("NNUE payload decoding did not consume all data")
+    return header, values

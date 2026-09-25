@@ -95,7 +95,36 @@ void validate_dimensions(const NetworkParameters& parameters,
 }  // namespace
 
 NnueNetwork::NnueNetwork(NetworkParameters parameters)
-    : parameters_(std::move(parameters)) {}
+    : parameters_(std::move(parameters)),
+      identity_(std::make_shared<NetworkIdentity>()) {}
+
+NnueNetwork::NnueNetwork(const NnueNetwork& other)
+    : parameters_(other.parameters_),
+      identity_(std::make_shared<NetworkIdentity>()) {}
+
+NnueNetwork& NnueNetwork::operator=(const NnueNetwork& other) {
+    if (this != &other) {
+        parameters_ = other.parameters_;
+        identity_ = std::make_shared<NetworkIdentity>();
+    }
+    return *this;
+}
+
+NnueNetwork::NnueNetwork(NnueNetwork&& other)
+    : parameters_(std::move(other.parameters_)),
+      identity_(std::make_shared<NetworkIdentity>()) {
+    other.identity_.reset();
+}
+
+NnueNetwork& NnueNetwork::operator=(NnueNetwork&& other) {
+    if (this != &other) {
+        auto identity = std::make_shared<NetworkIdentity>();
+        parameters_ = std::move(other.parameters_);
+        identity_ = std::move(identity);
+        other.identity_.reset();
+    }
+    return *this;
+}
 
 NnueNetwork NnueNetwork::from_parameters(NetworkParameters parameters) {
     return NnueNetwork(std::move(parameters));
@@ -226,61 +255,81 @@ NnueNetwork NnueNetwork::load(const std::filesystem::path& weights) {
     return NnueNetwork(std::move(parameters));
 }
 
-float NnueNetwork::evaluate_float(const chess::Position& position) const {
-    Accumulator accumulator(*this);
-    accumulator.rebuild(position);
+namespace {
 
+float evaluate_accumulator(const NetworkParameters& parameters,
+                           const Accumulator& accumulator,
+                           chess::Color side_to_move) {
     std::array<float, kAccumulatorSize * 2U> input{};
     const auto white = accumulator.values(chess::Color::White);
     const auto black = accumulator.values(chess::Color::Black);
-    const auto first = position.side_to_move() == chess::Color::White ? white
-                                                                        : black;
-    const auto second = position.side_to_move() == chess::Color::White ? black
-                                                                         : white;
-    for (std::size_t index = 0; index < parameters_.accumulator_size; ++index) {
+    const auto first = side_to_move == chess::Color::White ? white : black;
+    const auto second = side_to_move == chess::Color::White ? black : white;
+    for (std::size_t index = 0; index < parameters.accumulator_size; ++index) {
         input[index] = std::clamp(first[index], 0.0F, 1.0F);
-        input[parameters_.accumulator_size + index] =
+        input[parameters.accumulator_size + index] =
             std::clamp(second[index], 0.0F, 1.0F);
     }
 
     std::array<float, kHiddenSize> hidden{};
-    const auto input_size = parameters_.accumulator_size * 2U;
-    for (std::size_t row = 0; row < parameters_.hidden_size; ++row) {
-        float value = parameters_.linear1_bias[row];
+    const auto input_size = parameters.accumulator_size * 2U;
+    for (std::size_t row = 0; row < parameters.hidden_size; ++row) {
+        float value = parameters.linear1_bias[row];
         const auto offset = row * input_size;
         for (std::size_t column = 0; column < input_size; ++column) {
-            value += parameters_.linear1[offset + column] * input[column];
+            value += parameters.linear1[offset + column] * input[column];
         }
         hidden[row] = std::clamp(value, 0.0F, 1.0F);
     }
 
     std::array<float, kHiddenSize> second_hidden{};
-    for (std::size_t row = 0; row < parameters_.hidden_size; ++row) {
-        float value = parameters_.linear2_bias[row];
-        const auto offset = row * parameters_.hidden_size;
-        for (std::size_t column = 0; column < parameters_.hidden_size;
+    for (std::size_t row = 0; row < parameters.hidden_size; ++row) {
+        float value = parameters.linear2_bias[row];
+        const auto offset = row * parameters.hidden_size;
+        for (std::size_t column = 0; column < parameters.hidden_size;
              ++column) {
-            value += parameters_.linear2[offset + column] * hidden[column];
+            value += parameters.linear2[offset + column] * hidden[column];
         }
         second_hidden[row] = std::clamp(value, 0.0F, 1.0F);
     }
 
-    float output = parameters_.output_bias;
-    for (std::size_t index = 0; index < parameters_.hidden_size; ++index) {
-        output += parameters_.output[index] * second_hidden[index];
+    float output = parameters.output_bias;
+    for (std::size_t index = 0; index < parameters.hidden_size; ++index) {
+        output += parameters.output[index] * second_hidden[index];
     }
-    return output * parameters_.output_scale;
+    return output * parameters.output_scale;
+}
+
+Score rounded_score(float value) {
+    const auto rounded = std::lround(value);
+    if (rounded > static_cast<long>(std::numeric_limits<Score>::max())) {
+        return std::numeric_limits<Score>::max();
+    }
+    if (rounded < static_cast<long>(std::numeric_limits<Score>::min())) {
+        return std::numeric_limits<Score>::min();
+    }
+    return static_cast<Score>(rounded);
+}
+
+}  // namespace
+
+float NnueNetwork::evaluate_float(const chess::Position& position) const {
+    Accumulator accumulator(*this);
+    accumulator.rebuild(position);
+    return evaluate_accumulator(parameters_, accumulator, position.side_to_move());
 }
 
 Score NnueNetwork::evaluate(const chess::Position& position) const {
-    const auto value = std::lround(evaluate_float(position));
-    if (value > static_cast<long>(std::numeric_limits<Score>::max())) {
-        return std::numeric_limits<Score>::max();
+    return rounded_score(evaluate_float(position));
+}
+
+Score NnueNetwork::evaluate(const Accumulator& accumulator,
+                            chess::Color side_to_move) const {
+    if (!accumulator.is_compatible(*this)) {
+        throw std::invalid_argument("NNUE accumulator belongs to another network");
     }
-    if (value < static_cast<long>(std::numeric_limits<Score>::min())) {
-        return std::numeric_limits<Score>::min();
-    }
-    return static_cast<Score>(value);
+    return rounded_score(evaluate_accumulator(parameters_, accumulator,
+                                             side_to_move));
 }
 
 }  // namespace nnue

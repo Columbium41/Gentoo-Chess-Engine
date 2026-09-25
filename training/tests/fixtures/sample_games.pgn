@@ -1,0 +1,27 @@
+[Event "Phase 6.2 Fixture"]
+[Site "local"]
+[Date "2026.09.24"]
+[Round "1"]
+[White "Fixture White"]
+[Black "Fixture Black"]
+[GameId "fixture-1"]
+[Variant "Standard"]
+[Result "*"]
+
+1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 5. O-O Be7
+6. Re1 b5 7. Bb3 d6 8. c3 O-O 9. h3 Nb8 10. d4 c6 *
+
+[Event "Phase 6.2 Endgame Fixture"]
+[Site "local"]
+[Date "2026.09.24"]
+[Round "2"]
+[White "Endgame White"]
+[Black "Endgame Black"]
+[GameId "fixture-endgame"]
+[Variant "Standard"]
+[SetUp "1"]
+[FEN "8/8/8/8/8/4K3/3P4/4k3 w - - 0 1"]
+[Result "*"]
+
+1. d4 Kf1 2. Kf3 Ke1 3. Kg3 Kf1 4. Kf3 Ke1 5. Ke3 Kf1
+6. Kd3 *

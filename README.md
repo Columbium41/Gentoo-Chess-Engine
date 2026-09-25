@@ -137,4 +137,57 @@ The helper tests run with Python 3.11 without optional dependencies. A real
 engine match requires `python-chess`; the 200-game comparison was not run in
 this checkout because that package is absent.
 
+## Phase 6 self-play shards
+
+Generate deterministic self-play games with one UCI process per game. The
+driver fixes the search depth, hash size, single-threaded configuration, and
+book-off setting; `--seed` controls game IDs and sampling. Supplying
+`--teacher` labels the deduplicated, source/phase-balanced positions before
+the JSONL shard and manifest are published:
+
+```sh
+python3.11 training/selfplay.py ./build/chess_engine \
+  --teacher /absolute/path/to/stronger-engine \
+  --games 16 --depth 8 --max-plies 512 --seed 0 \
+  --output data/selfplay.jsonl \
+  --pgn data/selfplay.pgn \
+  --manifest data/selfplay.manifest.json
+```
+
+Use `--master-positions` to mix Phase 6.2 JSONL records after Zobrist/FEN
+deduplication and equal source/phase balancing. The manifest records both
+engine identities/configurations, per-game seeds, source and phase counts,
+teacher score contract, output checksums, and replay metadata. A failed,
+crashed, illegal, or timed-out engine leaves no completed shard artifacts.
+
+## NNUE transition benchmark
+
+Build an optimized configuration before measuring NNUE candidates:
+
+```sh
+cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release
+cmake --build build-release --parallel
+tools/nnue_bench.sh \
+  ./build-release/chess_engine \
+  /absolute/path/to/candidate.nnue \
+  tools/opening_positions.epd \
+  build-release/nnue-transition-results.tsv
+```
+
+The benchmark runs the production full-refresh and accumulator-update
+evaluation APIs, asserts score parity for every transition, then searches the
+fixed tactical, benchmark, and opening suites with `NNUEFile` enabled. The TSV
+report records median evaluation throughput,
+network load time, file size, output scale, network SHA-256, feature layout,
+quantization scales, compiler/build type, host, seed, per-position nodes, and
+wall-clock time. Set `NNUE_BENCH_SEED` to reproduce a transition sequence and
+`NNUE_MANIFEST` to name the candidate's sidecar manifest. Missing manifests,
+non-optimized builds, and manifest SHA-256 or score-contract mismatches are
+recorded as `blocked` rows instead of being presented as acceptance evidence.
+The manifest must identify the candidate hash and HalfKP feature layout, and
+declare normalized evaluator output units, side-to-move perspective, output
+and inverse target scales, and no UCI-centipawn conversion. The wrapper writes
+the TSV even when transition/network loading fails, and exits nonzero whenever
+the report contains a blocker or search failure.
+
 Planning notes belong in the ignored `plans/` directory.

@@ -3,6 +3,7 @@
 #include <memory>
 
 #include "chess/position.hpp"
+#include "nnue/accumulator.hpp"
 #include "nnue/nnue.hpp"
 
 namespace eval {
@@ -25,7 +26,10 @@ public:
     bool uses_nnue() const noexcept;
 
     Score evaluate_fast(const chess::Position& position) const;
+    Score evaluate_fast(const chess::Position& position,
+                        const nnue::Accumulator* accumulator) const;
     Score evaluate(const chess::Position& position) const;
+    nnue::Accumulator make_accumulator() const noexcept;
 
 private:
     std::shared_ptr<const nnue::NnueNetwork> network_;
