@@ -29,7 +29,11 @@ from training.nnue.model import NnueModel
 OUTPUT_SCALE = 100.0
 TRANSFORMER_SCALE = 0.001
 DENSE_SCALE = 0.001
-PARITY_TOLERANCE = 2.0
+# The float path still uses dequantized int16 weights: allow 1 runtime unit
+# for weight quantization. The integer path also rounds the final score, so it
+# gets one additional runtime unit of tolerance.
+FLOAT_PARITY_TOLERANCE = 1.0
+INTEGER_PARITY_TOLERANCE = 2.0
 
 
 def _missing_dependencies():
@@ -72,7 +76,7 @@ def _write_cases(path, model):
 
 
 class RealExportParityTest(unittest.TestCase):
-    def test_real_model_checkpoint_matches_cpp_on_golden_and_random_positions(self):
+    def test_real_model_checkpoint_matches_cpp_float_and_integer_paths(self):
         missing = _missing_dependencies()
         if missing:
             self.fail(
@@ -134,7 +138,13 @@ class RealExportParityTest(unittest.TestCase):
             self.assertEqual(saved_manifest["architecture"]["hidden_size"], 4)
             self.assertEqual(saved_manifest["score_contract"]["output_scale"], OUTPUT_SCALE)
             result = subprocess.run(
-                [str(binary), str(network), str(cases), str(PARITY_TOLERANCE)],
+                [
+                    str(binary),
+                    str(network),
+                    str(cases),
+                    str(FLOAT_PARITY_TOLERANCE),
+                    str(INTEGER_PARITY_TOLERANCE),
+                ],
                 text=True,
                 capture_output=True,
                 check=False,

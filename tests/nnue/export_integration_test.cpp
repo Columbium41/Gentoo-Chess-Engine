@@ -52,9 +52,13 @@ chess::Position position_from_fen(std::string_view fen) {
 }
 
 void assert_parity_cases(const std::filesystem::path& cases_path,
-                         const nnue::NnueNetwork& network, double tolerance) {
-    if (!std::isfinite(tolerance) || tolerance < 0.0) {
-        throw std::invalid_argument("parity tolerance must be non-negative");
+                         const nnue::NnueNetwork& network,
+                         double float_tolerance,
+                         double integer_tolerance) {
+    if (!std::isfinite(float_tolerance) || float_tolerance < 0.0 ||
+        !std::isfinite(integer_tolerance) || integer_tolerance < 0.0) {
+        throw std::invalid_argument(
+            "parity tolerances must be finite and non-negative");
     }
     std::ifstream input(cases_path);
     if (!input) {
@@ -92,13 +96,24 @@ void assert_parity_cases(const std::filesystem::path& cases_path,
                                      std::to_string(line_number) +
                                      " has an invalid FEN");
         }
-        const auto actual = network.evaluate(
-            std::get<chess::Position>(parsed));
-        if (std::abs(static_cast<double>(actual) - expected) > tolerance) {
+        const auto& position = std::get<chess::Position>(parsed);
+        const auto float_actual = network.evaluate_float(position);
+        if (std::abs(static_cast<double>(float_actual) - expected) >
+            float_tolerance) {
             throw std::runtime_error(
-                "parity mismatch on case " + std::to_string(line_number) +
-                ": expected " + std::to_string(expected) + ", got " +
-                std::to_string(actual));
+                "float parity mismatch on case " +
+                std::to_string(line_number) + ": expected " +
+                std::to_string(expected) + ", got " +
+                std::to_string(float_actual));
+        }
+        const auto integer_actual = network.evaluate(position);
+        if (std::abs(static_cast<double>(integer_actual) - expected) >
+            integer_tolerance) {
+            throw std::runtime_error(
+                "integer parity mismatch on case " +
+                std::to_string(line_number) + ": expected " +
+                std::to_string(expected) + ", got " +
+                std::to_string(integer_actual));
         }
         ++case_count;
     }
@@ -110,9 +125,9 @@ void assert_parity_cases(const std::filesystem::path& cases_path,
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 1 && argc != 2 && argc != 4) {
+    if (argc != 1 && argc != 2 && argc != 4 && argc != 5) {
         std::cerr << "usage: nnue_export_integration_test [network [cases "
-                     "tolerance]]\n";
+                     "float_tolerance [integer_tolerance]]]\n";
         return 2;
     }
     const auto path = argc > 1 ? std::filesystem::path(argv[1])
@@ -140,9 +155,13 @@ int main(int argc, char** argv) {
     assert(parameters.output_scale == metadata.output_scale);
     const auto network = nnue::NnueNetwork::from_parameters(parameters);
     if (argc > 1) {
-        if (argc == 4) {
+        if (argc == 4 || argc == 5) {
             try {
-                assert_parity_cases(argv[2], network, std::stod(argv[3]));
+                const auto float_tolerance = std::stod(argv[3]);
+                const auto integer_tolerance =
+                    argc == 5 ? std::stod(argv[4]) : float_tolerance;
+                assert_parity_cases(argv[2], network, float_tolerance,
+                                    integer_tolerance);
             } catch (const std::exception& exception) {
                 std::cerr << exception.what() << '\n';
                 return 1;

@@ -19,8 +19,12 @@ training/.venv/bin/python -m unittest training.tests.test_real_export_parity -v
 
 The parity test creates a deterministic `NnueModel` checkpoint, exports it to
 the versioned `.nnue` format, and compares Python scores with the C++ loader
-and inference executable. Missing dependencies are reported as an explicit
-failure rather than skipped.
+and inference executable on golden and seeded randomized positions. In runtime
+score units, the dequantized C++ `evaluate_float()` result must be within `1.0`
+of Python to allow for int16 weight quantization. The rounded integer
+`evaluate()` result must be within `2.0`, allowing one additional unit for final
+rounding. Missing dependencies are reported as an explicit failure rather
+than skipped.
 
 ## Phase 6.1 dataset format
 
