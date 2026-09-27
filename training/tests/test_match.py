@@ -1,3 +1,4 @@
+import hashlib
 import importlib.util
 import json
 import sys
@@ -6,6 +7,8 @@ import types
 import unittest
 from pathlib import Path
 
+from training.nnue.format import FEATURE_COUNT, encode_weight_file
+
 ROOT = Path(__file__).parents[2]
 spec = importlib.util.spec_from_file_location("match", ROOT / "training/match.py")
 match = importlib.util.module_from_spec(spec)
@@ -13,6 +16,26 @@ spec.loader.exec_module(match)
 
 
 class MatchHelpersTest(unittest.TestCase):
+    def test_per_side_networks_leave_classical_opponent_unconfigured(self):
+        args = match.build_parser().parse_args([
+            "--engine-a", "a", "--engine-b", "b", "--engine-a-nnue-file", "candidate.nnue",
+        ])
+        chess, engine, pgn = fake_runtime(["e2e4"])
+        result = match.run_game(chess, engine, pgn, Path("a"), Path("b"),
+                                1, False, args)
+        self.assertFalse(result["crash"])
+        self.assertEqual(engine.configured, [
+            {"NNUEFile": str(Path("candidate.nnue").resolve())},
+        ])
+
+    def test_illegal_move_is_recorded_separately_from_crash(self):
+        args = match.build_parser().parse_args(["--engine-a", "a", "--engine-b", "b"])
+        chess, engine, pgn = fake_runtime(["illegal"])
+        result = match.run_game(chess, engine, pgn, Path("a"), Path("b"),
+                                1, True, args)
+        self.assertTrue(result["illegal_move"])
+        self.assertFalse(result["crash"])
+
     def test_elo_properties_and_finite_extremes(self):
         self.assertEqual(match.score_to_elo(.50, 100), 0.0)
         self.assertEqual(round(match.score_to_elo(.55, 100)), 35)
@@ -38,6 +61,15 @@ class MatchHelpersTest(unittest.TestCase):
     def test_seeded_openings_are_reproducible(self):
         self.assertEqual(match.select_openings(["a", "b", "c"], 20, 7),
                          match.select_openings(["a", "b", "c"], 20, 7))
+
+    def test_paired_openings_play_each_position_with_both_colors(self):
+        schedule = match.select_paired_schedule(["a", "b", "c"], 6, 7)
+        self.assertEqual(schedule, match.select_paired_schedule(["a", "b", "c"], 6, 7))
+        for first, second in zip(schedule[::2], schedule[1::2]):
+            self.assertEqual(first[0], second[0])
+            self.assertNotEqual(first[1], second[1])
+        with self.assertRaisesRegex(ValueError, "even"):
+            match.select_paired_schedule(["a"], 3, 7)
 
     def test_seeded_openings_and_colors_are_deterministic_and_independent(self):
         colors = match.select_color_assignments(20, 7)
@@ -72,6 +104,124 @@ class MatchHelpersTest(unittest.TestCase):
                                                  "--own-book", "true", "--book-file", "x"])
         self.assertEqual((args.games, args.depth, args.own_book, args.book_file), (2, 3, "true", Path("x")))
 
+    def test_run_match_configures_and_records_verified_nnue_candidate(self):
+        values = {
+            "white_bias": [0.0],
+            "black_bias": [0.0],
+            "white_transformer": [0.0] * FEATURE_COUNT,
+            "black_transformer": [0.0] * FEATURE_COUNT,
+            "linear1": [0.0, 0.0],
+            "linear1_bias": [0.0],
+            "linear2": [0.0],
+            "linear2_bias": [0.0],
+            "output": [0.0],
+            "output_bias": 0.0,
+        }
+        binary, header = encode_weight_file(
+            values,
+            feature_count=FEATURE_COUNT,
+            accumulator_size=1,
+            hidden_size=1,
+            transformer_scale=0.25,
+            dense_scale=0.25,
+            output_scale=100.0,
+        )
+        old = match.load_dependencies
+        runtime = fake_runtime(["e2e4"], outcomes_after=1)
+        old_chess = sys.modules.get("chess")
+        sys.modules["chess"] = runtime[0]
+        match.load_dependencies = lambda: runtime
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                engine = root / "engine"
+                engine.write_text("engine", encoding="utf-8")
+                network = root / "candidate.nnue"
+                network.write_bytes(binary)
+                manifest = root / "candidate.manifest.json"
+                training_config = {"seed": 0, "epochs": 1}
+                manifest_payload = {
+                    "manifest_version": 1,
+                    "kind": "nnue-candidate",
+                    "format": {
+                        "magic": "CHNNUE01",
+                        "version": header.version,
+                        "header_size": header.header_size,
+                    },
+                    "feature_layout_id": header.feature_layout_id,
+                    "architecture": {
+                        "feature_count": header.feature_count,
+                        "accumulator_size": header.accumulator_size,
+                        "hidden_size": header.hidden_size,
+                    },
+                    "quantization_scales": {
+                        "transformer": header.transformer_scale,
+                        "dense": header.dense_scale,
+                    },
+                    "output_scale": header.output_scale,
+                    "score_contract": {
+                        "model_output_units": "normalized_evaluator_units",
+                        "perspective": "side_to_move",
+                        "output_scale": header.output_scale,
+                    },
+                    "checkpoint": {"sha256": "b" * 64},
+                    "training": {
+                        "config": training_config,
+                        "config_sha256": hashlib.sha256(
+                            json.dumps(
+                                training_config,
+                                sort_keys=True,
+                                separators=(",", ":"),
+                            ).encode("utf-8")
+                        ).hexdigest(),
+                        "dataset_manifest_sha256": "a" * 64,
+                    },
+                    "network": {
+                        "path": str(network),
+                        "sha256": hashlib.sha256(binary).hexdigest(),
+                        "payload_crc32": header.payload_crc32,
+                        "payload_size": header.payload_size,
+                    },
+                }
+                manifest.write_text(json.dumps(manifest_payload), encoding="utf-8")
+                output = root / "match.json"
+                pgn = root / "match.pgn"
+                args = match.build_parser().parse_args([
+                    "--engine-a", str(engine), "--engine-b", str(engine),
+                    "--games", "2", "--max-plies", "2",
+                    "--nnue-file", str(network), "--nnue-manifest", str(manifest),
+                    "--output", str(output), "--pgn", str(pgn),
+                ])
+                match.run_match(args)
+
+                payload = json.loads(output.read_text(encoding="utf-8"))
+                evaluator = payload["config"]["evaluator"]
+                self.assertEqual(evaluator["name"], "nnue")
+                self.assertEqual(evaluator["nnue"], str(network.resolve()))
+                self.assertEqual(evaluator["manifest_path"], str(manifest.resolve()))
+                self.assertEqual(
+                    evaluator["manifest_sha256"],
+                    hashlib.sha256(manifest.read_bytes()).hexdigest(),
+                )
+                self.assertEqual(
+                    evaluator["network_sha256"],
+                    hashlib.sha256(network.read_bytes()).hexdigest(),
+                )
+                self.assertEqual(evaluator["output_scale"], 100.0)
+                self.assertEqual(evaluator["feature_layout_id"], 1)
+                self.assertEqual(runtime[1].configured, [
+                    {"NNUEFile": str(network.resolve())},
+                    {"NNUEFile": str(network.resolve())},
+                    {"NNUEFile": str(network.resolve())},
+                    {"NNUEFile": str(network.resolve())},
+                ])
+        finally:
+            match.load_dependencies = old
+            if old_chess is None:
+                sys.modules.pop("chess", None)
+            else:
+                sys.modules["chess"] = old_chess
+
     def test_run_game_records_replayable_opening_headers(self):
         chess, engine, pgn = fake_runtime(["e2e4"], initial_fen="custom-fen")
         args = match.build_parser().parse_args(["--engine-a", "a", "--engine-b", "b", "--max-plies", "1"])
@@ -82,12 +232,12 @@ class MatchHelpersTest(unittest.TestCase):
         self.assertEqual(result["OpeningFEN"], "custom-fen")
         self.assertEqual(chess.boards[0].fen, "custom-fen")
 
-    def test_run_game_rejects_illegal_move_and_records_crash(self):
+    def test_run_game_rejects_illegal_move_and_records_termination(self):
         chess, engine, pgn = fake_runtime(["illegal"])
         args = match.build_parser().parse_args(["--engine-a", "a", "--engine-b", "b"])
         result = match.run_game(chess, engine, pgn, Path("a"), Path("b"), 1, True, args)
-        self.assertTrue(result["crash"])
-        self.assertEqual(result["termination"], "engine crash")
+        self.assertTrue(result["illegal_move"])
+        self.assertEqual(result["termination"], "illegal move")
 
     def test_run_game_records_time_forfeit_and_book_options(self):
         chess, engine, pgn = fake_runtime(["e2e4"], play_error=match.TimeForfeit("slow"))
@@ -178,13 +328,14 @@ class MatchHelpersTest(unittest.TestCase):
                 opening = Path(directory) / "openings.epd"
                 opening.write_text("fen-a; id a;\nfen-b; id b;\n", encoding="utf-8")
                 output, pgn = Path(directory) / "result.json", Path(directory) / "result.pgn"
-                args = match.build_parser().parse_args(["--engine-a", __file__, "--engine-b", __file__, "--games", "2", "--seed", "7", "--openings", str(opening), "--output", str(output), "--pgn", str(pgn), "--own-book", "true", "--book-file", "book", "--opponent-elo", "1500"])
+                args = match.build_parser().parse_args(["--engine-a", __file__, "--engine-b", __file__, "--games", "2", "--seed", "7", "--openings", str(opening), "--paired-openings", "--output", str(output), "--pgn", str(pgn), "--own-book", "true", "--book-file", "book", "--opponent-elo", "1500"])
                 match.run_match(args)
                 payload = json.loads(output.read_text(encoding="utf-8"))
                 self.assertEqual(payload["config"]["engine_a"], __file__)
                 self.assertEqual(payload["config"]["engine_b"], __file__)
                 self.assertEqual(payload["config"]["depth"], 3)
                 self.assertEqual(payload["config"]["openings"], str(opening))
+                self.assertTrue(payload["config"]["paired_openings"])
                 self.assertEqual(payload["config"]["seed"], 7)
                 self.assertEqual(payload["config"]["own_book"], "true")
                 self.assertEqual(payload["config"]["book_file"], "book")
@@ -196,6 +347,8 @@ class MatchHelpersTest(unittest.TestCase):
                 self.assertEqual(payload["config"]["engine_a_identity"]["version"], "unknown")
                 self.assertEqual(payload["config"]["engine_a_identity"]["path"], __file__)
                 self.assertEqual(len(payload["games"]), 2)
+                self.assertEqual(payload["games"][0]["OpeningFEN"], payload["games"][1]["OpeningFEN"])
+                self.assertNotEqual(payload["games"][0]["white"], payload["games"][1]["white"])
                 self.assertEqual(payload["summary"]["results"], ["1/2-1/2", "1/2-1/2"])
                 self.assertEqual(payload["summary"]["crashes"], 0)
                 self.assertEqual(payload["summary"]["time_forfeits"], 0)

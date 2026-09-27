@@ -1,0 +1,5 @@
+# Fixed tactical gate positions. FEN, expected UCI move, and search depth.
+3q3k/8/8/8/8/8/8/3RK3 w - - 0 1; id "capture the hanging queen"; bm d1d8; depth 4;
+7k/4p3/6K1/8/8/8/8/4Q3 w - - 0 1; id "force mate in two"; bm e1e7; depth 3;
+r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 0 1; id "win the pinned knight"; bm c1e3; depth 3;
+r1bq1rk1/pp3ppp/2n1pn2/3p4/3P4/2PBPN2/PP3PPP/R1BQ1RK1 w - - 0 1; id "aspiration-window swing"; bm f3g5; depth 3;

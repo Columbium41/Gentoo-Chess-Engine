@@ -89,6 +89,16 @@ def reference_score(values, output_scale, side_to_move):
     ) * output_scale
 
 
+def write_exported_cases(path, values, output_scale):
+    fen = "8/8/8/8/8/8/1p6/K1k5"
+    with path.open("w", encoding="utf-8") as output:
+        for side in ("white", "black"):
+            output.write(
+                f"{reference_score(values, output_scale, side):.9f}\t"
+                f"{fen} {'w' if side == 'white' else 'b'} - - 0 1\n"
+            )
+
+
 class ExportParityTest(unittest.TestCase):
     def test_json_export_has_exact_v1_payload_and_side_to_move_reference_scores(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -96,8 +106,22 @@ class ExportParityTest(unittest.TestCase):
             checkpoint = root / "checkpoint.json"
             network = root / "candidate.nnue"
             manifest = root / "candidate.manifest.json"
+            dataset = root / "dataset.manifest.json"
+            dataset.write_text('{"fixture":"parity"}\n', encoding="utf-8")
+            dataset_hash = hashlib.sha256(dataset.read_bytes()).hexdigest()
             checkpoint.write_text(
-                json.dumps({"state_dict": parity_state_dict()}), encoding="utf-8"
+                json.dumps({
+                    "state_dict": parity_state_dict(),
+                    "config": {"seed": 1, "fixture": "parity"},
+                    "dataset_manifest_sha256": dataset_hash,
+                    "metadata": {
+                        "dataset_manifest": {
+                            "path": dataset.name,
+                            "sha256": dataset_hash,
+                        }
+                    },
+                }),
+                encoding="utf-8",
             )
             export_checkpoint(
                 checkpoint,
@@ -184,8 +208,22 @@ class ExportParityTest(unittest.TestCase):
             root = Path(directory)
             checkpoint = root / "checkpoint.json"
             network = root / "candidate.nnue"
+            dataset = root / "dataset.manifest.json"
+            dataset.write_text('{"fixture":"parity"}\n', encoding="utf-8")
+            dataset_hash = hashlib.sha256(dataset.read_bytes()).hexdigest()
             checkpoint.write_text(
-                json.dumps({"state_dict": parity_state_dict()}), encoding="utf-8"
+                json.dumps({
+                    "state_dict": parity_state_dict(),
+                    "config": {"seed": 1, "fixture": "parity"},
+                    "dataset_manifest_sha256": dataset_hash,
+                    "metadata": {
+                        "dataset_manifest": {
+                            "path": dataset.name,
+                            "sha256": dataset_hash,
+                        }
+                    },
+                }),
+                encoding="utf-8",
             )
             export_checkpoint(
                 checkpoint,
@@ -195,8 +233,20 @@ class ExportParityTest(unittest.TestCase):
                 dense_scale=DENSE_SCALE,
                 output_scale=OUTPUT_SCALE,
             )
+            header, values = read_weight_file(network)
+            cases = root / "candidate-cases.tsv"
+            write_exported_cases(cases, values, header.output_scale)
             result = subprocess.run(
-                [str(binary), str(network)], text=True, capture_output=True, check=False
+                [
+                    str(binary),
+                    str(network),
+                    str(cases),
+                    "1.0",
+                    "1.0",
+                ],
+                text=True,
+                capture_output=True,
+                check=False,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
 

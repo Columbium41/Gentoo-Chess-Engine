@@ -2,6 +2,7 @@
 """Run a small reproducible UCI engine match and save PGNs plus metadata."""
 
 import argparse
+import hashlib
 import json
 import math
 import platform
@@ -10,9 +11,19 @@ import sys
 import time
 from pathlib import Path
 
+try:
+    from training.nnue.network_manifest import verify_network_manifest
+except ModuleNotFoundError:
+    # Support the documented ``python training/match.py`` invocation.
+    from nnue.network_manifest import verify_network_manifest
+
 
 class TimeForfeit(Exception):
     """Raised when an engine exceeds the optional per-move wall-clock limit."""
+
+
+class IllegalMove(Exception):
+    """Raised when an engine reports a move that cannot be played."""
 
 
 def positive_integer(value):
@@ -36,9 +47,15 @@ def build_parser():
                         default=Path("training/match-results.json"))
     parser.add_argument("--pgn", type=Path)
     parser.add_argument("--openings", type=Path)
+    parser.add_argument("--paired-openings", action="store_true")
     parser.add_argument("--opponent-elo", type=int)
     parser.add_argument("--own-book", choices=("true", "false"))
     parser.add_argument("--book-file", type=Path)
+    parser.add_argument("--nnue-file", type=Path)
+    parser.add_argument("--nnue-manifest", type=Path)
+    for side in ("a", "b"):
+        parser.add_argument(f"--engine-{side}-nnue-file", type=Path)
+        parser.add_argument(f"--engine-{side}-nnue-manifest", type=Path)
     return parser
 
 
@@ -115,18 +132,33 @@ def select_openings(fens, games, seed):
     return [chooser.choice(fens) for _ in range(games)]
 
 
+def select_paired_schedule(fens, games, seed):
+    if games % 2:
+        raise ValueError("paired openings require an even game count")
+    chooser = random.Random(seed)
+    schedule = []
+    for _ in range(games // 2):
+        fen = chooser.choice(fens)
+        schedule.extend(((fen, True), (fen, False)))
+    return schedule
+
+
 def select_color_assignments(games, seed):
     assignments = [index % 2 == 0 for index in range(games)]
     random.Random(seed).shuffle(assignments)
     return assignments
 
 
-def configure_engine(engine, args):
+def configure_engine(engine, args, side=None):
     options = {}
     if args.own_book is not None:
         options["OwnBook"] = args.own_book == "true"
     if args.book_file is not None:
         options["BookFile"] = str(args.book_file)
+    network = (getattr(args, f"engine_{side}_nnue_file") or args.nnue_file
+               if side else args.nnue_file)
+    if network is not None:
+        options["NNUEFile"] = str(network.resolve())
     if options:
         engine.configure(options)
 
@@ -145,6 +177,27 @@ def engine_identity(engine, path):
         "version": str(reported.get("version", "unknown")),
         "author": str(reported["author"]) if "author" in reported else "unknown",
         "path": str(path),
+    }
+
+
+def candidate_metadata(network_path, manifest_path):
+    if network_path is None:
+        if manifest_path is not None:
+            raise SystemExit("NNUE manifest requires a network file")
+        return {"name": "classical"}
+    manifest_path = manifest_path or network_path.with_suffix(".manifest.json")
+    try:
+        manifest = verify_network_manifest(network_path, manifest_path)
+    except (OSError, UnicodeError, ValueError) as error:
+        raise SystemExit(f"invalid NNUE candidate: {error}") from error
+    return {
+        "name": "nnue",
+        "nnue": str(network_path.resolve()),
+        "network_sha256": manifest["network"]["sha256"],
+        "manifest_path": str(manifest_path.resolve()),
+        "manifest_sha256": hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
+        "output_scale": manifest["output_scale"],
+        "feature_layout_id": manifest["feature_layout_id"],
     }
 
 
@@ -186,12 +239,12 @@ def run_game(chess, engine_module, pgn_module, engine_a, engine_b,
         white_engine = engine_module.SimpleEngine.popen_uci(
             str(white_path), timeout=timeout_seconds)
         identities["engine_a" if white_is_a else "engine_b"] = engine_identity(white_engine, white_path)
-        configure_engine(white_engine, args)
+        configure_engine(white_engine, args, "a" if white_is_a else "b")
         active_color = chess.BLACK
         black_engine = engine_module.SimpleEngine.popen_uci(
             str(black_path), timeout=timeout_seconds)
         identities["engine_b" if white_is_a else "engine_a"] = engine_identity(black_engine, black_path)
-        configure_engine(black_engine, args)
+        configure_engine(black_engine, args, "b" if white_is_a else "a")
         for _ in range(args.max_plies):
             if board.outcome(claim_draw=True) is not None:
                 break
@@ -199,14 +252,12 @@ def run_game(chess, engine_module, pgn_module, engine_a, engine_b,
             active_engine = white_engine if board.turn == chess.WHITE else black_engine
             move_started = time.monotonic()
             play_result = active_engine.play(board, limit)
-            if (args.move_time_ms is not None and
-                    time.monotonic() - move_started
-                    > args.move_time_ms / 1000.0):
+            if time.monotonic() - move_started > timeout_seconds:
                 raise TimeForfeit(
-                    f"move exceeded {args.move_time_ms} ms wall-clock limit")
+                    f"move exceeded {args.timeout_ms} ms wall-clock limit")
             move = play_result.move
             if move is None or move not in board.legal_moves:
-                raise RuntimeError("engine returned no legal move")
+                raise IllegalMove("engine returned no legal move")
             node = node.add_variation(move)
             board.push(move)
     except Exception as error:  # A match records failures instead of aborting.
@@ -223,9 +274,12 @@ def run_game(chess, engine_module, pgn_module, engine_a, engine_b,
     if failure is not None:
         is_time_forfeit = isinstance(failure, TimeForfeit) or timeout_error(failure)
         result = result_for_failed_color(chess, failed_color)
-        termination = "time forfeit" if is_time_forfeit else "engine crash"
+        illegal_move = (isinstance(failure, IllegalMove) or
+                        "illegal move" in str(failure).lower())
+        termination = ("time forfeit" if is_time_forfeit else
+                       "illegal move" if illegal_move else "engine crash")
         error_text = f"{type(failure).__name__}: {failure}"
-        crash = not is_time_forfeit
+        crash = not is_time_forfeit and not illegal_move
     else:
         outcome = board.outcome(claim_draw=True)
         if outcome is None:
@@ -235,6 +289,7 @@ def run_game(chess, engine_module, pgn_module, engine_a, engine_b,
             result = outcome.result()
             termination = outcome.termination.name.lower().replace("_", " ")
         is_time_forfeit = False
+        illegal_move = False
         error_text = ""
         crash = False
 
@@ -252,6 +307,7 @@ def run_game(chess, engine_module, pgn_module, engine_a, engine_b,
         "plies": len(board.move_stack),
         "crash": crash,
         "time_forfeit": is_time_forfeit,
+        "illegal_move": illegal_move,
         "error": error_text,
         "pgn": pgn_text,
         "OpeningFEN": opening_fen or "startpos",
@@ -265,17 +321,33 @@ def run_match(args):
         if not engine_path.is_file():
             raise SystemExit(f"engine is not a file: {engine_path}")
 
-    color_assignments = select_color_assignments(args.games, args.seed)
+    if args.nnue_file and (args.engine_a_nnue_file or args.engine_b_nnue_file):
+        raise SystemExit("--nnue-file cannot be combined with per-engine NNUE files")
+    evaluators = {}
+    for side in ("a", "b"):
+        network = getattr(args, f"engine_{side}_nnue_file") or args.nnue_file
+        manifest_path = (getattr(args, f"engine_{side}_nnue_manifest")
+                         or args.nnue_manifest)
+        evaluators[f"engine_{side}"] = candidate_metadata(network, manifest_path)
+
     try:
         openings = load_opening_fens(args.openings) if args.openings else None
     except (OSError, UnicodeError, ValueError) as error:
         raise SystemExit(f"cannot read openings: {args.openings}: {error}") from error
-    selected_openings = select_openings(openings, args.games, args.seed) if openings else [None] * args.games
+    if args.paired_openings:
+        if not openings:
+            raise SystemExit("--paired-openings requires --openings")
+        try:
+            schedule = select_paired_schedule(openings, args.games, args.seed)
+        except ValueError as error:
+            raise SystemExit(str(error)) from error
+    else:
+        selected_openings = select_openings(openings, args.games, args.seed) if openings else [None] * args.games
+        schedule = list(zip(selected_openings, select_color_assignments(args.games, args.seed)))
     games = [
         run_game(chess, engine_module, pgn_module, args.engine_a,
-                 args.engine_b, index + 1, white_is_a, args,
-                 selected_openings[index])
-        for index, white_is_a in enumerate(color_assignments)
+                 args.engine_b, index + 1, white_is_a, args, opening_fen)
+        for index, (opening_fen, white_is_a) in enumerate(schedule)
     ]
     summary = {
         "results": [game["result"] for game in games],
@@ -288,6 +360,7 @@ def run_match(args):
         "draws": sum(game["result"] == "1/2-1/2" for game in games),
         "crashes": sum(game["crash"] for game in games),
         "time_forfeits": sum(game["time_forfeit"] for game in games),
+        "illegal_moves": sum(game["illegal_move"] for game in games),
     }
     score = (summary["engine_a_wins"] + 0.5 * summary["draws"]) / args.games
     summary.update({"raw_score": score, "corrected_score":
@@ -316,6 +389,7 @@ def run_match(args):
         "python": sys.version.split()[0],
         "python_chess": getattr(chess, "__version__", "unknown"),
         "openings": str(args.openings) if args.openings else None,
+        "paired_openings": args.paired_openings,
         "opponent_elo": args.opponent_elo,
         "own_book": args.own_book,
         "book_file": str(args.book_file) if args.book_file else None,
@@ -329,7 +403,9 @@ def run_match(args):
             "depth": args.depth, "move_time_ms": args.move_time_ms,
             "timeout_ms": args.timeout_ms, "max_plies": args.max_plies,
         },
-        "evaluator": {"name": "classical", "nnue": "unimplemented"},
+        "evaluator": (evaluators["engine_a"] if evaluators["engine_a"]["name"] == "nnue" else
+                      {"name": "classical", "nnue": "unimplemented"}),
+        "evaluators": evaluators,
     }
     payload = {"config": config, "summary": summary, "games": games}
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -342,6 +418,7 @@ def run_match(args):
     print(f"match results: {args.output}")
     print(f"match PGNs: {pgn_path}")
     print(json.dumps(summary, sort_keys=True))
+    return payload
 
 
 def main(argv=None):

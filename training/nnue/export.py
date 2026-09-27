@@ -17,6 +17,7 @@ from .format import (
     WeightFileHeader,
     write_weight_file,
 )
+from .network_manifest import NETWORK_MANIFEST_KIND, NETWORK_MANIFEST_VERSION
 
 
 _STATE_KEYS = (
@@ -38,7 +39,22 @@ def _float32(value: float) -> float:
 
 
 def _sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _sha256_json(value: object) -> str:
+    try:
+        encoded = json.dumps(
+            value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as error:
+        raise ValueError("training config must be finite JSON data") from error
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def _shape(value: Any) -> tuple[int, ...]:
@@ -105,13 +121,19 @@ def _load_checkpoint(path: Path) -> tuple[dict[str, Any], Mapping[str, Any]]:
         except TypeError:  # PyTorch versions before the weights_only argument.
             checkpoint = torch.load(path, map_location="cpu")
 
-    metadata: Mapping[str, Any] = {}
+    metadata: dict[str, Any] = {}
     if hasattr(checkpoint, "state_dict") and callable(checkpoint.state_dict):
         state = checkpoint.state_dict()
     elif isinstance(checkpoint, Mapping):
         metadata_value = checkpoint.get("metadata", {})
         if isinstance(metadata_value, Mapping):
-            metadata = metadata_value
+            metadata = dict(metadata_value)
+        if "config" in checkpoint:
+            metadata["training_config"] = checkpoint["config"]
+        if "dataset_manifest_sha256" in checkpoint:
+            metadata["dataset_manifest_sha256"] = checkpoint[
+                "dataset_manifest_sha256"
+            ]
         state = checkpoint
         for key in ("state_dict", "model_state_dict", "model"):
             candidate = checkpoint.get(key)
@@ -142,11 +164,44 @@ def _reference(value: Any, base: Path) -> dict[str, str | None] | None:
     path = Path(str(raw_path))
     if not path.is_absolute():
         path = base / path
+    actual_hash = _sha256(path) if path.is_file() else None
+    if given_hash is not None:
+        if (not isinstance(given_hash, str) or len(given_hash) != 64 or
+                any(char not in "0123456789abcdefABCDEF" for char in given_hash)):
+            raise ValueError("manifest reference has an invalid SHA-256")
+        if actual_hash is not None and actual_hash != given_hash.lower():
+            raise ValueError("manifest reference SHA-256 does not match file")
     return {
         "path": str(raw_path),
-        "sha256": str(given_hash) if given_hash is not None else (
-            _sha256(path) if path.is_file() else None
-        ),
+        "sha256": given_hash.lower() if given_hash is not None else actual_hash,
+    }
+
+
+def _training_metadata(
+    metadata: Mapping[str, Any], base: Path
+) -> dict[str, Any]:
+    config = metadata.get("training_config")
+    if not isinstance(config, Mapping):
+        raise ValueError("checkpoint is missing training config")
+    config = dict(config)
+    config_hash = _sha256_json(config)
+
+    dataset = _reference(metadata.get("dataset_manifest"), base)
+    dataset_hash = metadata.get("dataset_manifest_sha256")
+    if dataset_hash is None and dataset is not None:
+        dataset_hash = dataset["sha256"]
+    if (not isinstance(dataset_hash, str) or len(dataset_hash) != 64 or
+            any(char not in "0123456789abcdefABCDEF" for char in dataset_hash)):
+        raise ValueError("checkpoint is missing dataset manifest SHA-256")
+    dataset_hash = dataset_hash.lower()
+    if (dataset is not None and dataset["sha256"] is not None and
+            dataset["sha256"] != dataset_hash):
+        raise ValueError("checkpoint dataset manifest hashes do not match")
+    return {
+        "config": config,
+        "config_sha256": config_hash,
+        "dataset_manifest": dataset,
+        "dataset_manifest_sha256": dataset_hash,
     }
 
 
@@ -155,8 +210,8 @@ def _manifest(
     output: Path,
     header: WeightFileHeader,
     metadata: Mapping[str, Any],
+    training: Mapping[str, Any],
 ) -> dict[str, Any]:
-    dataset = metadata.get("dataset_manifest")
     config = metadata.get("config_manifest")
     architecture = {
         "feature_count": header.feature_count,
@@ -170,6 +225,8 @@ def _manifest(
         ],
     }
     return {
+        "manifest_version": NETWORK_MANIFEST_VERSION,
+        "kind": NETWORK_MANIFEST_KIND,
         "format": {
             "magic": header.magic.decode("ascii"),
             "version": header.version,
@@ -195,13 +252,18 @@ def _manifest(
             "uci_cp_conversion": "none",
         },
         "checkpoint": {
-            "path": str(checkpoint),
+            "path": str(checkpoint.resolve()),
             "sha256": _sha256(checkpoint),
         },
-        "dataset_manifest": _reference(dataset, checkpoint.parent),
+        "dataset_manifest": training["dataset_manifest"],
         "config_manifest": _reference(config, checkpoint.parent),
+        "training": {
+            "config": training["config"],
+            "config_sha256": training["config_sha256"],
+            "dataset_manifest_sha256": training["dataset_manifest_sha256"],
+        },
         "network": {
-            "path": str(output),
+            "path": str(output.resolve()),
             "sha256": _sha256(output),
             "payload_size": header.payload_size,
             "payload_crc32": header.payload_crc32,
@@ -224,6 +286,7 @@ def export_checkpoint(
     output = Path(output)
     manifest = Path(manifest)
     state, metadata = _load_checkpoint(checkpoint)
+    training = _training_metadata(metadata, checkpoint.parent)
 
     shapes = {key: _shape(state[key]) for key in _STATE_KEYS}
     accumulator_size = shapes["white_bias"][0] if shapes["white_bias"] else 0
@@ -282,7 +345,7 @@ def export_checkpoint(
     )
     manifest.parent.mkdir(parents=True, exist_ok=True)
     manifest.write_text(
-        json.dumps(_manifest(checkpoint, output, header, metadata), indent=2)
+        json.dumps(_manifest(checkpoint, output, header, metadata, training), indent=2)
         + "\n",
         encoding="utf-8",
     )

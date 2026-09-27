@@ -4,14 +4,18 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
+#include <sstream>
 #include <stdexcept>
 #include <string_view>
 #include <variant>
+#include <vector>
 
 #include "chess/fen.hpp"
 #include "chess/position.hpp"
 #include "nnue/nnue.hpp"
 #include "nnue/weight_file.hpp"
+#include "uci/uci.hpp"
 
 namespace {
 
@@ -122,6 +126,38 @@ void assert_parity_cases(const std::filesystem::path& cases_path,
     }
 }
 
+void assert_uci_loads_and_rejects_corruption(
+    const std::filesystem::path& network_path) {
+    uci::UciController controller;
+    std::ostringstream protocol;
+    std::ostringstream diagnostics;
+    std::istringstream valid_input(
+        "setoption name NNUEFile value " + network_path.string() + "\nquit\n");
+    assert(controller.run(valid_input, protocol, diagnostics) == 0);
+    assert(controller.options().nnue_file == network_path.string());
+    assert(diagnostics.str().empty());
+
+    const auto corrupt_path = network_path.string() + ".corrupt";
+    std::ifstream source(network_path, std::ios::binary);
+    std::vector<char> bytes((std::istreambuf_iterator<char>(source)),
+                            std::istreambuf_iterator<char>());
+    assert(bytes.size() > nnue::kWeightFileHeaderSize);
+    bytes.back() ^= 1;
+    {
+        std::ofstream corrupted(corrupt_path, std::ios::binary);
+        corrupted.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    }
+
+    std::ostringstream bad_diagnostics;
+    std::istringstream corrupt_input(
+        "setoption name NNUEFile value " + network_path.string() + "\n"
+        "setoption name NNUEFile value " + corrupt_path + "\nquit\n");
+    assert(controller.run(corrupt_input, protocol, bad_diagnostics) == 0);
+    assert(controller.options().nnue_file == network_path.string());
+    assert(bad_diagnostics.str().find("checksum failure") != std::string::npos);
+    std::filesystem::remove(corrupt_path);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -154,6 +190,7 @@ int main(int argc, char** argv) {
     const auto parameters = nnue::WeightFile::load(path);
     assert(parameters.output_scale == metadata.output_scale);
     const auto network = nnue::NnueNetwork::from_parameters(parameters);
+    assert_uci_loads_and_rejects_corruption(path);
     if (argc > 1) {
         if (argc == 4 || argc == 5) {
             try {

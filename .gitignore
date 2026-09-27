@@ -22,6 +22,7 @@ Makefile
 /training/.venv/
 /data/
 /checkpoints/
+/networks/
 /training/data/
 /training/checkpoints/
 *.nnue

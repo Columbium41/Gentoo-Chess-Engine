@@ -18,13 +18,11 @@ training/.venv/bin/python -m unittest training.tests.test_real_export_parity -v
 ```
 
 The parity test creates a deterministic `NnueModel` checkpoint, exports it to
-the versioned `.nnue` format, and compares Python scores with the C++ loader
-and inference executable on golden and seeded randomized positions. In runtime
-score units, the dequantized C++ `evaluate_float()` result must be within `1.0`
-of Python to allow for int16 weight quantization. The rounded integer
-`evaluate()` result must be within `2.0`, allowing one additional unit for final
-rounding. Missing dependencies are reported as an explicit failure rather
-than skipped.
+the versioned `.nnue` format, then recomputes Python scores from that exported
+payload. It compares those scores with the C++ loader and inference executable
+on golden and seeded randomized positions. In runtime score units,
+`evaluate_float()` must be within `1.0` and rounded `evaluate()` within `2.0`.
+Missing dependencies are reported as an explicit failure rather than skipped.
 
 ## Phase 6.1 dataset format
 
@@ -61,3 +59,52 @@ validation. The sidecar manifest records the HalfKP layout, score contract,
 teacher, source/phase counts, split hashes, input/output checksums, and a
 canonical configuration hash. The `.nnd` files and manifests are generated
 artifacts and should remain outside Git.
+
+## Exporting a trained candidate
+
+Export a training checkpoint to the existing versioned `.nnue` format and
+write its provenance beside it:
+
+```sh
+mkdir -p networks
+training/.venv/bin/python -m training.nnue.export \
+  checkpoints/run/checkpoint.pt networks/run.nnue networks/run.manifest.json \
+  --transformer-scale 0.001 --dense-scale 0.001 --output-scale 100
+```
+
+The manifest records the checkpoint and network SHA-256 hashes, the training
+configuration and its hash, the dataset-manifest hash, architecture, feature
+layout, quantization scales, and score contract. Candidate files and sidecars
+under `networks/` are generated artifacts and are ignored by Git. The match
+harness accepts `--nnue-file` and an optional `--nnue-manifest`; it verifies
+the sidecar and records both hashes and paths in the result JSON.
+
+## Strength gate
+
+Save the JSON report printed by `training.nnue.train` as validation metrics,
+then compare a candidate with the current champion and classical evaluator:
+
+```sh
+training/.venv/bin/python -m training.strength_gate \
+  --engine build/chess_engine \
+  --candidate networks/run.nnue \
+  --champion networks/champion.nnue \
+  --validation checkpoints/run/metrics.json \
+  --seed 42 --output networks/run.gate.json \
+  --champion-record networks/champion.json
+```
+
+Omit `--champion` when the current champion is classical. The gate searches
+`tools/match_positions.epd` with all three evaluators and records their best
+moves and scores. It then runs short depth-limited matches and longer timed
+matches against each opponent using the fixed opening file. Each match samples
+openings from the recorded seed and plays every selected
+position once with each color, so game counts must be even. The report stores
+engine and network hashes, UCI identities, time controls, seeds, validation
+metrics, position results, match JSON and PGN paths, and rejection reasons.
+The exit status is zero only for a promotion decision. The optional champion
+record is written only after a passing report has been saved. A candidate is
+rejected for a failed probe, an illegal move, crash, time forfeit, a missed
+tactical move solved by either reference evaluator, or a score below 50% in
+either longer match. The long match uses 500 ms per move by default and a
+30 second hard per-move wall timeout; tune these with the CLI options.

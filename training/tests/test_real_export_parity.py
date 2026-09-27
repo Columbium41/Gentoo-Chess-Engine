@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import random
@@ -22,6 +23,7 @@ except ModuleNotFoundError:
     torch = None
 
 from training.nnue.export import export_checkpoint
+from training.nnue.format import read_weight_file
 from training.nnue.features import feature_indices
 from training.nnue.model import NnueModel
 
@@ -64,14 +66,64 @@ def _positions():
     return positions
 
 
-def _write_cases(path, model):
+def _clip(value):
+    return max(0.0, min(1.0, value))
+
+
+def _evaluate_exported(header, values, board):
+    white_features, black_features = feature_indices(board)
+    size = header.accumulator_size
+
+    def accumulate(bias, weights, features):
+        return [
+            _clip(
+                bias[index]
+                + sum(weights[feature * size + index] for feature in features)
+            )
+            for index in range(size)
+        ]
+
+    white = accumulate(values["white_bias"], values["white_transformer"], white_features)
+    black = accumulate(values["black_bias"], values["black_transformer"], black_features)
+    inputs = (white + black) if board.turn else (black + white)
+
+    def dense(weights, bias, inputs, rows, columns):
+        return [
+            _clip(
+                bias[row]
+                + sum(
+                    weights[row * columns + column] * inputs[column]
+                    for column in range(columns)
+                )
+            )
+            for row in range(rows)
+        ]
+
+    hidden = dense(
+        values["linear1"],
+        values["linear1_bias"],
+        inputs,
+        header.hidden_size,
+        size * 2,
+    )
+    second_hidden = dense(
+        values["linear2"],
+        values["linear2_bias"],
+        hidden,
+        header.hidden_size,
+        header.hidden_size,
+    )
+    return (
+        values["output_bias"]
+        + sum(weight * value for weight, value in zip(values["output"], second_hidden))
+    ) * header.output_scale
+
+
+def _write_cases(path, network):
+    header, values = read_weight_file(network)
     with path.open("w", encoding="utf-8") as output:
         for board in _positions():
-            white, black = feature_indices(board)
-            with torch.no_grad():
-                score = model(
-                    [white], [black], side_to_move=board.turn
-                ).item() * OUTPUT_SCALE
+            score = _evaluate_exported(header, values, board)
             output.write(f"{score:.9f}\t{board.fen()}\n")
 
 
@@ -113,12 +165,24 @@ class RealExportParityTest(unittest.TestCase):
             network = root / "real-model.nnue"
             manifest = root / "real-model.manifest.json"
             cases = root / "real-model-cases.tsv"
+            dataset_manifest = root / "dataset.manifest.json"
+            dataset_manifest.write_text(
+                '{"fixture":"deterministic real-model parity"}\n',
+                encoding="utf-8",
+            )
+            dataset_hash = hashlib.sha256(dataset_manifest.read_bytes()).hexdigest()
             torch.save(
                 {
                     "state_dict": model.state_dict(),
+                    "config": {"seed": 0x5EED5EED, "fixture": "parity"},
+                    "dataset_manifest_sha256": dataset_hash,
                     "metadata": {
                         "parity_seed": 0x5EED5EED,
                         "model": "NnueModel",
+                        "dataset_manifest": {
+                            "path": dataset_manifest.name,
+                            "sha256": dataset_hash,
+                        },
                     },
                 },
                 checkpoint,
@@ -131,7 +195,7 @@ class RealExportParityTest(unittest.TestCase):
                 dense_scale=DENSE_SCALE,
                 output_scale=OUTPUT_SCALE,
             )
-            _write_cases(cases, model)
+            _write_cases(cases, network)
 
             saved_manifest = json.loads(manifest.read_text(encoding="utf-8"))
             self.assertEqual(saved_manifest["architecture"]["accumulator_size"], 4)
