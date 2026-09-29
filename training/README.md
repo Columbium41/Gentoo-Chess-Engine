@@ -60,6 +60,16 @@ teacher, source/phase counts, split hashes, input/output checksums, and a
 canonical configuration hash. The `.nnd` files and manifests are generated
 artifacts and should remain outside Git.
 
+## Training objective
+
+Training uses mean squared error, with targets whose absolute normalized score
+is at least `0.25` weighted twice by default. This emphasizes larger teacher
+scores, including the material and tactical errors found in the strength
+diagnosis. The threshold and weight are saved in the checkpoint configuration;
+set `--decisive-weight 1` to run the original uniform MSE objective. The
+default threshold corresponds to about 205 centipawns under the teacher's
+`tanh(score_cp / 800)` target transform.
+
 ## Exporting a trained candidate
 
 Export a training checkpoint to the existing versioned `.nnue` format and

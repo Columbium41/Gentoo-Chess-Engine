@@ -24,7 +24,7 @@ if torch is not None:
     from training.nnue.validate import validate_model
 
 
-def fixture(root):
+def fixture(root, *, target_overrides=None):
     positions = []
     for game_id, pawn_square, target, source in (
         ("a", chess.A2, 0.4, 1),
@@ -32,6 +32,7 @@ def fixture(root):
         ("c", chess.C2, 0.7, 1),
         ("d", chess.D2, -0.7, 2),
     ):
+        target = (target_overrides or {}).get(game_id, target)
         endgame = chess.Board(None)
         endgame.set_piece_at(chess.E1, chess.Piece(chess.KING, chess.WHITE))
         endgame.set_piece_at(chess.E8, chess.Piece(chess.KING, chess.BLACK))
@@ -72,6 +73,74 @@ def fixture(root):
 
 @unittest.skipUnless(torch is not None, "PyTorch is not installed")
 class TrainTest(unittest.TestCase):
+    def test_weighted_objective_emphasizes_decisive_score_errors(self):
+        predictions = torch.tensor([0.0, 0.1, -0.1], dtype=torch.float32)
+        targets = torch.tensor([0.1, 0.5, -0.5], dtype=torch.float32)
+
+        uniform_loss = train_module._training_loss(
+            predictions, targets, decisive_threshold=0.25, decisive_weight=1.0
+        )
+        decisive_weighted_loss = train_module._training_loss(
+            predictions, targets, decisive_threshold=0.25, decisive_weight=2.0
+        )
+
+        self.assertAlmostEqual(uniform_loss.item(), 0.11, places=6)
+        self.assertAlmostEqual(decisive_weighted_loss.item(), 0.21666667, places=6)
+
+    def test_decisive_objective_is_recorded_in_checkpoint_configuration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            train, validation, manifest = fixture(Path(directory))
+            checkpoint = Path(directory) / "model.pt"
+            train_model(
+                train, validation, manifest, checkpoint, epochs=1, batch_size=3,
+                seed=5, accumulator_size=4, hidden_size=8,
+                decisive_threshold=0.25, decisive_weight=2.0,
+            )
+
+            saved = torch.load(checkpoint, map_location="cpu", weights_only=False)
+            self.assertEqual(saved["config"]["decisive_threshold"], 0.25)
+            self.assertEqual(saved["config"]["decisive_weight"], 2.0)
+
+    def test_decisive_objective_changes_training_updates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            train, validation, manifest = fixture(
+                root,
+                target_overrides={"a": 0.05, "b": -0.05,
+                                  "c": 0.7, "d": -0.7},
+            )
+            checkpoints = (root / "uniform.pt", root / "decisive.pt")
+            for checkpoint, weight in zip(checkpoints, (1.0, 2.0)):
+                train_model(
+                    train, validation, manifest, checkpoint,
+                    epochs=1, batch_size=3, seed=5,
+                    accumulator_size=4, hidden_size=8,
+                    decisive_threshold=0.25, decisive_weight=weight,
+                )
+
+            uniform = torch.load(checkpoints[0], map_location="cpu",
+                                 weights_only=False)["model_state_dict"]
+            decisive = torch.load(checkpoints[1], map_location="cpu",
+                                  weights_only=False)["model_state_dict"]
+            self.assertTrue(any(not torch.equal(uniform[name], decisive[name])
+                                for name in uniform))
+
+    def test_invalid_decisive_objective_is_rejected_before_checkpoint_creation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            train, validation, manifest = fixture(Path(directory))
+            checkpoint = Path(directory) / "model.pt"
+            for kwargs in (
+                {"decisive_threshold": 0.0, "decisive_weight": 2.0},
+                {"decisive_threshold": 0.25, "decisive_weight": 0.5},
+            ):
+                with self.subTest(kwargs=kwargs):
+                    with self.assertRaisesRegex(ValueError, "decisive"):
+                        train_model(
+                            train, validation, manifest, checkpoint,
+                            epochs=1, **kwargs,
+                        )
+                    self.assertFalse(checkpoint.exists())
+
     def test_training_and_state_reconstruction_use_cpu_float32(self):
         with tempfile.TemporaryDirectory() as directory:
             train, validation, manifest = fixture(Path(directory))

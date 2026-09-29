@@ -21,6 +21,10 @@ from .spec import ACCUMULATOR_SIZE, FEATURE_COUNT, HIDDEN_SIZE
 from .validate import _examples, _predictions, validate_model
 
 
+DEFAULT_DECISIVE_THRESHOLD = 0.25
+DEFAULT_DECISIVE_WEIGHT = 2.0
+
+
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as source:
@@ -104,10 +108,23 @@ def _checked_manifest(path: Path, train: Path, validation: Path) -> str:
     return _sha256(path)
 
 
+def _training_loss(predictions, targets, *, decisive_threshold: float,
+                   decisive_weight: float):
+    """Give larger-magnitude teacher scores more influence in the MSE."""
+    weights = torch.where(
+        targets.abs() >= decisive_threshold,
+        decisive_weight,
+        1.0,
+    )
+    return torch.mean((predictions - targets) ** 2 * weights)
+
+
 def train_model(train: Path, validation: Path, manifest: Path, checkpoint: Path,
                 *, epochs: int, batch_size: int = 256, learning_rate: float = 0.001,
                 seed: int = 0, accumulator_size: int = ACCUMULATOR_SIZE,
-                hidden_size: int = HIDDEN_SIZE, resume: bool = False):
+                hidden_size: int = HIDDEN_SIZE, resume: bool = False,
+                decisive_threshold: float = DEFAULT_DECISIVE_THRESHOLD,
+                decisive_weight: float = DEFAULT_DECISIVE_WEIGHT):
     """Train through ``epochs`` total epochs and save an epoch-boundary checkpoint."""
     if not isinstance(epochs, int) or epochs < 1 or not isinstance(batch_size, int) or batch_size < 1:
         raise ValueError("epochs and batch_size must be positive integers")
@@ -115,11 +132,18 @@ def train_model(train: Path, validation: Path, manifest: Path, checkpoint: Path,
         raise ValueError("seed must be an integer")
     if not math.isfinite(learning_rate) or learning_rate <= 0:
         raise ValueError("learning_rate must be finite and positive")
+    if (not math.isfinite(decisive_threshold)
+            or not 0.0 < decisive_threshold <= 1.0):
+        raise ValueError("decisive_threshold must be finite and in (0, 1]")
+    if not math.isfinite(decisive_weight) or decisive_weight < 1.0:
+        raise ValueError("decisive_weight must be finite and at least 1")
     train, validation, manifest, checkpoint = map(Path, (train, validation, manifest, checkpoint))
     manifest_hash = _checked_manifest(manifest, train, validation)
     config = {"seed": seed, "batch_size": batch_size, "learning_rate": learning_rate,
               "feature_count": FEATURE_COUNT, "accumulator_size": accumulator_size,
-              "hidden_size": hidden_size}
+              "hidden_size": hidden_size,
+              "decisive_threshold": decisive_threshold,
+              "decisive_weight": decisive_weight}
     previous_rng = torch.get_rng_state()
     previous_deterministic = torch.are_deterministic_algorithms_enabled()
     try:
@@ -173,7 +197,11 @@ def train_model(train: Path, validation: Path, manifest: Path, checkpoint: Path,
                                        dtype=torch.float32, device="cpu")
                 optimizer.zero_grad()
                 predictions = _predictions(model, batch)
-                loss = torch.mean((predictions - targets) ** 2)
+                loss = _training_loss(
+                    predictions, targets,
+                    decisive_threshold=decisive_threshold,
+                    decisive_weight=decisive_weight,
+                )
                 loss.backward()
                 optimizer.step()
             save_checkpoint(epoch)
@@ -196,12 +224,18 @@ def main(argv=None) -> int:
     parser.add_argument("--learning-rate", type=float, default=0.001)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--decisive-threshold", type=float,
+                        default=DEFAULT_DECISIVE_THRESHOLD)
+    parser.add_argument("--decisive-weight", type=float,
+                        default=DEFAULT_DECISIVE_WEIGHT)
     args = parser.parse_args(argv)
     try:
         report = train_model(args.train, args.validation, args.manifest, args.checkpoint,
                              epochs=args.epochs, batch_size=args.batch_size,
                              learning_rate=args.learning_rate, seed=args.seed,
-                             resume=args.resume)
+                             resume=args.resume,
+                             decisive_threshold=args.decisive_threshold,
+                             decisive_weight=args.decisive_weight)
     except (OSError, ValueError, KeyError) as error:
         print(f"training failed: {error}", file=sys.stderr)
         return 1
