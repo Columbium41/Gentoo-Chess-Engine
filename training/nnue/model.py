@@ -36,11 +36,14 @@ class NnueModel(_ModuleBase):
         super().__init__()
         self.white_transformer = nn.Embedding(feature_count, accumulator_size)
         self.black_transformer = nn.Embedding(feature_count, accumulator_size)
-        self.white_bias = nn.Parameter(torch.zeros(accumulator_size))
-        self.black_bias = nn.Parameter(torch.zeros(accumulator_size))
+        self.white_bias = nn.Parameter(torch.full((accumulator_size,), 0.5))
+        self.black_bias = nn.Parameter(torch.full((accumulator_size,), 0.5))
         self.linear1 = nn.Linear(accumulator_size * 2, hidden_size)
         self.linear2 = nn.Linear(hidden_size, hidden_size)
         self.output = nn.Linear(hidden_size, 1)
+        # About 30 active piece features must sum inside the clipped range.
+        nn.init.uniform_(self.white_transformer.weight, -0.01, 0.01)
+        nn.init.uniform_(self.black_transformer.weight, -0.01, 0.01)
 
     @staticmethod
     def _feature_batch(features: object) -> list[list[int]]:

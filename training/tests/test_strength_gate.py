@@ -4,10 +4,28 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+import chess
+
 from training import strength_gate
 
 
 class StrengthGateTest(unittest.TestCase):
+    def test_default_tactical_moves_are_immediate_decisive_tactics(self):
+        positions = strength_gate.load_positions(
+            strength_gate.ROOT / "tools/match_positions.epd"
+        )
+        self.assertGreaterEqual(len(positions), 4)
+        for position in positions:
+            board = chess.Board(position["fen"])
+            move = chess.Move.from_uci(position["best_move"])
+            captured = board.piece_at(move.to_square)
+            board.push(move)
+            self.assertTrue(
+                board.is_checkmate() or
+                (captured is not None and captured.piece_type >= chess.ROOK),
+                position["id"],
+            )
+
     def test_tactical_regression_blocks_promotion_even_after_winning_matches(self):
         report = {
             "validation": {"count": 10, "mse": 0.2, "sign_accuracy": 0.6,

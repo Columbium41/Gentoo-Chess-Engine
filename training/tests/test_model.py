@@ -13,6 +13,18 @@ if torch is not None:
 
 @unittest.skipUnless(torch is not None, "PyTorch is not installed")
 class ModelTest(unittest.TestCase):
+    def test_fresh_position_accumulators_are_not_clipped(self):
+        torch.manual_seed(17)
+        model = NnueModel()
+        active = list(range(30))
+        for transformer, bias in (
+            (model.white_transformer, model.white_bias),
+            (model.black_transformer, model.black_bias),
+        ):
+            raw = transformer(torch.tensor(active)).sum(dim=0) + bias
+            interior = ((raw > 0.0) & (raw < 1.0)).float().mean().item()
+            self.assertGreater(interior, 0.9)
+
     def test_default_model_has_reference_dimensions(self):
         model = NnueModel()
         self.assertEqual(model.white_transformer.num_embeddings, FEATURE_COUNT)

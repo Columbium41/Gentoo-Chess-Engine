@@ -102,6 +102,10 @@ openings from the recorded seed and plays every selected
 position once with each color, so game counts must be even. The report stores
 engine and network hashes, UCI identities, time controls, seeds, validation
 metrics, position results, match JSON and PGN paths, and rejection reasons.
+The strength-gate EPD uses immediate mates and hanging-piece captures checked
+with Stockfish 19 and the classical engine. The separate
+`tests/search/tactical_positions.epd` keeps exact classical-search regression
+positions, including positions with several reasonable moves.
 The exit status is zero only for a promotion decision. The optional champion
 record is written only after a passing report has been saved. A candidate is
 rejected for a failed probe, an illegal move, crash, time forfeit, a missed

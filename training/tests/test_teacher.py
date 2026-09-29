@@ -74,6 +74,9 @@ class TeacherTest(unittest.TestCase):
         with UciTeacher(engine, timeout=1.0) as teacher:
             result = teacher.score(START_FEN, 3)
         self.assertEqual(result.score_cp, -50)
+        self.assertAlmostEqual(
+            result.target, 2.0 / (1.0 + math.exp(50.0 / 400.0)) - 1.0
+        )
         self.assertEqual(result.depth, 3)
         self.assertEqual(result.kind, "cp")
         self.assertEqual(result.value, -50)

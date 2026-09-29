@@ -124,7 +124,7 @@ class TrainTest(unittest.TestCase):
             train, validation, manifest = fixture(Path(directory))
             checkpoint = Path(directory) / "model.pt"
             report = train_model(train, validation, manifest, checkpoint,
-                                 epochs=120, batch_size=3, learning_rate=0.03,
+                                 epochs=120, batch_size=3, learning_rate=0.005,
                                  seed=7, accumulator_size=4, hidden_size=8)
             self.assertLess(report["train"]["mse"], 0.02)
             self.assertEqual({record.side_to_move for record in read_dataset(train)}, {0, 1})

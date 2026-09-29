@@ -62,14 +62,7 @@ class TeacherScore:
 
 def normalise_score(score_cp: int) -> float:
     """Convert a centipawn score to the bounded normalized target."""
-    score = float(score_cp) / TARGET_TEMPERATURE_CP
-    if score >= 0.0:
-        exponential = math.exp(-score)
-        target = 2.0 / (1.0 + exponential) - 1.0
-    else:
-        exponential = math.exp(score)
-        target = (1.0 - exponential) / (1.0 + exponential)
-    return max(-1.0, min(1.0, target))
+    return math.tanh(float(score_cp) / (2.0 * TARGET_TEMPERATURE_CP))
 
 
 def _validate_timeout(timeout: float) -> float:
