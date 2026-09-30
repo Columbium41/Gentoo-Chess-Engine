@@ -14,6 +14,29 @@ from .spec import ACCUMULATOR_SIZE, FEATURE_COUNT, HIDDEN_SIZE
 
 _ModuleBase = nn.Module if nn is not None else object
 
+SUPPORTED_ARCHITECTURES = frozenset({(64, 16), (256, 32)})
+
+
+def validate_training_architecture(
+    accumulator_size: int, hidden_size: int, *, allow_fixture: bool = False
+) -> bool:
+    """Validate supported trainer widths and return whether they are fixture-only."""
+    if (isinstance(accumulator_size, bool) or not isinstance(accumulator_size, int)
+            or isinstance(hidden_size, bool) or not isinstance(hidden_size, int)):
+        raise ValueError("model dimensions must be integers")
+    if not isinstance(allow_fixture, bool):
+        raise ValueError("allow_fixture must be a boolean")
+    if not 1 <= accumulator_size <= 256 or not 1 <= hidden_size <= 32:
+        raise ValueError("model dimensions exceed the NNUE v1 bounds")
+    if (accumulator_size, hidden_size) in SUPPORTED_ARCHITECTURES:
+        return False
+    if allow_fixture and accumulator_size < 64 and hidden_size < 16:
+        return True
+    raise ValueError(
+        "supported architecture pairs are 64/16 and 256/32; smaller fixture "
+        "architectures require allow_fixture=True"
+    )
+
 
 class NnueModel(_ModuleBase):
     """Reference HalfKP network with a deterministic side-to-move convention.
@@ -76,21 +99,21 @@ class NnueModel(_ModuleBase):
 
     def _accumulate(self, transformer, bias, features: object):
         batches = self._feature_batch(features)
-        rows = []
         for active in batches:
             if any(index < 0 or index >= transformer.num_embeddings for index in active):
                 raise ValueError("feature index is outside the configured layout")
-            if active:
-                indices = torch.tensor(
-                    active,
-                    dtype=torch.long,
-                    device=transformer.weight.device,
-                )
-                value = transformer(indices).sum(dim=0)
-            else:
-                value = torch.zeros_like(bias)
-            rows.append(value + bias)
-        return self._clipped_relu(torch.stack(rows))
+        flat = [index for active in batches for index in active]
+        offsets = []
+        offset = 0
+        for active in batches:
+            offsets.append(offset)
+            offset += len(active)
+        indices = torch.tensor(flat, dtype=torch.long, device=transformer.weight.device)
+        offsets = torch.tensor(offsets, dtype=torch.long, device=transformer.weight.device)
+        accumulated = torch.nn.functional.embedding_bag(
+            indices, transformer.weight, offsets, mode="sum", include_last_offset=False
+        )
+        return self._clipped_relu(accumulated + bias)
 
     def forward(
         self,

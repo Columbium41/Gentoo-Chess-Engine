@@ -2,31 +2,42 @@
 
 from __future__ import annotations
 
+import math
 from collections import defaultdict
 from pathlib import Path
 
 import chess
 import torch
 
-from .dataset import read_dataset
+from .dataset import _board_from_record, read_dataset
 from .features import feature_indices
 from .model import NnueModel
 from .sample_positions import _phase
 
 
+METRIC_VERSION = 2
+EVALUATION_GROUP_DEFINITIONS = {
+    "source": "dataset source byte, rendered as decimal string",
+    "phase": "sample_positions._phase opening/middlegame/endgame",
+    "color": "side to move: white or black",
+    "material": "side-to-move material balance; pawn=1, knight/bishop=3, rook=5, queen=9; equal, advantage/disadvantage one pawn, two or three, four plus",
+    "target_magnitude": "zero; tiny (0,0.1); small [0.1,0.25); medium [0.25,0.5); large [0.5,1]",
+    "joint": "material|target_magnitude|source|phase|color",
+}
+_SIGNS = ("negative", "zero", "positive")
+
+
 def _examples(path: Path, batch_size: int):
     batch = []
     for record in read_dataset(path):
-        board = chess.Board(None)
-        for square, code in enumerate(record.board):
-            if code:
-                if code > 12:
-                    raise ValueError("dataset board contains an invalid piece")
-                board.set_piece_at(square, chess.Piece(code if code <= 6 else code - 6,
-                                                        code <= 6))
+        board = _board_from_record(record)
         white, black = feature_indices(board)
-        batch.append((white, black, bool(record.side_to_move),
-                      record.target, str(record.source), _phase(board, record.ply)))
+        material = sum((1, 3, 3, 5, 9)[piece.piece_type - 1]
+                       * (1 if piece.color else -1)
+                       for piece in board.piece_map().values()
+                       if piece.piece_type != chess.KING)
+        batch.append((white, black, bool(record.side_to_move), record.target,
+                      str(record.source), _phase(board, record.ply), material))
         if len(batch) == batch_size:
             yield batch
             batch = []
@@ -46,18 +57,61 @@ def _predictions(model: NnueModel, batch):
     return torch.stack(outputs)
 
 
+def _sign(value: float) -> str:
+    return "positive" if value > 0 else "negative" if value < 0 else "zero"
+
+
+def _magnitude(target: float) -> str:
+    magnitude = abs(target)
+    if magnitude == 0:
+        return "zero"
+    if magnitude < 0.1:
+        return "tiny"
+    if magnitude < 0.25:
+        return "small"
+    if magnitude < 0.5:
+        return "medium"
+    return "large"
+
+
+def _material(material: int, white_to_move: bool) -> str:
+    balance = material if white_to_move else -material
+    if balance == 0:
+        return "equal"
+    direction = "advantage" if balance > 0 else "disadvantage"
+    magnitude = abs(balance)
+    bucket = "one_pawn" if magnitude == 1 else "two_or_three" if magnitude <= 3 else "four_plus"
+    return f"{direction}_{bucket}"
+
+
 class _Metrics:
     def __init__(self):
         self.count = 0
         self.squared_error = 0.0
+        self.absolute_error = 0.0
+        self.bias = 0.0
+        self.absolute_prediction = 0.0
+        self.absolute_target = 0.0
+        self.target_sum = 0.0
         self.correct_sign = 0
+        self.confusion = {actual: {predicted: 0 for predicted in _SIGNS}
+                          for actual in _SIGNS}
         self.bins = defaultdict(lambda: [0, 0.0, 0.0])
 
     def add(self, prediction: float, target: float):
+        if not math.isfinite(prediction) or not math.isfinite(target):
+            raise ValueError("validation predictions and targets must be finite")
+        error = prediction - target
         self.count += 1
-        self.squared_error += (prediction - target) ** 2
-        self.correct_sign += ((prediction > 0) - (prediction < 0)
-                              == (target > 0) - (target < 0))
+        self.squared_error += error * error
+        self.absolute_error += abs(error)
+        self.bias += error
+        self.absolute_prediction += abs(prediction)
+        self.absolute_target += abs(target)
+        self.target_sum += target
+        actual, predicted = _sign(target), _sign(prediction)
+        self.confusion[actual][predicted] += 1
+        self.correct_sign += actual == predicted
         bucket = min(9, max(0, int((prediction + 1) * 5)))
         values = self.bins[bucket]
         values[0] += 1
@@ -67,16 +121,42 @@ class _Metrics:
     def result(self):
         if self.count == 0:
             raise ValueError("evaluation dataset is empty")
-        calibration = sum(abs(predicted - target) for count, predicted, target
+        calibration = sum(abs(predicted - target) for _, predicted, target
                           in self.bins.values()) / self.count
+        class_metrics = {}
+        for sign in _SIGNS:
+            counts = self.confusion[sign]
+            count = sum(counts.values())
+            class_metrics[sign] = {
+                "count": count,
+                "recall": counts[sign] / count if count else 0.0,
+                "predicted": {key: counts[key] for key in _SIGNS},
+            }
         return {"count": self.count,
                 "mse": self.squared_error / self.count,
+                "mae": self.absolute_error / self.count,
+                "bias": self.bias / self.count,
+                "mean_abs_prediction": self.absolute_prediction / self.count,
+                "mean_abs_target": self.absolute_target / self.count,
                 "sign_accuracy": self.correct_sign / self.count,
-                "calibration_error": calibration}
+                "calibration_error": calibration,
+                "sign_confusion": self.confusion,
+                "sign_classes": class_metrics}
+
+
+def _baseline_metrics(path: Path, prediction: float, count: int) -> dict[str, float]:
+    squared_error = absolute_error = bias = 0.0
+    for record in read_dataset(path):
+        error = prediction - record.target
+        squared_error += error * error
+        absolute_error += abs(error)
+        bias += error
+    return {"mse": squared_error / count, "mae": absolute_error / count,
+            "bias": bias / count, "prediction": prediction}
 
 
 def validate_model(path: Path, model_or_state, config: dict, *, batch_size: int | None = None):
-    """Return overall and source/phase metrics; targets are side-to-move scores."""
+    """Return versioned prediction metrics and material/source/phase/color slices."""
     if batch_size is None:
         batch_size = config["batch_size"]
     if batch_size < 1:
@@ -91,19 +171,38 @@ def validate_model(path: Path, model_or_state, config: dict, *, batch_size: int 
     model = model.to(device="cpu", dtype=torch.float32)
     model.eval()
     overall = _Metrics()
-    sources = defaultdict(_Metrics)
-    phases = defaultdict(_Metrics)
+    groups = {name: defaultdict(_Metrics) for name in
+              ("source", "phase", "color", "material", "target_magnitude", "joint")}
     with torch.no_grad():
         for batch in _examples(path, batch_size):
             predictions = _predictions(model, batch).tolist()
             for prediction, example in zip(predictions, batch):
-                target, source, phase = example[3:]
+                target, source, phase, material = example[3:]
+                if not math.isfinite(float(prediction)) or not math.isfinite(float(target)):
+                    raise ValueError("validation predictions and targets must be finite")
                 overall.add(prediction, target)
-                sources[source].add(prediction, target)
-                phases[phase].add(prediction, target)
-    return {**overall.result(),
-            "by_source": {key: value.result() for key, value in sorted(sources.items())},
-            "by_phase": {key: value.result() for key, value in sorted(phases.items())}}
+                keys = {"source": source, "phase": phase,
+                        "color": "white" if example[2] else "black",
+                        "material": _material(material, example[2]),
+                        "target_magnitude": _magnitude(target)}
+                keys["joint"] = "|".join(str(keys[name]) for name in
+                                          ("material", "target_magnitude", "source",
+                                           "phase", "color"))
+                for name, key in keys.items():
+                    groups[name][key].add(prediction, target)
+    result = overall.result()
+    mean_target = overall.target_sum / overall.count
+    return {"metric_version": METRIC_VERSION, **result,
+            "zero_baseline": _baseline_metrics(path, 0.0, overall.count),
+            "constant_baseline": _baseline_metrics(path, mean_target, overall.count),
+            "by_source": {key: value.result() for key, value in sorted(groups["source"].items())},
+            "by_phase": {key: value.result() for key, value in sorted(groups["phase"].items())},
+            "by_color": {key: value.result() for key, value in sorted(groups["color"].items())},
+            "by_material": {key: value.result() for key, value in sorted(groups["material"].items())},
+            "by_target_magnitude": {key: value.result() for key, value
+                                    in sorted(groups["target_magnitude"].items())},
+            "by_joint": {key: value.result() for key, value
+                         in sorted(groups["joint"].items())}}
 
 
-__all__ = ["validate_model"]
+__all__ = ["METRIC_VERSION", "validate_model"]

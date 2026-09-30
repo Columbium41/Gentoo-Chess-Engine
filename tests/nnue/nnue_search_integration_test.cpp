@@ -1,11 +1,16 @@
 #include <array>
 #include <cassert>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <limits>
 #include <memory>
 #include <optional>
+#include <ostream>
 #include <stdexcept>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include "chess/fen.hpp"
 #include "chess/movegen.hpp"
@@ -69,6 +74,37 @@ nnue::NetworkParameters alternate_parameters() {
     parameters.output = {0.0F, 0.0F};
     parameters.output_bias = 17.0F;
     return parameters;
+}
+
+void write_zero_values(std::ostream& output, const char* section,
+                       std::size_t count) {
+    output << section;
+    for (std::size_t index = 0; index < count; ++index) {
+        output << " 0";
+    }
+    output << '\n';
+}
+
+std::filesystem::path write_256_32_fixture() {
+    const auto path = std::filesystem::temp_directory_path() /
+                      "chess-engine-nnue-256-32-fixture.txt";
+    std::ofstream output(path);
+    assert(output.good());
+    output << "chess-engine-nnue-f32-v1\n"
+           << "feature_count 1\n"
+           << "accumulator_size 256\n"
+           << "hidden_size 32\n"
+           << "output_scale 1\n";
+    write_zero_values(output, "white_bias", 256);
+    write_zero_values(output, "black_bias", 256);
+    write_zero_values(output, "linear1", 32U * 256U * 2U);
+    write_zero_values(output, "linear1_bias", 32);
+    write_zero_values(output, "linear2", 32U * 32U);
+    write_zero_values(output, "linear2_bias", 32);
+    write_zero_values(output, "output", 32);
+    output << "output_bias 0\nend\n";
+    assert(output.good());
+    return path;
 }
 
 chess::Move find_move(chess::Position& position, chess::Square from,
@@ -185,6 +221,226 @@ void assert_search_matches_rebuild(const eval::Evaluator& evaluator,
     if (require_null_move_cutoff) {
         assert(incremental.result().null_move_cutoffs != 0U);
     }
+}
+
+void assert_runtime_draws_and_score_bounds() {
+    auto parameters = fixed_parameters();
+    parameters.output_bias = 40000.0F;
+    const auto network = std::make_shared<const nnue::NnueNetwork>(
+        nnue::NnueNetwork::from_parameters(std::move(parameters)));
+    eval::Evaluator evaluator(network);
+    const auto start = chess::Position::startpos();
+    assert(evaluator.evaluate(start) == eval::kNormalEvaluationLimit);
+    auto negative_parameters = fixed_parameters();
+    negative_parameters.output_bias = -40000.0F;
+    const eval::Evaluator negative(std::make_shared<const nnue::NnueNetwork>(
+        nnue::NnueNetwork::from_parameters(std::move(negative_parameters))));
+    assert(negative.evaluate(start) == -eval::kNormalEvaluationLimit);
+
+    for (const char* fen : {
+             "4k3/8/8/8/8/8/8/4K3 w - - 0 1",
+             "4k3/8/8/8/8/8/8/3BK3 w - - 0 1",
+             "4k3/8/8/3b4/8/8/2B5/4K3 w - - 0 1",
+             "4k3/8/8/8/8/8/8/R3K3 w - - 100 1",
+             "7k/6Q1/6K1/8/8/8/8/8 b - - 0 1",
+             "7k/5Q2/6K1/8/8/8/8/8 b - - 0 1",
+         }) {
+        const auto position = position_from_fen(fen);
+        assert(evaluator.evaluate(position) == eval::evaluate_classical(position));
+    }
+    assert(eval::is_insufficient_material(position_from_fen(
+        "4k3/8/8/3b4/8/8/2B5/4K3 w - - 0 1")));
+    assert(!eval::is_insufficient_material(position_from_fen(
+        "4k3/8/8/4b3/8/8/2B5/4K3 w - - 0 1")));
+
+    search::SearchLimits limits;
+    limits.depth = 1;
+    search::SearchStorage storage;
+    storage.set_position(position_from_fen("4k3/8/8/8/8/8/8/4K3 w - - 0 1"));
+    storage.set_evaluator(&evaluator);
+    search::search(storage, limits);
+    assert(storage.result().score == 0);
+
+    auto repeated = start;
+    for (const auto [from, to] : std::array<std::pair<chess::Square,
+                                                    chess::Square>, 8>{{
+             {chess::make_square(6, 0), chess::make_square(5, 2)},
+             {chess::make_square(6, 7), chess::make_square(5, 5)},
+             {chess::make_square(5, 2), chess::make_square(6, 0)},
+             {chess::make_square(5, 5), chess::make_square(6, 7)},
+             {chess::make_square(6, 0), chess::make_square(5, 2)},
+             {chess::make_square(6, 7), chess::make_square(5, 5)},
+             {chess::make_square(5, 2), chess::make_square(6, 0)},
+             {chess::make_square(5, 5), chess::make_square(6, 7)},
+         }}) {
+        const auto move = find_move(repeated, from, to, chess::MoveFlag::Quiet);
+        chess::StateInfo state;
+        chess::make_move(repeated, move, state);
+    }
+    assert(evaluator.evaluate(repeated) == 0);
+    search::SearchStorage repetition_storage;
+    repetition_storage.set_position(repeated);
+    repetition_storage.set_evaluator(&evaluator);
+    search::search(repetition_storage, limits);
+    assert(repetition_storage.result().score == 0);
+}
+
+void assert_parameter_validation() {
+    auto invalid = fixed_parameters();
+    invalid.accumulator_size = 257;
+    bool rejected = false;
+    try {
+        (void)nnue::NnueNetwork::from_parameters(std::move(invalid));
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    assert(rejected);
+
+    invalid = fixed_parameters();
+    invalid.feature_count /= 2U;
+    invalid.white_transformer.resize(invalid.feature_count *
+                                     invalid.accumulator_size);
+    invalid.black_transformer.resize(invalid.feature_count *
+                                     invalid.accumulator_size);
+    rejected = false;
+    try {
+        (void)nnue::NnueNetwork::from_parameters(std::move(invalid));
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    assert(rejected);
+
+    invalid = fixed_parameters();
+    invalid.output[0] = std::numeric_limits<float>::infinity();
+    rejected = false;
+    try {
+        (void)nnue::NnueNetwork::from_parameters(std::move(invalid));
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    assert(rejected);
+
+    auto supported = fixed_parameters();
+    supported.hidden_size = 4;
+    supported.linear1.assign(4U * supported.accumulator_size * 2U, 0.0F);
+    supported.linear1_bias.assign(4U, 0.0F);
+    supported.linear2.assign(16U, 0.0F);
+    supported.linear2_bias.assign(4U, 0.0F);
+    supported.output.assign(4U, 0.0F);
+    assert(nnue::NnueNetwork::from_parameters(std::move(supported))
+               .evaluate(chess::Position::startpos()) == 0);
+
+    supported = fixed_parameters();
+    supported.accumulator_size = 64;
+    supported.hidden_size = 16;
+    supported.white_bias.assign(64U, 0.0F);
+    supported.black_bias.assign(64U, 0.0F);
+    const auto transformer_size = supported.feature_count * 64U;
+    supported.white_transformer.assign(transformer_size, 0.0F);
+    supported.black_transformer.assign(transformer_size, 0.0F);
+    supported.linear1.assign(16U * 64U * 2U, 0.0F);
+    supported.linear1_bias.assign(16U, 0.0F);
+    supported.linear2.assign(16U * 16U, 0.0F);
+    supported.linear2_bias.assign(16U, 0.0F);
+    supported.output.assign(16U, 0.0F);
+    const auto valid_64_16 = nnue::NnueNetwork::from_parameters(
+        std::move(supported));
+    assert(valid_64_16.evaluate(chess::Position::startpos()) == 0);
+
+    const auto fixture_path = write_256_32_fixture();
+    const auto valid_256_32 = nnue::NnueNetwork::load(fixture_path);
+    assert(valid_256_32.evaluate(position_from_fen(
+        "4k3/8/8/8/8/8/8/4K3 w - - 0 1")) == 0);
+    std::filesystem::remove(fixture_path);
+
+    auto unsafe = fixed_parameters();
+    unsafe.output_bias = std::numeric_limits<float>::max();
+    unsafe.output_scale = 2.0F;
+    eval::Evaluator fallback(std::make_shared<const nnue::NnueNetwork>(
+        nnue::NnueNetwork::from_parameters(std::move(unsafe))));
+    assert(fallback.evaluate(chess::Position::startpos()) ==
+           eval::evaluate_classical(chess::Position::startpos()));
+}
+
+void assert_search_storage_invalidates_replaced_network() {
+    auto first_parameters = fixed_parameters();
+    first_parameters.output_bias = 37.0F;
+    auto second_parameters = fixed_parameters();
+    second_parameters.output_bias = -21.0F;
+    eval::Evaluator evaluator;
+    const auto position = chess::Position::startpos();
+    search::SearchLimits limits;
+    limits.depth = 4;
+
+    search::SearchStorage reused;
+    reused.set_position(position);
+    reused.set_evaluator(&evaluator);
+    search::search(reused, limits);
+
+    const auto assert_matches_fresh = [&] {
+        search::SearchStorage fresh;
+        fresh.set_position(position);
+        fresh.set_evaluator(&evaluator);
+        search::search(fresh, limits);
+        assert(reused.result().score == fresh.result().score);
+        assert(same_move(reused.result().best_move, fresh.result().best_move));
+    };
+
+    evaluator.set_nnue(std::make_shared<const nnue::NnueNetwork>(
+        nnue::NnueNetwork::from_parameters(std::move(first_parameters))));
+    search::search(reused, limits);
+    assert_matches_fresh();
+
+    evaluator.set_nnue(std::make_shared<const nnue::NnueNetwork>(
+        nnue::NnueNetwork::from_parameters(std::move(second_parameters))));
+    search::search(reused, limits);
+    assert_matches_fresh();
+
+    evaluator.clear_nnue();
+    search::search(reused, limits);
+    assert_matches_fresh();
+
+    auto assigned_parameters = fixed_parameters();
+    assigned_parameters.output_bias = 123.0F;
+    eval::Evaluator assigned(std::make_shared<const nnue::NnueNetwork>(
+        nnue::NnueNetwork::from_parameters(std::move(assigned_parameters))));
+    evaluator = std::move(assigned);
+    search::search(reused, limits);
+    assert_matches_fresh();
+
+    evaluator.clear_nnue();
+    search::search(reused, limits);
+    auto copy_parameters = fixed_parameters();
+    copy_parameters.output_bias = -123.0F;
+    const eval::Evaluator copy_source(std::make_shared<const nnue::NnueNetwork>(
+        nnue::NnueNetwork::from_parameters(std::move(copy_parameters))));
+    evaluator = copy_source;
+    search::search(reused, limits);
+    assert_matches_fresh();
+
+    std::vector<search::SearchResult> controller_results;
+    search::SearchController controller([&](const search::SearchResult& result) {
+        controller_results.push_back(result);
+    });
+    controller.set_evaluator(&evaluator);
+    controller.start(position, limits);
+    controller.wait();
+    evaluator.set_nnue(std::make_shared<const nnue::NnueNetwork>(
+        nnue::NnueNetwork::from_parameters(fixed_parameters())));
+    controller.set_evaluator(&evaluator);
+    controller.start(position, limits);
+    controller.wait();
+    std::optional<search::SearchResult> fresh_result;
+    search::SearchController fresh_controller(
+        [&](const search::SearchResult& result) { fresh_result = result; });
+    fresh_controller.set_evaluator(&evaluator);
+    fresh_controller.start(position, limits);
+    fresh_controller.wait();
+    assert(controller_results.size() == 2U);
+    assert(fresh_result.has_value());
+    assert(controller_results[1].score == fresh_result->score);
+    assert(same_move(controller_results[1].best_move,
+                     fresh_result->best_move));
 }
 
 void assert_network_compatibility(
@@ -311,6 +567,9 @@ void assert_moved_network_invalidates_accumulators() {
 }  // namespace
 
 int main() {
+    assert_runtime_draws_and_score_bounds();
+    assert_parameter_validation();
+    assert_search_storage_invalidates_replaced_network();
     const auto network = std::make_shared<const nnue::NnueNetwork>(
         nnue::NnueNetwork::from_parameters(fixed_parameters()));
     const eval::Evaluator evaluator(network);

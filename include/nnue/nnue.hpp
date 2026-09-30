@@ -17,6 +17,7 @@ struct NetworkIdentity {};
 inline constexpr std::size_t kFeatureCount = 40960;
 inline constexpr std::size_t kAccumulatorSize = 256;
 inline constexpr std::size_t kHiddenSize = 32;
+inline constexpr Score kNormalScoreLimit = 10000;
 
 // The model emits normalized evaluator units. output_scale converts those
 // units to the integer runtime score, always from the side-to-move view.
@@ -39,6 +40,10 @@ struct NetworkParameters {
     std::vector<float> output;
     float output_bias = 0.0F;
 };
+
+// Shared validation for public construction and decoded v1 parameters.
+void validate_parameters(const NetworkParameters& parameters,
+                         bool allow_reduced_feature_fixture = false);
 
 class NnueNetwork {
 public:

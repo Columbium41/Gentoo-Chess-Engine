@@ -8,14 +8,21 @@ import math
 import platform
 import random
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 try:
     from training.nnue.network_manifest import verify_network_manifest
+    from training.artifacts import publish_artifacts, validate_artifact_paths
+    from training.uci_activation import verify_engine_activation
+    from training.run_record import build_run_record
 except ModuleNotFoundError:
     # Support the documented ``python training/match.py`` invocation.
     from nnue.network_manifest import verify_network_manifest
+    from artifacts import publish_artifacts, validate_artifact_paths
+    from uci_activation import verify_engine_activation
+    from run_record import build_run_record
 
 
 class TimeForfeit(Exception):
@@ -102,10 +109,12 @@ def load_opening_fens(path: Path) -> list[str]:
             continue
         fen = line.split(";", 1)[0].strip()
         try:
-            chess.Board(fen)
+            board = chess.Board(fen)
+            if not board.is_valid():
+                raise ValueError("invalid board")
         except ValueError as error:
-            raise ValueError(f"invalid FEN on line {line_number}: {fen}") from error
-        fens.append(fen)
+            raise ValueError(f"invalid position on line {line_number}: {fen}: {error}") from error
+        fens.append(board.fen())
     if not fens:
         raise ValueError(f"opening file contains no FENs: {path}")
     return fens
@@ -115,6 +124,14 @@ def score_to_elo(score: float, games: int) -> float:
     if games < 1 or not 0 <= score <= 1:
         raise ValueError("score must be between 0 and 1 and games must be positive")
     p = (score * games + 0.5) / (games + 1) if score in (0, 1) else score
+    return 400 * math.log10(p / (1 - p))
+
+
+def paired_score_to_elo(score: float, independent_clusters: int) -> float:
+    """Convert a paired cluster score using a continuous add-half correction."""
+    if independent_clusters < 1 or not 0 <= score <= 1:
+        raise ValueError("score must be between 0 and 1 and clusters must be positive")
+    p = (score * independent_clusters + 0.5) / (independent_clusters + 1)
     return 400 * math.log10(p / (1 - p))
 
 
@@ -137,8 +154,16 @@ def select_paired_schedule(fens, games, seed):
         raise ValueError("paired openings require an even game count")
     chooser = random.Random(seed)
     schedule = []
+    pool = []
+    previous = None
     for _ in range(games // 2):
-        fen = chooser.choice(fens)
+        if not pool:
+            pool = list(fens)
+            chooser.shuffle(pool)
+            if len(pool) > 1 and pool[-1] == previous:
+                pool[0], pool[-1] = pool[-1], pool[0]
+        fen = pool.pop()
+        previous = fen
         schedule.extend(((fen, True), (fen, False)))
     return schedule
 
@@ -198,6 +223,51 @@ def candidate_metadata(network_path, manifest_path):
         "manifest_sha256": hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
         "output_scale": manifest["output_scale"],
         "feature_layout_id": manifest["feature_layout_id"],
+        "raw_score_units": "integer_runtime_score",
+        "score_contract": "nnue-v1; uci_cp_conversion=none",
+    }
+
+
+def paired_opening_statistics(games):
+    import chess
+
+    def cluster_key(fen):
+        board = chess.Board(fen)
+        if not board.is_valid():
+            raise ValueError("paired opening statistics require valid positions")
+        # The fullmove number is display metadata; the first five canonical
+        # FEN fields capture the board and rule-relevant halfmove clock.
+        return " ".join(board.fen().split()[:5])
+
+    clusters = {}
+    if len(games) % 2:
+        raise ValueError("paired opening statistics need an even number of games")
+    pair_count = 0
+    for index in range(0, len(games), 2):
+        first, second = games[index:index + 2]
+        opening = cluster_key(first["OpeningFEN"])
+        if opening != cluster_key(second["OpeningFEN"]) or first["white"] == second["white"]:
+            raise ValueError("paired games must share an opening and swap candidate colors")
+        pair_scores = []
+        for game in (first, second):
+            result_for_a = "1-0" if game["white"] == "engine-a" else "0-1"
+            pair_scores.append(1.0 if game["result"] == result_for_a else
+                               0.5 if game["result"] == "1/2-1/2" else 0.0)
+        clusters.setdefault(opening, []).append(sum(pair_scores) / 2)
+        pair_count += 1
+    means = [sum(scores) / len(scores) for scores in clusters.values()]
+    average = sum(means) / len(means) if means else 0.0
+    margin = math.sqrt(math.log(40) / (2 * len(means))) if means else 1.0
+    interval = [max(0.0, average - margin), min(1.0, average + margin)]
+    return {
+        "pair_count": pair_count,
+        "unique_opening_pairs": len(clusters),
+        "repeated_opening_pairs": sum(max(0, len(scores) - 1) for scores in clusters.values()),
+        "opening_cluster_candidate_score": average,
+        "cluster_score_95_interval": interval,
+        "uncertainty_unit": "unique_opening_cluster",
+        "independent_cluster_count": len(clusters),
+        "interval_method": "95% Hoeffding bound; assumes independent opening clusters",
     }
 
 
@@ -222,8 +292,10 @@ def run_game(chess, engine_module, pgn_module, engine_a, engine_b,
     node = game
     white_engine = None
     black_engine = None
+    diagnostic_streams = {}
     identities = {"engine_a": {"name": "unknown", "version": "unknown", "author": "unknown", "path": str(engine_a)},
                   "engine_b": {"name": "unknown", "version": "unknown", "author": "unknown", "path": str(engine_b)}}
+    activations = {}
     failed_color = None
     failure = None
     active_color = None
@@ -236,15 +308,29 @@ def run_game(chess, engine_module, pgn_module, engine_a, engine_b,
 
     try:
         active_color = chess.WHITE
-        white_engine = engine_module.SimpleEngine.popen_uci(
-            str(white_path), timeout=timeout_seconds)
+        white_stream = tempfile.TemporaryFile(mode="w+b")
+        diagnostic_streams["engine_a" if white_is_a else "engine_b"] = white_stream
+        white_engine = _popen_engine(engine_module, white_path, timeout_seconds, white_stream)
         identities["engine_a" if white_is_a else "engine_b"] = engine_identity(white_engine, white_path)
         configure_engine(white_engine, args, "a" if white_is_a else "b")
+        if hasattr(white_engine, "ping"):
+            white_engine.ping()
+        white_network = (getattr(args, f"engine_{'a' if white_is_a else 'b'}_nnue_file")
+                         or args.nnue_file)
+        activations["engine_a" if white_is_a else "engine_b"] = _activation(
+            white_engine, white_network, timeout_seconds)
         active_color = chess.BLACK
-        black_engine = engine_module.SimpleEngine.popen_uci(
-            str(black_path), timeout=timeout_seconds)
+        black_stream = tempfile.TemporaryFile(mode="w+b")
+        diagnostic_streams["engine_b" if white_is_a else "engine_a"] = black_stream
+        black_engine = _popen_engine(engine_module, black_path, timeout_seconds, black_stream)
         identities["engine_b" if white_is_a else "engine_a"] = engine_identity(black_engine, black_path)
         configure_engine(black_engine, args, "b" if white_is_a else "a")
+        if hasattr(black_engine, "ping"):
+            black_engine.ping()
+        black_network = (getattr(args, f"engine_{'b' if white_is_a else 'a'}_nnue_file")
+                         or args.nnue_file)
+        activations["engine_b" if white_is_a else "engine_a"] = _activation(
+            black_engine, black_network, timeout_seconds)
         for _ in range(args.max_plies):
             if board.outcome(claim_draw=True) is not None:
                 break
@@ -270,6 +356,11 @@ def run_game(chess, engine_module, pgn_module, engine_a, engine_b,
                 engine.quit()
             except Exception:
                 pass
+    engine_diagnostics = {}
+    for side, stream in diagnostic_streams.items():
+        stream.seek(0)
+        engine_diagnostics[side] = stream.read().decode("utf-8", errors="replace")
+        stream.close()
 
     if failure is not None:
         is_time_forfeit = isinstance(failure, TimeForfeit) or timeout_error(failure)
@@ -310,12 +401,42 @@ def run_game(chess, engine_module, pgn_module, engine_a, engine_b,
         "illegal_move": illegal_move,
         "error": error_text,
         "pgn": pgn_text,
+        "trajectory_sha256": hashlib.sha256(pgn_text.encode("utf-8")).hexdigest(),
         "OpeningFEN": opening_fen or "startpos",
         "engine_identities": identities,
+        "engine_activations": activations,
+        "engine_diagnostics_stderr": engine_diagnostics,
     }
 
 
-def run_match(args):
+def _activation(engine, network, timeout):
+    if not hasattr(engine, "protocol"):
+        if network is not None:
+            raise RuntimeError("cannot confirm requested NNUE activation in this engine process")
+        return {"status": "legacy/unconfirmed-classical", "evaluator": "classical",
+                "network_path": None, "network_sha256": None,
+                "build_type": None, "build_identity": None}
+    return verify_engine_activation(engine, network, timeout=timeout)
+
+
+def _popen_engine(engine_module, path, timeout, stderr_stream):
+    popen = engine_module.SimpleEngine.popen_uci
+    if getattr(engine_module, "__name__", None) == "chess.engine":
+        return popen(str(path), timeout=timeout, stderr=stderr_stream)
+    return popen(str(path), timeout=timeout)
+
+
+def _manifest_provenance_paths(network, manifest_path):
+    if network is None:
+        return []
+    resolved_manifest = manifest_path or network.with_suffix(".manifest.json")
+    manifest = verify_network_manifest(network, resolved_manifest)
+    return [Path(resolved_manifest), *[Path(reference["path"]) for reference in
+            (manifest.get("checkpoint"), manifest.get("dataset_manifest"), manifest.get("config_manifest"))
+            if isinstance(reference, dict) and reference.get("path")]]
+
+
+def run_match(args, *, invocation=None, invocation_source="reconstructed"):
     chess, engine_module, pgn_module = load_dependencies()
     for engine_path in (args.engine_a, args.engine_b):
         if not engine_path.is_file():
@@ -329,6 +450,22 @@ def run_match(args):
         manifest_path = (getattr(args, f"engine_{side}_nnue_manifest")
                          or args.nnue_manifest)
         evaluators[f"engine_{side}"] = candidate_metadata(network, manifest_path)
+
+    pgn_path = args.pgn or args.output.with_suffix(".pgn")
+    try:
+        collision_inputs = [path for path in (args.engine_a, args.engine_b, args.nnue_file, args.nnue_manifest,
+             args.engine_a_nnue_file, args.engine_b_nnue_file, args.engine_a_nnue_manifest,
+             args.engine_b_nnue_manifest, args.openings, args.book_file) if path]
+        for side in ("a", "b"):
+            network = getattr(args, f"engine_{side}_nnue_file") or args.nnue_file
+            manifest_path = getattr(args, f"engine_{side}_nnue_manifest") or args.nnue_manifest
+            collision_inputs.extend(_manifest_provenance_paths(network, manifest_path))
+        validate_artifact_paths(
+            collision_inputs,
+            [args.output, pgn_path],
+        )
+    except ValueError as error:
+        raise SystemExit(str(error)) from error
 
     try:
         openings = load_opening_fens(args.openings) if args.openings else None
@@ -368,8 +505,43 @@ def run_match(args):
                     if score in (0, 1) else score,
                     "relative_elo": score_to_elo(score, args.games),
                     "relative_elo_interval": elo_interval(score, args.games)})
+    if openings and args.paired_openings:
+        paired = paired_opening_statistics(games)
+        summary["paired_opening_uncertainty"] = paired
+        clusters = paired["independent_cluster_count"]
+        summary["relative_elo"] = paired_score_to_elo(
+            paired["opening_cluster_candidate_score"], clusters)
+        summary["relative_elo_interval"] = [
+            paired_score_to_elo(value, clusters)
+            for value in paired["cluster_score_95_interval"]
+        ]
+        summary["relative_elo_basis"] = "unique_opening_cluster_mean_add_half"
+        summary["relative_elo_interval_basis"] = "unique_opening_cluster_95_interval_add_half"
+        paired["elo_regularization"] = {
+            "method": "add_half",
+            "alpha": 0.5,
+            "beta": 0.5,
+            "sample_unit": "unique_opening_cluster",
+            "formula": "(n * score + 0.5) / (n + 1)",
+        }
+    opening_pairs = [schedule[index][0] for index in range(0, len(schedule), 2)] if args.paired_openings else []
+    trajectory_hashes = [game["trajectory_sha256"] for game in games]
+    schedule_record = {
+        "seed": args.seed,
+        "paired": args.paired_openings,
+        "schedule_sha256": hashlib.sha256(json.dumps(schedule, separators=(",", ":"),
+                                           ensure_ascii=False).encode("utf-8")).hexdigest(),
+        "opening_pair_count": len(opening_pairs),
+        "unique_opening_pairs": len(set(opening_pairs)),
+        "repeated_opening_pairs": len(opening_pairs) - len(set(opening_pairs)),
+        "opening_pair_fens": opening_pairs,
+        "trajectory_count": len(trajectory_hashes),
+        "unique_trajectories": len(set(trajectory_hashes)),
+        "repeated_trajectories": len(trajectory_hashes) - len(set(trajectory_hashes)),
+        "trajectory_sha256": trajectory_hashes,
+    }
     if args.opponent_elo is not None:
-        summary["absolute_elo_estimate"] = args.opponent_elo + summary["relative_elo"]
+        summary["externally_calibrated_elo_estimate"] = args.opponent_elo + summary["relative_elo"]
     identities = {}
     for side, path in (("engine_a", args.engine_a), ("engine_b", args.engine_b)):
         identities[side] = next(
@@ -404,17 +576,52 @@ def run_match(args):
             "timeout_ms": args.timeout_ms, "max_plies": args.max_plies,
         },
         "evaluator": (evaluators["engine_a"] if evaluators["engine_a"]["name"] == "nnue" else
-                      {"name": "classical", "nnue": "unimplemented"}),
+                      {"name": "classical"}),
         "evaluators": evaluators,
+        "score_units": {"engine_a": ("integer_runtime_score" if evaluators["engine_a"]["name"] == "nnue" else "classical_centipawns"),
+                        "engine_b": ("integer_runtime_score" if evaluators["engine_b"]["name"] == "nnue" else "classical_centipawns")},
+        "activation_by_game": [game["engine_activations"] for game in games],
+        "evidence_scope": "internal relative match only; not absolute Elo",
     }
-    payload = {"config": config, "summary": summary, "games": games}
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n",
-                           encoding="utf-8")
-    pgn_path = args.pgn or args.output.with_suffix(".pgn")
-    pgn_path.parent.mkdir(parents=True, exist_ok=True)
-    pgn_path.write_text("\n\n".join(game["pgn"] for game in games) + "\n",
-                        encoding="utf-8")
+    code_paths = [Path(__file__), Path(__file__).parent / "artifacts.py",
+                  Path(__file__).parent / "run_record.py", Path(__file__).parent / "uci_activation.py",
+                  Path(__file__).parent / "nnue/network_manifest.py", Path(__file__).parent / "nnue/spec.py",
+                  Path(__file__).parent / "nnue/format.py"]
+    input_paths = {"engine_a": args.engine_a, "engine_b": args.engine_b}
+    for key in ("nnue_file", "nnue_manifest", "engine_a_nnue_file", "engine_b_nnue_file",
+                "engine_a_nnue_manifest", "engine_b_nnue_manifest", "openings", "book_file"):
+        value = getattr(args, key, None)
+        if value:
+            input_paths[key] = value
+    for side in ("a", "b"):
+        network = getattr(args, f"engine_{side}_nnue_file") or args.nnue_file
+        manifest_path = getattr(args, f"engine_{side}_nnue_manifest") or args.nnue_manifest
+        if network:
+            for index, path in enumerate(_manifest_provenance_paths(network, manifest_path)):
+                input_paths[f"engine_{side}_provenance_{index}"] = path
+        if manifest_path:
+            input_paths[f"engine_{side}_manifest"] = manifest_path
+    run_record = build_run_record(tool="training.match", config=config, seed=args.seed,
+                                  invocation=invocation, invocation_source=invocation_source,
+                                  input_paths=input_paths, code_paths=code_paths)
+    payload = {"config": config, "summary": summary, "schedule": schedule_record,
+               "games": games, "run_record": run_record}
+    staged = []
+    try:
+        for destination, content in (
+            (args.output, json.dumps(payload, indent=2, sort_keys=True) + "\n"),
+            (pgn_path, "\n\n".join(game["pgn"] for game in games) + "\n"),
+        ):
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            fd, name = tempfile.mkstemp(prefix=f".{destination.name}.", suffix=".stage",
+                                        dir=destination.parent)
+            with open(fd, "w", encoding="utf-8", closefd=True) as stream:
+                stream.write(content)
+            staged.append((Path(name), destination))
+        publish_artifacts(staged)
+    finally:
+        for source, _ in staged:
+            source.unlink(missing_ok=True)
     print(f"match results: {args.output}")
     print(f"match PGNs: {pgn_path}")
     print(json.dumps(summary, sort_keys=True))
@@ -422,8 +629,9 @@ def run_match(args):
 
 
 def main(argv=None):
-    args = build_parser().parse_args(argv)
-    run_match(args)
+    actual_argv = list(sys.argv[1:] if argv is None else argv)
+    args = build_parser().parse_args(actual_argv)
+    run_match(args, invocation=actual_argv, invocation_source="captured")
 
 
 if __name__ == "__main__":

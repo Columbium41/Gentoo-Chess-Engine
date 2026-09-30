@@ -1,5 +1,6 @@
 #pragma once
 
+#include <filesystem>
 #include <iosfwd>
 #include <string>
 #include <string_view>
@@ -32,6 +33,7 @@ public:
 private:
     Options options_;
     eval::Evaluator evaluator_;
+    std::filesystem::path active_nnue_file_;
     book::OpeningBook opening_book_;
 };
 

@@ -54,6 +54,7 @@ private:
     SearchResult result_;
     TranspositionTable transposition_table_;
     const eval::Evaluator* evaluator_ = nullptr;
+    std::uint64_t evaluator_generation_ = 0;
     bool nnue_rebuild_reference_ = false;
 
     friend void search(SearchStorage& storage, const SearchLimits& limits);

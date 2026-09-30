@@ -23,8 +23,8 @@ except ModuleNotFoundError:
     torch = None
 
 from training.nnue.export import export_checkpoint
-from training.nnue.format import read_weight_file
-from training.nnue.features import feature_indices
+from training.nnue.format import read_weight_file, write_weight_file
+from training.nnue.parity import evaluate_exported
 from training.nnue.model import NnueModel
 
 
@@ -66,64 +66,11 @@ def _positions():
     return positions
 
 
-def _clip(value):
-    return max(0.0, min(1.0, value))
-
-
-def _evaluate_exported(header, values, board):
-    white_features, black_features = feature_indices(board)
-    size = header.accumulator_size
-
-    def accumulate(bias, weights, features):
-        return [
-            _clip(
-                bias[index]
-                + sum(weights[feature * size + index] for feature in features)
-            )
-            for index in range(size)
-        ]
-
-    white = accumulate(values["white_bias"], values["white_transformer"], white_features)
-    black = accumulate(values["black_bias"], values["black_transformer"], black_features)
-    inputs = (white + black) if board.turn else (black + white)
-
-    def dense(weights, bias, inputs, rows, columns):
-        return [
-            _clip(
-                bias[row]
-                + sum(
-                    weights[row * columns + column] * inputs[column]
-                    for column in range(columns)
-                )
-            )
-            for row in range(rows)
-        ]
-
-    hidden = dense(
-        values["linear1"],
-        values["linear1_bias"],
-        inputs,
-        header.hidden_size,
-        size * 2,
-    )
-    second_hidden = dense(
-        values["linear2"],
-        values["linear2_bias"],
-        hidden,
-        header.hidden_size,
-        header.hidden_size,
-    )
-    return (
-        values["output_bias"]
-        + sum(weight * value for weight, value in zip(values["output"], second_hidden))
-    ) * header.output_scale
-
-
 def _write_cases(path, network):
     header, values = read_weight_file(network)
     with path.open("w", encoding="utf-8") as output:
         for board in _positions():
-            score = _evaluate_exported(header, values, board)
+            score = evaluate_exported(header, values, board)
             output.write(f"{score:.9f}\t{board.fen()}\n")
 
 
@@ -167,14 +114,17 @@ class RealExportParityTest(unittest.TestCase):
             cases = root / "real-model-cases.tsv"
             dataset_manifest = root / "dataset.manifest.json"
             dataset_manifest.write_text(
-                '{"fixture":"deterministic real-model parity"}\n',
+                '{"fixture":"deterministic real-model parity",'
+                '"score_contract":{"target_scale":0.01}}\n',
                 encoding="utf-8",
             )
             dataset_hash = hashlib.sha256(dataset_manifest.read_bytes()).hexdigest()
             torch.save(
                 {
                     "state_dict": model.state_dict(),
-                    "config": {"seed": 0x5EED5EED, "fixture": "parity"},
+                    "config": {"seed": 0x5EED5EED, "fixture": "parity",
+                               "feature_count": 40960, "accumulator_size": 4,
+                               "hidden_size": 4},
                     "dataset_manifest_sha256": dataset_hash,
                     "metadata": {
                         "parity_seed": 0x5EED5EED,
@@ -214,6 +164,47 @@ class RealExportParityTest(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_cpp_float_and_integer_paths_cover_supported_real_widths(self):
+        missing = _missing_dependencies()
+        if missing:
+            self.fail("REAL NNUE WIDTH PARITY BLOCKED: missing dependencies: " + ", ".join(missing))
+        binary = Path(os.environ.get(
+            "NNUE_EXPORT_INTEGRATION_TEST",
+            Path(__file__).resolve().parents[2] / "build" / "nnue_export_integration_test",
+        ))
+        self.assertTrue(binary.is_file(), f"REAL NNUE WIDTH PARITY BLOCKED: required executable missing: {binary}")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cases = root / "cases.tsv"
+            cases.write_text("".join(f"0.000000000\t{board.fen()}\n" for board in _positions()[:4]),
+                             encoding="utf-8")
+            for accumulator, hidden in ((64, 16), (256, 32)):
+                feature_count = 40960
+                zeros = [0.0] * (feature_count * accumulator)
+                values = {
+                    "white_bias": [0.0] * accumulator,
+                    "black_bias": [0.0] * accumulator,
+                    "white_transformer": zeros,
+                    "black_transformer": zeros,
+                    "linear1": [0.0] * (hidden * accumulator * 2),
+                    "linear1_bias": [0.0] * hidden,
+                    "linear2": [0.0] * (hidden * hidden),
+                    "linear2_bias": [0.0] * hidden,
+                    "output": [0.0] * hidden,
+                    "output_bias": 0.0,
+                }
+                network = root / f"width-{accumulator}-{hidden}.nnue"
+                write_weight_file(
+                    network, values, feature_count=feature_count,
+                    accumulator_size=accumulator, hidden_size=hidden,
+                    transformer_scale=0.001, dense_scale=0.001, output_scale=100.0,
+                )
+                result = subprocess.run(
+                    [str(binary), str(network), str(cases), "1.0", "2.0"],
+                    text=True, capture_output=True, timeout=60, check=False,
+                )
+                self.assertEqual(result.returncode, 0, f"{accumulator}/{hidden}: {result.stderr}")
 
 
 if __name__ == "__main__":

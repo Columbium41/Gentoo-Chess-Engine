@@ -17,6 +17,7 @@
 #include <variant>
 
 #include "chess/fen.hpp"
+#include "chess/build_info.hpp"
 #include "chess/movegen.hpp"
 #include "nnue/weight_file.hpp"
 #include "search/search.hpp"
@@ -478,7 +479,25 @@ int UciController::run(std::istream& input, std::ostream& protocol,
             write_identification(protocol);
         } else if (tokens[0] == "isready" && tokens.size() == 1) {
             const std::lock_guard lock(protocol_mutex);
+            protocol << "info string build type " << chess::build_info::type
+                     << " identity " << chess::build_info::identity << '\n';
+            if (evaluator_.uses_nnue()) {
+                protocol << "info string evaluator nnue file "
+                         << active_nnue_file_.string() << '\n';
+            } else {
+                protocol << "info string evaluator classical\n";
+            }
             protocol << "readyok\n" << std::flush;
+        } else if (tokens[0] == "eval" && tokens.size() == 1) {
+            stop_search();
+            const auto score = evaluator_.evaluate(position);
+            const std::lock_guard lock(protocol_mutex);
+            protocol << "info string eval raw_score " << score << " units "
+                     << (evaluator_.uses_nnue() ? "integer_runtime_score"
+                                                : "classical_centipawns")
+                     << " contract "
+                     << (evaluator_.uses_nnue() ? "nnue-v1" : "classical-v1")
+                     << '\n' << std::flush;
         } else if (tokens[0] == "setoption") {
             stop_search();
             const auto previous_hash = options_.hash;
@@ -508,11 +527,18 @@ int UciController::run(std::istream& input, std::ostream& protocol,
             if (changing_nnue_file) {
                 if (candidate.nnue_file.empty()) {
                     evaluator_.clear_nnue();
+                    active_nnue_file_.clear();
                 } else {
                     try {
                         auto network = std::make_shared<const nnue::NnueNetwork>(
                             nnue::WeightFile::load_network(candidate.nnue_file));
                         evaluator_.set_nnue(std::move(network));
+                        std::error_code path_error;
+                        auto active_path = std::filesystem::absolute(
+                            candidate.nnue_file, path_error);
+                        active_nnue_file_ =
+                            (path_error ? std::filesystem::path(candidate.nnue_file)
+                                        : active_path).lexically_normal();
                     } catch (const std::exception& exception) {
                         diagnose("option", exception.what());
                         continue;

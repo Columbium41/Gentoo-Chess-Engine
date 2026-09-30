@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from pathlib import Path
 
 from .format import read_header
@@ -32,8 +33,15 @@ def _sha256_json(value: object) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+def _digest(value: object, label: str) -> str:
+    if (not isinstance(value, str) or len(value) != 64 or
+            any(char not in "0123456789abcdefABCDEF" for char in value)):
+        raise ValueError(f"network manifest has an invalid {label} checksum")
+    return value.lower()
+
+
 def verify_network_manifest(
-    network_path: Path, manifest_path: Path | None = None
+    network_path: Path, manifest_path: Path | None = None, *, allow_fixture: bool = False
 ) -> dict[str, object]:
     """Verify candidate provenance and that it describes the supplied file."""
     network_path = Path(network_path)
@@ -75,6 +83,36 @@ def verify_network_manifest(
         raise ValueError("network manifest is missing training or score metadata")
     if not isinstance(checkpoint, dict):
         raise ValueError("network manifest is missing checkpoint metadata")
+    fixture = value.get("compatibility") == "fixture-v1"
+    if fixture and not allow_fixture:
+        raise ValueError("fixture network manifests require allow_fixture=True")
+    if not fixture and value.get("format", {}).get("payload_order") != [
+        "white_bias", "black_bias", "white_transformer", "black_transformer",
+        "linear1", "linear1_bias", "linear2", "linear2_bias", "output", "output_bias",
+    ]:
+        raise ValueError("network manifest payload order is invalid")
+    if not fixture and value.get("format", {}).get("quantization_bits") != {
+        "transformer": header.transformer_bits, "dense": header.dense_bits,
+    }:
+        raise ValueError("network manifest quantization bits do not match network file")
+    if not fixture:
+        try:
+            inverse_ok = math.isclose(
+                float(score_contract["teacher_target_scale"]),
+                1.0 / header.output_scale, rel_tol=1e-7, abs_tol=1e-12,
+            ) and math.isclose(
+                float(score_contract["dataset_target_scale"]),
+                float(score_contract["teacher_target_scale"]),
+                rel_tol=1e-9, abs_tol=1e-12,
+            )
+        except (KeyError, TypeError, ValueError):
+            inverse_ok = False
+        if (score_contract.get("runtime_score_units") != "integer_runtime_score" or
+                score_contract.get("teacher_target_units") != "normalized_evaluator_units" or
+                score_contract.get("runtime_rounding") != "half_away_from_zero" or
+                score_contract.get("uci_cp_conversion") != "none" or not inverse_ok):
+            raise ValueError("network manifest score contract is incomplete or inconsistent")
+    expected_layers = [header.accumulator_size * 2, header.hidden_size, header.hidden_size, 1]
     if (weight_format.get("magic") != header.magic.decode("ascii") or
             weight_format.get("version") != header.version or
             weight_format.get("header_size") != header.header_size or
@@ -85,8 +123,10 @@ def verify_network_manifest(
             architecture.get("feature_count") != header.feature_count or
             architecture.get("accumulator_size") != header.accumulator_size or
             architecture.get("hidden_size") != header.hidden_size or
+            (not fixture and architecture.get("layers") != expected_layers) or
             scales.get("transformer") != header.transformer_scale or
             scales.get("dense") != header.dense_scale or
+            value.get("output_units") != "normalized_evaluator_units" or
             score_contract.get("perspective") != "side_to_move" or
             score_contract.get("model_output_units") != "normalized_evaluator_units" or
             score_contract.get("output_scale") != header.output_scale):
@@ -96,19 +136,75 @@ def verify_network_manifest(
     if (not isinstance(config, dict) or
             training.get("config_sha256") != _sha256_json(config)):
         raise ValueError("network manifest training config checksum is invalid")
+    for name, expected in (
+        ("feature_count", header.feature_count),
+        ("accumulator_size", header.accumulator_size),
+        ("hidden_size", header.hidden_size),
+    ):
+        if not fixture and config.get(name) != expected:
+            raise ValueError(f"network manifest training {name} does not match architecture")
+    run_record = training.get("run_record")
+    if run_record is not None and (
+        not isinstance(run_record, dict) or run_record.get("run_record_version") != 1 or
+        run_record.get("config_sha256") != training.get("config_sha256") or
+        not isinstance(run_record.get("invocation"), dict) or
+        run_record["invocation"].get("source") not in {"captured", "reconstructed"} or
+        not isinstance(run_record.get("code"), dict) or
+        not isinstance(run_record.get("dependencies"), dict) or
+        not isinstance(run_record.get("threads"), dict)
+    ):
+        raise ValueError("network manifest run record is incomplete or mismatched")
     dataset_hash = training.get("dataset_manifest_sha256")
     dataset_reference = value.get("dataset_manifest")
+    if not fixture and not isinstance(dataset_reference, dict):
+        raise ValueError("network manifest is missing dataset provenance")
     if (isinstance(dataset_reference, dict) and
             dataset_reference.get("sha256") is not None and
             dataset_reference.get("sha256") != dataset_hash):
         raise ValueError("network manifest dataset checksum does not match reference")
-    for label, digest in (
-        ("dataset", dataset_hash),
-        ("checkpoint", checkpoint.get("sha256")),
+    if not fixture and (
+        not isinstance(dataset_reference, dict) or
+        not isinstance(dataset_reference.get("sha256"), str) or
+        dataset_reference.get("verification") not in {"verified_local", "identity_only"}
     ):
-        if (not isinstance(digest, str) or len(digest) != 64 or
-                any(char not in "0123456789abcdefABCDEF" for char in digest)):
-            raise ValueError(f"network manifest has an invalid {label} checksum")
+        raise ValueError("network manifest dataset identity is incomplete")
+    _digest(dataset_hash, "dataset")
+    _digest(checkpoint.get("sha256"), "checkpoint")
+    checkpoint_path = checkpoint.get("path")
+    if isinstance(checkpoint_path, str) and Path(checkpoint_path).is_file():
+        if _sha256(Path(checkpoint_path)) != checkpoint["sha256"].lower():
+            raise ValueError("network manifest checkpoint checksum does not match local file")
+    for name in ("dataset_manifest", "config_manifest"):
+        reference = value.get(name)
+        if reference is not None and (
+            not isinstance(reference, dict) or not isinstance(reference.get("path"), str) or
+            not Path(reference["path"]).is_absolute() or
+            reference.get("verification") not in {"verified_local", "identity_only"}
+        ):
+            raise ValueError(f"network manifest {name} provenance is invalid")
+        if isinstance(reference, dict) and reference.get("sha256") is not None:
+            _digest(reference["sha256"], name)
+            reference_path = Path(reference["path"])
+            if reference_path.is_file() and _sha256(reference_path) != reference["sha256"].lower():
+                raise ValueError(f"network manifest {name} checksum does not match local file")
+            if name == "dataset_manifest" and reference_path.is_file() and not fixture:
+                try:
+                    dataset_value = json.loads(reference_path.read_text(encoding="utf-8"))
+                    dataset_contract = dataset_value["score_contract"]
+                    target_scale = float(dataset_contract["target_scale"])
+                except (UnicodeError, json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
+                    raise ValueError("network manifest dataset target scale is invalid") from error
+                try:
+                    declared_scale = float(score_contract["dataset_target_scale"])
+                except (KeyError, TypeError, ValueError) as error:
+                    raise ValueError("network manifest score contract has no dataset target scale") from error
+                if (not math.isfinite(target_scale) or target_scale <= 0 or
+                        not math.isclose(target_scale, declared_scale, rel_tol=1e-9, abs_tol=1e-12)):
+                    raise ValueError("network manifest dataset target scale does not match local manifest")
+    if not isinstance(checkpoint.get("path"), str) or not Path(checkpoint["path"]).is_absolute():
+        raise ValueError("network manifest checkpoint path is not resolved")
+    if not isinstance(network.get("path"), str) or not Path(network["path"]).is_absolute():
+        raise ValueError("network manifest network path is not resolved")
     return value
 
 

@@ -17,8 +17,9 @@ search API, transposition tables, move ordering, and validated pruning. The
 UCI runtime supports positions, bounded and asynchronous search, stop/quit
 handling, clocks, and the single-threaded `Hash`, `Threads`, `NNUEFile`,
 `OwnBook`, and `BookFile` configuration options. `NNUEFile` accepts the
-versioned little-endian quantized NNUE format; a valid file selects NNUE
-evaluation, while an empty option retains the classical evaluator.
+versioned little-endian quantized NNUE format. Classical evaluation remains the
+default; a valid file explicitly selects a candidate, and an empty option
+restores classical evaluation. Every unpromoted network is experimental.
 
 ## Opening books
 
@@ -84,8 +85,10 @@ classical/search baseline. Central-pawn, central-control, and castled-king
 candidates, along with the stronger 8/4 weights, were deliberately deferred
 or removed after exact tactical-gate regressions. The opening-suite median
 node increase of 13% and the incomplete depth/time matrix are known concerns.
-Match calibration remains deferred until a usable `python-chess`/match
-environment is available; no 200-game result is claimed.
+The match harness is implemented with `python-chess`; this historical Phase 4
+note records that no 200-game result was claimed for the provisional classical
+weights. Candidate strength claims now use the unchanged Phase 7 gate described
+in [`training/README.md`](training/README.md).
 
 ## Phase 4 benchmark and matches
 
@@ -120,11 +123,12 @@ python3.11 training/match.py \
 
 The match runner writes a JSON result manifest and a PGN file, recording the
 engine configuration, seed, opening FENs, results, crashes, and time forfeits.
-The manifest also records each engine's UCI-reported name/version (or an
-explicit unknown/path fallback), hardware, resource limits, and the current
-classical evaluator configuration. Runtime NNUE selection is available through
-the UCI `NNUEFile` option; the match runner does not yet expose a separate
-NNUE-file command-line flag.
+The manifest also records each engine's UCI identity, active evaluator and
+network confirmation, hardware, resource limits, and configuration. Use
+`--nnue-file PATH` with `--nnue-manifest PATH` for both engines, or the
+per-side `--engine-a-nnue-file` / `--engine-b-nnue-file` flags when they use
+different candidates. NNUE runs verify the manifest before startup and confirm
+the active network in the same UCI process that plays the match.
 Use `--openings PATH` for a validated FEN suite; selection is seeded and
 independent of alternating color assignment. Non-start opening games also
 write standard PGN `SetUp`/`FEN` headers for replay. `--own-book true|false` and
@@ -133,9 +137,9 @@ manifest reports finite relative Elo and a rough 95% interval; `--opponent-elo`
 additionally supplies an optional absolute estimate and does not change the
 relative result. The two-game depth-3 command above remains the smoke test.
 
-The helper tests run with Python 3.11 without optional dependencies. A real
-engine match requires `python-chess`; the 200-game comparison was not run in
-this checkout because that package is absent.
+The match harness requires Python 3.11 and `python-chess`; install the training
+environment described in [`training/README.md`](training/README.md). The two
+game depth-3 command is a smoke test, not strength evidence.
 
 ## Phase 6 self-play shards
 
@@ -155,10 +159,14 @@ python3.11 training/selfplay.py ./build/chess_engine \
 ```
 
 Use `--master-positions` to mix Phase 6.2 JSONL records after Zobrist/FEN
-deduplication and equal source/phase balancing. The manifest records both
-engine identities/configurations, per-game seeds, source and phase counts,
-teacher score contract, output checksums, and replay metadata. A failed,
-crashed, illegal, or timed-out engine leaves no completed shard artifacts.
+deduplication. Mixing preserves all unique records by default; an optional
+`--max-per-bucket N` applies a recorded cap without allowing a rare bucket to
+discard every other bucket. The default seeded `diverse-v1` opening schedule
+creates distinct, replayable trajectories. The manifest records engine
+identities/configurations, per-game opening and trajectory identities, source
+and phase counts, teacher score contract, output checksums, and replay
+metadata. A failed, crashed, illegal, or timed-out engine leaves no completed
+shard artifacts.
 
 ## NNUE transition benchmark
 
@@ -174,20 +182,44 @@ tools/nnue_bench.sh \
   build-release/nnue-transition-results.tsv
 ```
 
-The benchmark runs the production full-refresh and accumulator-update
-evaluation APIs, asserts score parity for every transition, then searches the
-fixed tactical, benchmark, and opening suites with `NNUEFile` enabled. The TSV
-report records median evaluation throughput,
-network load time, file size, output scale, network SHA-256, feature layout,
-quantization scales, compiler/build type, host, seed, per-position nodes, and
-wall-clock time. Set `NNUE_BENCH_SEED` to reproduce a transition sequence and
-`NNUE_MANIFEST` to name the candidate's sidecar manifest. Missing manifests,
-non-optimized builds, and manifest SHA-256 or score-contract mismatches are
-recorded as `blocked` rows instead of being presented as acceptance evidence.
-The manifest must identify the candidate hash and HalfKP feature layout, and
-declare normalized evaluator output units, side-to-move perspective, output
-and inverse target scales, and no UCI-centipawn conversion. The wrapper writes
-the TSV even when transition/network loading fails, and exits nonzero whenever
-the report contains a blocker or search failure.
+The benchmark runs the production `StateInfo` accumulator lifecycle, verifies
+the supplied candidate, and searches the checked tactical, benchmark, and
+opening suites. The TSV separates completed depth/nodes, legal bestmove,
+acceptable tactical moves, and timings. It records engine/helper hashes and
+matching build identities, suite hashes, active network, diagnostics, and
+blockers. Only verified Release or RelWithDebInfo engine/helper pairs can
+support performance claims. The wrapper writes a TSV for invalid inputs and
+suite/process failures; any blocker, incomplete search, illegal move, or wrong
+tactical move exits nonzero. `NNUE_BENCH_SEED`, `NNUE_MANIFEST`,
+`NNUE_BENCH_HANDSHAKE_TIMEOUT`, and `NNUE_BENCH_SEARCH_TIMEOUT` control the
+seed, manifest, and bounded waits.
+
+The complete preparation → selected-checkpoint training → export → actual
+checkpoint parity → expanded diagnostics → optimized benchmark → unchanged
+four-stage strength gate workflow, current score units, tolerances, and
+measured candidate status are documented in
+[`training/README.md`](training/README.md) and
+[`docs/nnue-improvements-sep-29-implementation.md`](docs/nnue-improvements-sep-29-implementation.md).
+
+NNUE inference and training/export tooling are implemented; classical
+evaluation remains the default and no network has been promoted. Phase 6 and
+Phase 7 implementation completion does not imply strength-gate acceptance.
+The frozen `balanced-v2` candidate showed mixed held-out results: its master
+sign accuracy improved slightly while MSE regressed, and its challenge-set
+aggregate regressed. Refreshed parity passes, while the tactical benchmark
+misses one of four positions. Diagnostic v3 ran all 14 positions without
+blocking errors, with NNUE accepting 9/14 reference sets. Diagnostic v5 passes
+with source-PGN identity/hash verified. The final Python suite passed 233/233
+in 105.227 seconds with no skips; Debug and Release CTest each passed 22/22,
+and current-closure parity passes. The four-stage gate
+completed and rejected the candidate: both short slots scored 0/4 and both
+long slots scored 0/1/19 (W/D/L); it also missed the hanging-rook probe against
+both reference slots. All stages completed without crashes, illegal moves,
+or time forfeits. Champion/classical slots are repeated evidence, not
+independent games. No network is promoted.
+See
+[`training/README.md`](training/README.md) for measured results.
+The completed implementation and campaign report is
+[`networks/nnue-improvements-20260929/report.md`](networks/nnue-improvements-20260929/report.md).
 
 Planning notes belong in the ignored `plans/` directory.

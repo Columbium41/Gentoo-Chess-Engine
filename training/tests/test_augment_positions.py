@@ -33,6 +33,9 @@ class AugmentPositionsTest(unittest.TestCase):
 
         root = position_record(
             game_id="root-game",
+            root_game_id="original-root-game",
+            opening_id="sicilian-v1",
+            opening_cluster_id="sicilian-v1",
             teacher_score_cp=93,
             teacher_score={"kind": "cp", "value": 93},
             target=0.12,
@@ -56,6 +59,8 @@ class AugmentPositionsTest(unittest.TestCase):
         ))
         for descendant in descendants:
             self.assertEqual(descendant["game_id"], root["game_id"])
+            self.assertEqual(descendant["root_game_id"], "original-root-game")
+            self.assertEqual(descendant["opening_cluster_id"], "sicilian-v1")
             self.assertEqual(descendant["parent_fen"], root["fen"])
             self.assertEqual(descendant["parent_zobrist"], root["zobrist"])
             self.assertEqual(descendant["source"], 3)
@@ -230,6 +235,9 @@ class AugmentPositionsTest(unittest.TestCase):
             self.assertEqual(manifest["output_sha256"], hashlib.sha256(output_bytes).hexdigest())
             self.assertEqual(manifest["descendant_count"], len(output_bytes.splitlines()))
             self.assertTrue(manifest["sampled_parent_count"] <= manifest["input_parent_count"])
+            self.assertEqual(manifest["run_record"]["invocation"]["source"], "reconstructed")
+            self.assertIn("training/nnue/sample_positions.py",
+                          "\n".join(manifest["run_record"]["code"]))
 
             output_path.write_bytes(b"previous output")
             manifest_path.write_bytes(b"previous manifest")
@@ -262,8 +270,9 @@ class AugmentPositionsTest(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(len(json.loads((root / "manifest.json").read_text())[
-                "exclusion_inputs"]), 2)
+            saved = json.loads((root / "manifest.json").read_text())
+            self.assertEqual(len(saved["exclusion_inputs"]), 2)
+            self.assertEqual(saved["run_record"]["invocation"]["source"], "captured")
 
             from training.augment_positions import generate_augmentations
 

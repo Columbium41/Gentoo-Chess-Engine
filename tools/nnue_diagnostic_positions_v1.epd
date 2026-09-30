@@ -1,0 +1,13 @@
+# NNUE diagnostic suite v1. Teacher checks every acceptable move at equal completed depth.
+4k3/8/8/8/8/8/R7/4K3 w - - 0 1; id "quiet_material_white"; category "quiet_material_advantage"; bm a2a3; am a2a3 a2a4; depth 4;
+4k3/r7/8/8/8/8/8/4K3 b - - 0 1; id "quiet_material_black"; category "quiet_material_advantage"; bm e8e7; am e8e7 e8d8; depth 4;
+2r1k3/8/2p5/8/Q7/8/8/4K3 w - - 0 1; id "poisoned_capture_white"; category "poisoned_capture"; bm a4b3; avoid a4c6; depth 4;
+4k3/8/8/q7/8/2P5/8/2R1K3 b - - 0 1; id "poisoned_capture_black"; category "poisoned_capture"; bm a5b6; avoid a5c3; depth 4;
+4k3/8/8/8/8/2p5/1P6/4K3 w - - 0 2; id "recapture_white"; category "recapture"; bm b2c3; start "4k3/8/8/8/3p4/2P5/1P6/4K3 b - - 0 1"; setup "d4c3"; depth 4;
+4k3/1p6/2P5/8/8/8/8/4K3 b - - 0 1; id "recapture_black"; category "recapture"; bm b7c6; start "4k3/1p6/2p5/3P4/8/8/8/4K3 w - - 0 1"; setup "d5c6"; depth 4;
+7k/8/8/8/8/5b2/4R3/K7 w - - 0 1; id "hanging_piece_white"; category "hanging_piece_avoidance"; bm e2a2; depth 4;
+k7/4r3/5B2/8/8/8/8/7K b - - 0 1; id "hanging_piece_black"; category "hanging_piece_avoidance"; bm e7a7; depth 4;
+4k3/8/8/8/8/4p3/4R3/3K4 w - - 0 1; id "several_ply_material_white"; category "several_ply_material_change"; bm e2e3; depth 4;
+4k3/4r3/8/8/8/8/8/3K4 b - - 0 1; id "several_ply_material_black"; category "several_ply_material_change"; bm e8f7; depth 4;
+7k/8/P7/8/8/8/8/K7 w - - 0 1; id "endgame_conversion_white"; category "endgame_conversion"; bm a1b2; depth 4;
+k7/8/8/8/8/p7/8/7K b - - 0 1; id "endgame_conversion_black"; category "endgame_conversion"; bm a3a2; depth 4;

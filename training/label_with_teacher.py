@@ -20,11 +20,13 @@ from training.teacher import (  # noqa: E402
     TARGET_TEMPERATURE_CP,
     TeacherError,
     TeacherScore,
+    TEACHER_PARSER_VERSION,
     UciTeacher,
     _validate_depth,
     _validate_timeout,
     score_contract,
 )
+from training.artifacts import publish_artifacts, validate_artifact_paths  # noqa: E402
 
 
 MANIFEST_VERSION = 1
@@ -88,6 +90,8 @@ def _teacher_manifest(identity: dict[str, object]) -> dict[str, object]:
         "resolved_path": identity.get("resolved_path"),
         "sha256": identity.get("sha256"),
         "identity": protocol_identity,
+        "supported_options": identity.get("supported_options", []),
+        "effective_options": identity.get("effective_options", {}),
     }
 
 
@@ -99,16 +103,18 @@ def label_positions(
     depth: int,
     timeout: float = 10.0,
     output_scale: float = 1.0,
+    hash_mb: int = 16,
 ) -> int:
     """Label every non-empty JSONL input record and publish a manifest."""
     input_path = Path(input_path)
     output_path = Path(output_path)
     manifest_path = Path(manifest_path)
-    if output_path == manifest_path:
-        raise ValueError("output and manifest paths must differ")
+    validate_artifact_paths((input_path,), (output_path, manifest_path))
     depth = _validate_depth(depth)
     timeout = _validate_timeout(timeout)
     output_scale = _validate_output_scale(output_scale)
+    if isinstance(hash_mb, bool) or not isinstance(hash_mb, int) or hash_mb < 1:
+        raise ValueError("hash_mb must be a positive integer")
     if not input_path.is_file():
         raise FileNotFoundError(f"input positions file not found: {input_path}")
 
@@ -124,7 +130,7 @@ def label_positions(
         with output_handle:
             input_digest = hashlib.sha256()
             with input_path.open("rb") as source, UciTeacher(
-                engine_path, timeout=timeout
+                engine_path, timeout=timeout, hash_mb=hash_mb
             ) as teacher:
                 for line_number, raw_line in enumerate(source, 1):
                     input_digest.update(raw_line)
@@ -175,9 +181,26 @@ def label_positions(
             "label_config": {
                 "depth": depth,
                 "timeout_seconds": timeout,
+                "hash_mb": hash_mb,
+                "threads": 1,
+                "multipv": 1,
+                "cache_reset": "ucinewgame_and_isready_before_each_position",
+                "position_order": "input_jsonl_order",
                 "output_scale": output_scale,
                 "target_scale": target_scale,
                 "temperature_cp": TARGET_TEMPERATURE_CP,
+                "mate_score_cp": MATE_SCORE_CP,
+                "terminal_policy": "checkmate_minus_one_other_game_over_zero",
+            },
+            "parser": {
+                "version": TEACHER_PARSER_VERSION,
+                "teacher_source_sha256": _sha256(Path(__file__).resolve().with_name("teacher.py")),
+                "labeler_source_sha256": _sha256(Path(__file__).resolve()),
+            },
+            "label_transform": {
+                "name": "tanh_score_over_two_temperature",
+                "temperature_cp": TARGET_TEMPERATURE_CP,
+                "target_scale": target_scale,
                 "mate_score_cp": MATE_SCORE_CP,
             },
             "score_contract": score_contract(target_scale),
@@ -187,10 +210,12 @@ def label_positions(
             json.dump(manifest, manifest_handle, indent=2, sort_keys=True)
             manifest_handle.write("\n")
 
-        os.replace(temporary_output, output_path)
-        temporary_output = None
-        os.replace(temporary_manifest, manifest_path)
+        publish_artifacts(
+            ((temporary_output, output_path), (temporary_manifest, manifest_path)),
+            manifest_last=manifest_path,
+        )
         temporary_manifest = None
+        temporary_output = None
         return count
     finally:
         for temporary in (temporary_output, temporary_manifest):
@@ -207,6 +232,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--depth", type=int, required=True)
     parser.add_argument("--timeout", type=float, default=10.0)
     parser.add_argument("--output-scale", type=float, default=1.0)
+    parser.add_argument("--hash-mb", type=int, default=16)
     return parser
 
 
@@ -221,6 +247,7 @@ def main(argv: list[str] | None = None) -> int:
             args.depth,
             args.timeout,
             args.output_scale,
+            args.hash_mb,
         )
     except (OSError, TeacherError, ValueError) as error:
         print(f"labeling failed: {error}", file=sys.stderr)

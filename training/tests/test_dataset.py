@@ -4,6 +4,8 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 
+import chess
+
 from training.nnue.dataset import (
     DATASET_HEADER_SIZE,
     DATASET_MAGIC,
@@ -13,6 +15,8 @@ from training.nnue.dataset import (
     read_dataset,
     write_dataset,
 )
+from training.nnue.manifest import _castling_rights, _piece_bytes
+from training.nnue.sample_positions import zobrist_key
 
 
 HEADER = struct.Struct("<4sHHIQ")
@@ -21,12 +25,16 @@ FEATURE_LAYOUT_ID = 1
 
 
 def sample_record(zobrist: int = 1) -> PositionRecord:
+    board = chess.Board()
+    if zobrist == 2:
+        board.push_uci("e2e4")
+    zobrist = zobrist_key(board)
     return PositionRecord(
         zobrist=zobrist,
-        board=bytes(range(64)),
-        side_to_move=1,
-        castling_rights=0b1111,
-        en_passant_square=-1,
+        board=_piece_bytes(board),
+        side_to_move=int(board.turn),
+        castling_rights=_castling_rights(board),
+        en_passant_square=board.ep_square if board.ep_square is not None else -1,
         ply=12,
         target=0.25,
         source=2,
@@ -151,7 +159,7 @@ class DatasetTest(unittest.TestCase):
                 write_dataset(path, [sample_record(7), sample_record(7)])
 
             path = root / "duplicate-read.nnd"
-            first = sample_record(7)
+            first = sample_record()
             write_header(path, record_count=2)
             with path.open("ab") as output:
                 for record in (first, first):
@@ -192,6 +200,50 @@ class DatasetTest(unittest.TestCase):
                     record = replace(sample_record(), **{name.split("-")[0]: value})
                     with self.assertRaises(ValueError):
                         write_dataset(path, [record])
+
+    def test_write_and_read_reject_invalid_board_codes_kings_and_zobrist(self):
+        valid = sample_record()
+        invalids = (
+            replace(valid, board=bytes([255]) + valid.board[1:]),
+            replace(valid, board=bytes(64)),
+            replace(valid, zobrist=valid.zobrist ^ 1),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for index, record in enumerate(invalids):
+                with self.subTest(index=index):
+                    with self.assertRaises(ValueError):
+                        write_dataset(root / "bad.nnd", [record])
+
+                    path = root / "bad-read.nnd"
+                    write_header(path, record_count=1)
+                    path.write_bytes(path.read_bytes() + RECORD.pack(
+                        record.zobrist, record.board, record.side_to_move,
+                        record.castling_rights, record.en_passant_square,
+                        record.ply, record.target, record.source,
+                    ))
+                    with self.assertRaises(ValueError):
+                        list(read_dataset(path))
+
+    def test_special_and_terminal_positions_round_trip(self):
+        boards = [
+            chess.Board(),
+            chess.Board("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1"),
+            chess.Board("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 2"),
+            chess.Board("k7/6P1/8/8/8/8/8/4K3 w - - 0 1"),
+            chess.Board("7k/6Q1/6K1/8/8/8/8/8 b - - 0 1"),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "special.nnd"
+            records = [PositionRecord(
+                zobrist=zobrist_key(board), board=_piece_bytes(board),
+                side_to_move=int(board.turn),
+                castling_rights=_castling_rights(board),
+                en_passant_square=board.ep_square if board.ep_square is not None else -1,
+                ply=0, target=0.0, source=1,
+            ) for board in boards]
+            write_dataset(path, records)
+            self.assertEqual(list(read_dataset(path)), records)
 
 
 if __name__ == "__main__":

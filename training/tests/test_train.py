@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -93,13 +94,35 @@ class TrainTest(unittest.TestCase):
             checkpoint = Path(directory) / "model.pt"
             train_model(
                 train, validation, manifest, checkpoint, epochs=1, batch_size=3,
-                seed=5, accumulator_size=4, hidden_size=8,
+                seed=5, accumulator_size=4, hidden_size=8, allow_fixture=True,
                 decisive_threshold=0.25, decisive_weight=2.0,
             )
 
             saved = torch.load(checkpoint, map_location="cpu", weights_only=False)
             self.assertEqual(saved["config"]["decisive_threshold"], 0.25)
             self.assertEqual(saved["config"]["decisive_weight"], 2.0)
+            self.assertTrue(saved["config"]["fixture_only"])
+            recorded = saved["metadata"]["run_record"]["code"]
+            for name in ("features.py", "sample_positions.py", "teacher.py", "spec.py",
+                         "run_record.py", "artifacts.py"):
+                self.assertTrue(any(path.endswith(name) for path in recorded), name)
+            self.assertEqual(saved["metadata"]["validation_identity"]["epoch"],
+                             saved["epoch"])
+            self.assertEqual(saved["metadata"]["validation_identity"]["count"], 2)
+            self.assertEqual(saved["metadata"]["dataset_target_scale"], 0.01)
+            self.assertEqual(saved["metadata"]["dataset_score_contract"]["target_scale"],
+                             0.01)
+            latest = torch.load(checkpoint.with_name("model.latest.pt"),
+                                map_location="cpu", weights_only=False)
+            self.assertEqual(latest["epoch"], 1)
+            self.assertTrue((Path(directory) / "model.metrics.json").exists())
+            metrics = json.loads((Path(directory) / "model.metrics.json").read_text())
+            self.assertEqual(metrics["checkpoint_sha256"],
+                             hashlib.sha256(checkpoint.read_bytes()).hexdigest())
+            self.assertEqual(metrics["config_sha256"],
+                             saved["metadata"]["validation_identity"]["config_sha256"])
+            self.assertEqual(metrics["dataset_manifest_sha256"],
+                             saved["dataset_manifest_sha256"])
 
     def test_decisive_objective_changes_training_updates(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -114,7 +137,7 @@ class TrainTest(unittest.TestCase):
                 train_model(
                     train, validation, manifest, checkpoint,
                     epochs=1, batch_size=3, seed=5,
-                    accumulator_size=4, hidden_size=8,
+                    accumulator_size=4, hidden_size=8, allow_fixture=True,
                     decisive_threshold=0.25, decisive_weight=weight,
                 )
 
@@ -150,7 +173,7 @@ class TrainTest(unittest.TestCase):
                 torch.set_default_dtype(torch.float64)
                 train_model(train, validation, manifest, checkpoint,
                             epochs=1, batch_size=2, seed=5,
-                            accumulator_size=4, hidden_size=8)
+                            accumulator_size=4, hidden_size=8, allow_fixture=True)
                 saved = torch.load(checkpoint, map_location="cpu", weights_only=False)
                 self.assertTrue(all(parameter.dtype == torch.float32
                                     and parameter.device.type == "cpu"
@@ -194,7 +217,8 @@ class TrainTest(unittest.TestCase):
             checkpoint = Path(directory) / "model.pt"
             report = train_model(train, validation, manifest, checkpoint,
                                  epochs=120, batch_size=3, learning_rate=0.005,
-                                 seed=7, accumulator_size=4, hidden_size=8)
+                                 seed=7, accumulator_size=4, hidden_size=8,
+                                 allow_fixture=True)
             self.assertLess(report["train"]["mse"], 0.02)
             self.assertEqual({record.side_to_move for record in read_dataset(train)}, {0, 1})
             self.assertEqual({record.side_to_move for record in read_dataset(validation)}, {0, 1})
@@ -205,7 +229,11 @@ class TrainTest(unittest.TestCase):
             self.assertEqual(set(report["validation"]["by_phase"]),
                              {"opening", "endgame"})
             saved = torch.load(checkpoint, map_location="cpu", weights_only=False)
-            self.assertEqual(saved["epoch"], 120)
+            latest = torch.load(checkpoint.with_name("model.latest.pt"),
+                                map_location="cpu", weights_only=False)
+            self.assertLess(saved["epoch"], 120)
+            self.assertEqual(latest["epoch"], 120)
+            self.assertEqual(saved["metadata"]["selection"]["criterion"], "mse")
             self.assertEqual(saved["config"]["seed"], 7)
             self.assertEqual(saved["dataset_manifest_sha256"],
                              hashlib.sha256(manifest.read_bytes()).hexdigest())
@@ -219,7 +247,7 @@ class TrainTest(unittest.TestCase):
             train, validation, manifest = fixture(Path(directory))
             root = Path(directory)
             kwargs = dict(batch_size=2, learning_rate=0.01, seed=11,
-                          accumulator_size=4, hidden_size=8)
+                          accumulator_size=4, hidden_size=8, allow_fixture=True)
             train_model(train, validation, manifest, root / "full.pt",
                         epochs=2, **kwargs)
             train_model(train, validation, manifest, root / "resumed.pt",
@@ -232,12 +260,136 @@ class TrainTest(unittest.TestCase):
                 self.assertTrue(torch.equal(value, resumed["model_state_dict"][name]), name)
             self.assertEqual(full["epoch"], resumed["epoch"])
 
+    def test_bounded_shuffle_resume_matches_uninterrupted_history(self):
+        with tempfile.TemporaryDirectory() as directory:
+            train, validation, manifest = fixture(Path(directory))
+            root = Path(directory)
+            kwargs = dict(batch_size=2, learning_rate=0.01, seed=19,
+                          accumulator_size=4, hidden_size=8, ordering="shuffle",
+                          shuffle_buffer_size=3, allow_fixture=True)
+            train_model(train, validation, manifest, root / "full.pt", epochs=2, **kwargs)
+            train_model(train, validation, manifest, root / "resumed.pt", epochs=1, **kwargs)
+            train_model(train, validation, manifest, root / "resumed.pt", epochs=2,
+                        resume=True, **kwargs)
+            full = torch.load(root / "full.latest.pt", map_location="cpu", weights_only=False)
+            resumed = torch.load(root / "resumed.latest.pt", map_location="cpu", weights_only=False)
+            self.assertEqual(full["history"], resumed["history"])
+            self.assertEqual(full["shuffle_rng_state"], resumed["shuffle_rng_state"])
+            for name, value in full["model_state_dict"].items():
+                self.assertTrue(torch.equal(value, resumed["model_state_dict"][name]), name)
+
+    def test_resume_after_patience_stop_does_not_train_more_epochs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            train, validation, manifest = fixture(root)
+            kwargs = dict(batch_size=2, learning_rate=0.01, seed=29,
+                          accumulator_size=4, hidden_size=8, patience=1,
+                          allow_fixture=True)
+
+            def fixed_metrics(*args, **kwargs):
+                return {"mse": 1.0, "mae": 1.0}
+
+            with patch.object(train_module, "validate_model", fixed_metrics):
+                train_model(train, validation, manifest, root / "complete.pt",
+                            epochs=5, **kwargs)
+                train_model(train, validation, manifest, root / "resumed.pt",
+                            epochs=2, **kwargs)
+                train_model(train, validation, manifest, root / "resumed.pt",
+                            epochs=5, resume=True, **kwargs)
+
+            complete = torch.load(root / "complete.latest.pt", map_location="cpu",
+                                  weights_only=False)
+            resumed = torch.load(root / "resumed.latest.pt", map_location="cpu",
+                                 weights_only=False)
+            selected_complete = torch.load(root / "complete.pt", map_location="cpu",
+                                           weights_only=False)
+            selected_resumed = torch.load(root / "resumed.pt", map_location="cpu",
+                                          weights_only=False)
+            self.assertEqual(complete["epoch"], 2)
+            self.assertEqual(resumed["epoch"], 2)
+            self.assertEqual(complete["history"], resumed["history"])
+            self.assertEqual(selected_complete["metadata"]["selection"],
+                             selected_resumed["metadata"]["selection"])
+            stopping = selected_resumed["metadata"]["selection"]["stopping"]
+            self.assertEqual(stopping["epochs_run"], 2)
+            self.assertTrue(stopping["stopped_by_patience"])
+            for name, value in complete["model_state_dict"].items():
+                self.assertTrue(torch.equal(value, resumed["model_state_dict"][name]), name)
+            for name, value in selected_complete["model_state_dict"].items():
+                self.assertTrue(torch.equal(value, selected_resumed["model_state_dict"][name]), name)
+
+    def test_training_outputs_cannot_alias_manifest_source_inputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            train, validation, manifest = fixture(root)
+            payload = json.loads(manifest.read_text())
+            input_paths = [
+                Path(payload["inputs"]["labeled_positions"]["path"]),
+                Path(payload["inputs"]["provenance"]["path"]),
+                Path(payload["split_membership"]["path"]),
+            ]
+            checkpoints = [Path(os.path.relpath(input_paths[0]))]
+            for index, source in enumerate(input_paths[1:], 1):
+                alias = root / f"input-alias-{index}.pt"
+                alias.symlink_to(source)
+                checkpoints.append(alias)
+
+            for checkpoint in checkpoints:
+                with self.subTest(checkpoint=checkpoint), patch.object(
+                    train_module, "verify_split_membership",
+                    side_effect=AssertionError("split verification should not start"),
+                ):
+                    with self.assertRaisesRegex(ValueError, "collides"):
+                        train_model(train, validation, manifest, checkpoint, epochs=1)
+
+            for output_name in ("derived.latest.pt", "derived.metrics.json"):
+                checkpoint = root / "derived.pt"
+                (root / output_name).symlink_to(input_paths[1])
+                with self.subTest(output=output_name), patch.object(
+                    train_module, "verify_split_membership",
+                    side_effect=AssertionError("split verification should not start"),
+                ):
+                    with self.assertRaisesRegex(ValueError, "collides"):
+                        train_model(train, validation, manifest, checkpoint, epochs=1)
+
+    def test_manifest_dataset_paths_must_match_training_inputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            train, validation, manifest = fixture(root)
+            payload = json.loads(manifest.read_text())
+            payload["outputs"]["train"]["path"] = str(validation)
+            manifest.write_text(json.dumps(payload))
+            with self.assertRaisesRegex(ValueError, "train dataset path"):
+                train_model(train, validation, manifest, root / "model.pt", epochs=1)
+
+    def test_v1_width_bounds_fail_before_dataset_access(self):
+        with self.assertRaisesRegex(ValueError, "v1 bounds"):
+            train_model("missing-train", "missing-validation", "missing-manifest",
+                        "missing-checkpoint", epochs=1, accumulator_size=257)
+
+    def test_unsupported_architecture_pairs_fail_before_dataset_access(self):
+        for accumulator_size, hidden_size in ((64, 32), (256, 16), (128, 16), (64, 24)):
+            with self.subTest(accumulator_size=accumulator_size, hidden_size=hidden_size):
+                with self.assertRaisesRegex(ValueError, "supported architecture"):
+                    train_model(
+                        "missing-train", "missing-validation", "missing-manifest",
+                        "missing-checkpoint", epochs=1,
+                        accumulator_size=accumulator_size, hidden_size=hidden_size,
+                    )
+
+    def test_small_training_architecture_requires_fixture_opt_in(self):
+        with self.assertRaisesRegex(ValueError, "allow_fixture=True"):
+            train_model("missing-train", "missing-validation", "missing-manifest",
+                        "missing-checkpoint", epochs=1,
+                        accumulator_size=4, hidden_size=8)
+
     def test_interrupted_run_resumes_from_last_completed_epoch(self):
         with tempfile.TemporaryDirectory() as directory:
             train, validation, manifest = fixture(Path(directory))
             root = Path(directory)
             kwargs = dict(epochs=3, batch_size=2, learning_rate=0.01,
-                          seed=11, accumulator_size=4, hidden_size=8)
+                          seed=11, accumulator_size=4, hidden_size=8,
+                          allow_fixture=True)
             train_model(train, validation, manifest, root / "full.pt", **kwargs)
 
             original_examples = train_module._examples
@@ -255,13 +407,14 @@ class TrainTest(unittest.TestCase):
                 with self.assertRaisesRegex(InterruptedError, "simulated interruption"):
                     train_model(train, validation, manifest, checkpoint, **kwargs)
 
-            partial = torch.load(checkpoint, map_location="cpu", weights_only=False)
+            partial = torch.load(checkpoint.with_name("interrupted.latest.pt"),
+                                 map_location="cpu", weights_only=False)
             self.assertEqual(partial["epoch"], 1)
             train_model(train, validation, manifest, checkpoint, resume=True, **kwargs)
-            full = torch.load(root / "full.pt", map_location="cpu", weights_only=False)
-            resumed = torch.load(checkpoint, map_location="cpu", weights_only=False)
+            full = torch.load(root / "full.latest.pt", map_location="cpu", weights_only=False)
+            resumed = torch.load(root / "interrupted.latest.pt", map_location="cpu", weights_only=False)
             self.assertEqual(resumed["epoch"], 3)
-            self.assertIn("validation", resumed["metrics"])
+            self.assertEqual(len(resumed["history"]), 3)
             for name, value in full["model_state_dict"].items():
                 self.assertTrue(torch.equal(value, resumed["model_state_dict"][name]), name)
 
@@ -302,7 +455,8 @@ class TrainTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "manifest"):
                         train_model(train, validation, manifest,
                                     Path(directory) / "model.pt", epochs=1,
-                                    accumulator_size=4, hidden_size=8)
+                                    accumulator_size=4, hidden_size=8,
+                                    allow_fixture=True)
 
 
 if __name__ == "__main__":

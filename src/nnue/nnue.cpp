@@ -71,8 +71,19 @@ void read_feature_row(std::istream& input, const std::filesystem::path& path,
     }
 }
 
-void validate_dimensions(const NetworkParameters& parameters,
-                         const std::filesystem::path& path) {
+}  // namespace
+
+void validate_parameters(const NetworkParameters& parameters,
+                         bool allow_reduced_feature_fixture) {
+    if (parameters.feature_count == 0U ||
+        parameters.feature_count > kFeatureCount ||
+        (!allow_reduced_feature_fixture &&
+         parameters.feature_count != kFeatureCount) ||
+        parameters.accumulator_size == 0U ||
+        parameters.accumulator_size > kAccumulatorSize ||
+        parameters.hidden_size == 0U || parameters.hidden_size > kHiddenSize) {
+        throw std::invalid_argument("NNUE dimensions exceed v1 limits");
+    }
     const auto expected_transformer =
         parameters.feature_count * parameters.accumulator_size;
     const auto expected_linear1 =
@@ -88,11 +99,25 @@ void validate_dimensions(const NetworkParameters& parameters,
         parameters.linear2.size() != expected_linear2 ||
         parameters.linear2_bias.size() != parameters.hidden_size ||
         parameters.output.size() != parameters.hidden_size) {
-        malformed(path, "weight dimensions do not match the header");
+        throw std::invalid_argument("NNUE weight dimensions do not match");
+    }
+    if (!std::isfinite(parameters.output_scale) ||
+        parameters.output_scale <= 0.0F ||
+        !std::isfinite(parameters.output_bias)) {
+        throw std::invalid_argument("NNUE output parameters are invalid");
+    }
+    const auto finite = [](const std::vector<float>& values) {
+        return std::all_of(values.begin(), values.end(),
+                           [](float value) { return std::isfinite(value); });
+    };
+    if (!finite(parameters.white_bias) || !finite(parameters.black_bias) ||
+        !finite(parameters.white_transformer) ||
+        !finite(parameters.black_transformer) || !finite(parameters.linear1) ||
+        !finite(parameters.linear1_bias) || !finite(parameters.linear2) ||
+        !finite(parameters.linear2_bias) || !finite(parameters.output)) {
+        throw std::invalid_argument("NNUE weights must be finite");
     }
 }
-
-}  // namespace
 
 NnueNetwork::NnueNetwork(NetworkParameters parameters)
     : parameters_(std::move(parameters)),
@@ -127,6 +152,7 @@ NnueNetwork& NnueNetwork::operator=(NnueNetwork&& other) {
 }
 
 NnueNetwork NnueNetwork::from_parameters(NetworkParameters parameters) {
+    validate_parameters(parameters);
     return NnueNetwork(std::move(parameters));
 }
 
@@ -251,7 +277,11 @@ NnueNetwork NnueNetwork::load(const std::filesystem::path& weights) {
         !has_output_bias) {
         malformed(weights, "missing required section");
     }
-    validate_dimensions(parameters, weights);
+    try {
+        validate_parameters(parameters, true);
+    } catch (const std::invalid_argument& exception) {
+        malformed(weights, exception.what());
+    }
     return NnueNetwork(std::move(parameters));
 }
 
@@ -266,6 +296,9 @@ float evaluate_accumulator(const NetworkParameters& parameters,
     const auto first = side_to_move == chess::Color::White ? white : black;
     const auto second = side_to_move == chess::Color::White ? black : white;
     for (std::size_t index = 0; index < parameters.accumulator_size; ++index) {
+        if (!std::isfinite(first[index]) || !std::isfinite(second[index])) {
+            throw std::runtime_error("NNUE accumulator is non-finite");
+        }
         input[index] = std::clamp(first[index], 0.0F, 1.0F);
         input[parameters.accumulator_size + index] =
             std::clamp(second[index], 0.0F, 1.0F);
@@ -279,6 +312,9 @@ float evaluate_accumulator(const NetworkParameters& parameters,
         for (std::size_t column = 0; column < input_size; ++column) {
             value += parameters.linear1[offset + column] * input[column];
         }
+        if (!std::isfinite(value)) {
+            throw std::runtime_error("NNUE hidden layer is non-finite");
+        }
         hidden[row] = std::clamp(value, 0.0F, 1.0F);
     }
 
@@ -290,6 +326,9 @@ float evaluate_accumulator(const NetworkParameters& parameters,
              ++column) {
             value += parameters.linear2[offset + column] * hidden[column];
         }
+        if (!std::isfinite(value)) {
+            throw std::runtime_error("NNUE output layer is non-finite");
+        }
         second_hidden[row] = std::clamp(value, 0.0F, 1.0F);
     }
 
@@ -297,18 +336,21 @@ float evaluate_accumulator(const NetworkParameters& parameters,
     for (std::size_t index = 0; index < parameters.hidden_size; ++index) {
         output += parameters.output[index] * second_hidden[index];
     }
-    return output * parameters.output_scale;
+    const auto score = output * parameters.output_scale;
+    if (!std::isfinite(score)) {
+        throw std::runtime_error("NNUE inference produced a non-finite score");
+    }
+    return score;
 }
 
 Score rounded_score(float value) {
-    const auto rounded = std::lround(value);
-    if (rounded > static_cast<long>(std::numeric_limits<Score>::max())) {
-        return std::numeric_limits<Score>::max();
+    if (!std::isfinite(value)) {
+        throw std::runtime_error("NNUE inference produced a non-finite score");
     }
-    if (rounded < static_cast<long>(std::numeric_limits<Score>::min())) {
-        return std::numeric_limits<Score>::min();
-    }
-    return static_cast<Score>(rounded);
+    const auto bounded = std::clamp(value,
+                                    -static_cast<float>(kNormalScoreLimit),
+                                    static_cast<float>(kNormalScoreLimit));
+    return static_cast<Score>(std::lround(bounded));
 }
 
 }  // namespace

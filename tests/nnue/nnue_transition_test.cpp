@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "chess/fen.hpp"
+#include "chess/build_info.hpp"
 #include "chess/movegen.hpp"
 #include "eval/evaluator.hpp"
 #include "nnue/accumulator.hpp"
@@ -44,6 +45,7 @@ struct Transition {
     chess::Position before;
     chess::Move move;
     chess::Position after;
+    chess::StateInfo state;
 };
 
 struct Sequence {
@@ -52,7 +54,8 @@ struct Sequence {
 
 struct BenchmarkResults {
     double full_refresh_evaluations_per_second = 0.0;
-    double incremental_evaluations_per_second = 0.0;
+    double production_stateinfo_evaluations_per_second = 0.0;
+    double reference_feature_diff_evaluations_per_second = 0.0;
     std::size_t evaluation_count = 0;
 };
 
@@ -151,7 +154,7 @@ std::vector<Sequence> make_sequences(std::uint64_t seed) {
             chess::StateInfo state;
             chess::make_move(after, move, state);
             sequence.transitions.push_back(
-                Transition{current, move, std::move(after)});
+                Transition{current, move, std::move(after), state});
             current = sequence.transitions.back().after;
         }
         if (!sequence.transitions.empty()) {
@@ -188,9 +191,11 @@ BenchmarkResults benchmark(const nnue::NnueNetwork& network,
     }
 
     std::vector<double> full_refresh_rates;
-    std::vector<double> incremental_rates;
+    std::vector<double> production_rates;
+    std::vector<double> reference_rates;
     full_refresh_rates.reserve(kBenchmarkRounds);
-    incremental_rates.reserve(kBenchmarkRounds);
+    production_rates.reserve(kBenchmarkRounds);
+    reference_rates.reserve(kBenchmarkRounds);
 
     for (std::size_t round = 0; round < kBenchmarkRounds; ++round) {
         volatile nnue::Score sink = 0;
@@ -208,46 +213,89 @@ BenchmarkResults benchmark(const nnue::NnueNetwork& network,
                                      std::max(elapsed.count(), 1.0e-9));
     }
 
-    {
-        std::vector<nnue::Accumulator> accumulators;
-        accumulators.reserve(sequences.size());
-        for (const auto& sequence : sequences) {
-            accumulators.emplace_back(network);
-            accumulators.back().rebuild(sequence.transitions.front().before);
-        }
-
-        std::size_t score_index = 0;
-        for (std::size_t sequence_index = 0;
-             sequence_index < sequences.size(); ++sequence_index) {
-            auto& accumulator = accumulators[sequence_index];
-            for (const auto& transition :
-                 sequences[sequence_index].transitions) {
-                accumulator.update(transition.before, transition.move,
-                                   transition.after);
-                assert(network.evaluate(accumulator,
-                                        transition.after.side_to_move()) ==
-                       full_refresh_scores[score_index]);
-                ++score_index;
-            }
-        }
-        assert(score_index == full_refresh_scores.size());
-    }
-
     for (std::size_t round = 0; round < kBenchmarkRounds; ++round) {
-        std::vector<nnue::Accumulator> accumulators;
-        accumulators.reserve(sequences.size());
-        for (const auto& sequence : sequences) {
-            accumulators.emplace_back(network);
-            accumulators.back().rebuild(sequence.transitions.front().before);
-        }
-
         volatile nnue::Score sink = 0;
         const auto started = Clock::now();
-        for (std::size_t sequence_index = 0;
-             sequence_index < sequences.size(); ++sequence_index) {
-            auto& accumulator = accumulators[sequence_index];
-            for (const auto& transition :
-                 sequences[sequence_index].transitions) {
+        for (const auto& sequence : sequences) {
+            auto position = sequence.transitions.front().before;
+            nnue::Accumulator accumulator(network);
+            accumulator.rebuild(position);
+            std::array<chess::StateInfo, kPliesPerSequence> states{};
+            for (std::size_t index = 0; index < sequence.transitions.size();
+                 ++index) {
+                const auto& transition = sequence.transitions[index];
+                states[index] = transition.state;
+                chess::make_move(position, transition.move, states[index]);
+                accumulator.update(position, transition.move, states[index]);
+                const auto score = network.evaluate(
+                    accumulator, position.side_to_move());
+                sink = sink + score;
+            }
+            for (std::size_t index = sequence.transitions.size(); index > 0;
+                 --index) {
+                const auto& transition = sequence.transitions[index - 1U];
+                chess::unmake_move(position, transition.move, states[index - 1U]);
+                accumulator.restore(position, transition.move,
+                                    states[index - 1U]);
+            }
+        }
+        const auto elapsed = std::chrono::duration<double>(Clock::now() - started);
+        if (sink == std::numeric_limits<nnue::Score>::min()) {
+            std::cerr << "unexpected StateInfo benchmark sink\n";
+        }
+        production_rates.push_back(static_cast<double>(count) /
+                                   std::max(elapsed.count(), 1.0e-9));
+    }
+
+    std::size_t reference_score_index = 0;
+    for (const auto& sequence : sequences) {
+        nnue::Accumulator accumulator(network);
+        accumulator.rebuild(sequence.transitions.front().before);
+        for (const auto& transition : sequence.transitions) {
+            accumulator.update(transition.before, transition.move,
+                               transition.after);
+            assert(network.evaluate(accumulator,
+                                   transition.after.side_to_move()) ==
+                   full_refresh_scores[reference_score_index]);
+            ++reference_score_index;
+        }
+    }
+    assert(reference_score_index == count);
+
+    std::size_t production_score_index = 0;
+    for (const auto& sequence : sequences) {
+        auto position = sequence.transitions.front().before;
+        const auto root = position;
+        nnue::Accumulator accumulator(network);
+        accumulator.rebuild(position);
+        std::array<chess::StateInfo, kPliesPerSequence> states{};
+        for (std::size_t index = 0; index < sequence.transitions.size(); ++index) {
+            const auto& transition = sequence.transitions[index];
+            states[index] = transition.state;
+            chess::make_move(position, transition.move, states[index]);
+            accumulator.update(position, transition.move, states[index]);
+            assert(position.fen() == transition.after.fen());
+            assert(network.evaluate(accumulator, position.side_to_move()) ==
+                   full_refresh_scores[production_score_index]);
+            ++production_score_index;
+        }
+        for (std::size_t index = sequence.transitions.size(); index > 0; --index) {
+            const auto& transition = sequence.transitions[index - 1U];
+            chess::unmake_move(position, transition.move, states[index - 1U]);
+            accumulator.restore(position, transition.move, states[index - 1U]);
+        }
+        assert(position.fen() == root.fen());
+        assert(accumulator.equals_rebuild(position));
+    }
+    assert(production_score_index == count);
+
+    for (std::size_t round = 0; round < kBenchmarkRounds; ++round) {
+        volatile nnue::Score sink = 0;
+        const auto started = Clock::now();
+        for (const auto& sequence : sequences) {
+            nnue::Accumulator accumulator(network);
+            accumulator.rebuild(sequence.transitions.front().before);
+            for (const auto& transition : sequence.transitions) {
                 accumulator.update(transition.before, transition.move,
                                    transition.after);
                 sink = sink + network.evaluate(
@@ -256,14 +304,15 @@ BenchmarkResults benchmark(const nnue::NnueNetwork& network,
         }
         const auto elapsed = std::chrono::duration<double>(Clock::now() - started);
         if (sink == std::numeric_limits<nnue::Score>::min()) {
-            std::cerr << "unexpected incremental benchmark sink\n";
+            std::cerr << "unexpected reference benchmark sink\n";
         }
-        incremental_rates.push_back(static_cast<double>(count) /
-                                    std::max(elapsed.count(), 1.0e-9));
+        reference_rates.push_back(static_cast<double>(count) /
+                                  std::max(elapsed.count(), 1.0e-9));
     }
 
     return BenchmarkResults{median(std::move(full_refresh_rates)),
-                            median(std::move(incremental_rates)), count};
+                            median(std::move(production_rates)),
+                            median(std::move(reference_rates)), count};
 }
 
 void emit(std::string_view record_type, std::string_view key,
@@ -499,11 +548,7 @@ CommandLine parse_command_line(int argc, char** argv) {
 }
 
 std::string build_type() {
-#ifdef NNUE_BUILD_TYPE
-    return NNUE_BUILD_TYPE;
-#else
-    return "unknown";
-#endif
+    return std::string(chess::build_info::type);
 }
 
 std::string compiler() {
@@ -556,20 +601,26 @@ int main(int argc, char** argv) {
         emit("metadata", "seed", std::to_string(command_line.seed), "seed",
              "pass");
         emit("metadata", "build_type", build_type(), "build", "pass");
+        emit("metadata", "build_identity",
+             std::string(chess::build_info::identity), "sha256", "pass");
         emit("metadata", "compiler", compiler(), "compiler", "pass");
         emit("benchmark", "full_refresh_median_eval_per_second",
              format(benchmark_results.full_refresh_evaluations_per_second),
              "eval/s", "pass",
              "median of five rounds; rebuilds both accumulators");
-        emit("benchmark", "incremental_median_eval_per_second",
-             format(benchmark_results.incremental_evaluations_per_second),
+        emit("benchmark", "production_stateinfo_median_eval_per_second",
+             format(benchmark_results.production_stateinfo_evaluations_per_second),
              "eval/s", "pass",
-             "median of five rounds; updates accumulator then runs production API");
+             "StateInfo make/update/evaluate/unmake/restore production lifecycle");
+        emit("benchmark", "reference_feature_diff_median_eval_per_second",
+             format(benchmark_results.reference_feature_diff_evaluations_per_second),
+             "eval/s", "pass",
+             "legacy update(before, move, after) reference overload");
         emit("benchmark", "evaluation_count",
              std::to_string(benchmark_results.evaluation_count), "evaluations",
              "pass");
-        emit("benchmark", "incremental_speedup",
-             format(benchmark_results.incremental_evaluations_per_second /
+        emit("benchmark", "production_stateinfo_speedup",
+             format(benchmark_results.production_stateinfo_evaluations_per_second /
                     benchmark_results.full_refresh_evaluations_per_second),
              "ratio", "pass");
 
@@ -581,6 +632,7 @@ int main(int argc, char** argv) {
         assert_book_independence(acceptance_network);
         emit("acceptance", "book_selection_independent_of_nnue", "1", "bool",
              "pass");
+        assert_search_incremental_reference(network_path);
         assert_search_incremental_reference(acceptance_network);
         emit("acceptance", "search_integrated_incremental", "1", "bool", "pass",
              "normal search matches set_nnue_rebuild_reference(true)");

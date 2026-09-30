@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "seed": 1592614637,
+  "cases": [
+    {"id":"startpos-white","coverage":["both_sides_to_move"],"fen":"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"},
+    {"id":"startpos-black","coverage":["both_sides_to_move"],"fen":"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1"},
+    {"id":"white-up-queen","coverage":["material_probes"],"fen":"7k/8/8/8/8/8/8/KQ6 b - - 0 1"},
+    {"id":"black-up-rook","coverage":["material_probes"],"fen":"r6k/8/8/8/8/8/8/7K w - - 0 1"},
+    {"id":"white-promotion-queen","coverage":["promotions"],"before_fen":"7k/P7/8/8/8/8/8/7K w - - 0 1","move":"a7a8q","fen":"Q6k/8/8/8/8/8/8/7K b - - 0 1"},
+    {"id":"white-promotion-rook","coverage":["promotions"],"before_fen":"7k/P7/8/8/8/8/8/7K w - - 0 1","move":"a7a8r","fen":"R6k/8/8/8/8/8/8/7K b - - 0 1"},
+    {"id":"white-promotion-bishop","coverage":["promotions"],"before_fen":"7k/P7/8/8/8/8/8/7K w - - 0 1","move":"a7a8b","fen":"B6k/8/8/8/8/8/8/7K b - - 0 1"},
+    {"id":"white-promotion-knight","coverage":["promotions"],"before_fen":"7k/P7/8/8/8/8/8/7K w - - 0 1","move":"a7a8n","fen":"N6k/8/8/8/8/8/8/7K b - - 0 1"},
+    {"id":"black-promotion-queen","coverage":["promotions"],"before_fen":"7k/8/8/8/8/8/p7/7K b - - 0 1","move":"a2a1q","fen":"7k/8/8/8/8/8/8/q6K w - - 0 2"},
+    {"id":"black-promotion-rook","coverage":["promotions"],"before_fen":"7k/8/8/8/8/8/p7/7K b - - 0 1","move":"a2a1r","fen":"7k/8/8/8/8/8/8/r6K w - - 0 2"},
+    {"id":"black-promotion-bishop","coverage":["promotions"],"before_fen":"7k/8/8/8/8/8/p7/7K b - - 0 1","move":"a2a1b","fen":"7k/8/8/8/8/8/8/b6K w - - 0 2"},
+    {"id":"black-promotion-knight","coverage":["promotions"],"before_fen":"7k/8/8/8/8/8/p7/7K b - - 0 1","move":"a2a1n","fen":"7k/8/8/8/8/8/8/n6K w - - 0 2"},
+    {"id":"en-passant-after-capture","coverage":["en_passant"],"before_fen":"7k/8/8/3pP3/8/8/8/K7 w - d6 0 1","move":"e5d6","fen":"7k/8/3P4/8/8/8/8/K7 b - - 0 1"},
+    {"id":"white-castling-kingside","coverage":["castling_both_colors"],"before_fen":"r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1","move":"e1g1","fen":"r3k2r/8/8/8/8/8/8/R4RK1 b kq - 1 1"},
+    {"id":"black-castling-kingside","coverage":["castling_both_colors"],"before_fen":"r3k2r/8/8/8/8/8/8/R3K2R b KQkq - 0 1","move":"e8g8","fen":"r4rk1/8/8/8/8/8/8/R3K2R w KQ - 1 2"},
+    {"id":"king-move","coverage":["king_moves"],"before_fen":"7k/8/8/8/8/8/8/4K3 w - - 0 1","move":"e1d1","fen":"7k/8/8/8/8/8/8/3K4 b - - 1 1"}
+  ]
+}

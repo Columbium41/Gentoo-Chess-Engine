@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .format import FEATURE_LAYOUT_ID
+from .sample_positions import zobrist_key
 
 
 DATASET_MAGIC = b"NND1"
@@ -59,6 +60,37 @@ def _validate_record(record: PositionRecord) -> None:
         raise ValueError("target must be a finite float in [-1, 1]") from error
     if not math.isfinite(target) or not -1.0 <= target <= 1.0:
         raise ValueError("target must be a finite float in [-1, 1]")
+    board = _board_from_record(record)
+    if not board.is_valid():
+        raise ValueError("board/state is not a valid chess position")
+    if zobrist_key(board) != record.zobrist:
+        raise ValueError("zobrist key does not match board/state")
+
+
+def _board_from_record(record: PositionRecord):
+    try:
+        import chess
+    except ModuleNotFoundError as error:
+        raise ValueError("python-chess is required to validate dataset boards") from error
+    board = chess.Board(None)
+    for square, code in enumerate(record.board):
+        if code > 12:
+            raise ValueError(f"unsupported piece code: {code}")
+        if code:
+            color = code <= 6
+            board.set_piece_at(square, chess.Piece((code - 1) % 6 + 1, color))
+    board.turn = bool(record.side_to_move)
+    rights = 0
+    for enabled, square in zip(
+        (1, 2, 4, 8), (chess.H1, chess.A1, chess.H8, chess.A8)
+    ):
+        if record.castling_rights & enabled:
+            rights |= chess.BB_SQUARES[square]
+    board.castling_rights = rights
+    board.ep_square = None if record.en_passant_square == -1 else record.en_passant_square
+    board.halfmove_clock = 0
+    board.fullmove_number = max(1, record.ply // 2 + 1)
+    return board
 
 
 def _pack_record(record: PositionRecord) -> bytes:

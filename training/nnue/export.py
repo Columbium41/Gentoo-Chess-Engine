@@ -6,10 +6,14 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import struct
+import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
+
+from ..artifacts import publish_artifacts, validate_artifact_paths
 
 from .format import (
     FEATURE_LAYOUT_ID,
@@ -134,6 +138,9 @@ def _load_checkpoint(path: Path) -> tuple[dict[str, Any], Mapping[str, Any]]:
             metadata["dataset_manifest_sha256"] = checkpoint[
                 "dataset_manifest_sha256"
             ]
+        for key in ("validation_identity", "selection", "run_record"):
+            if key in checkpoint and key not in metadata:
+                metadata[key] = checkpoint[key]
         state = checkpoint
         for key in ("state_dict", "model_state_dict", "model"):
             candidate = checkpoint.get(key)
@@ -150,7 +157,10 @@ def _load_checkpoint(path: Path) -> tuple[dict[str, Any], Mapping[str, Any]]:
     return _normalise_state_dict(state), metadata
 
 
-def _reference(value: Any, base: Path) -> dict[str, str | None] | None:
+def _reference(
+    value: Any, base: Path, *, expected_sha256: str | None = None,
+    legacy_repo_root: Path | None = None,
+) -> dict[str, str | None] | None:
     if value is None:
         return None
     if isinstance(value, Mapping):
@@ -164,6 +174,14 @@ def _reference(value: Any, base: Path) -> dict[str, str | None] | None:
     path = Path(str(raw_path))
     if not path.is_absolute():
         path = base / path
+    path = path.expanduser().resolve(strict=False)
+    if not path.is_file() and legacy_repo_root is not None and not Path(str(raw_path)).is_absolute():
+        repo_root = legacy_repo_root.resolve(strict=False)
+        legacy_path = (repo_root / str(raw_path)).resolve(strict=False)
+        if (legacy_path.is_relative_to(repo_root) and legacy_path.is_file()
+                and expected_sha256 is not None
+                and _sha256(legacy_path) == expected_sha256.lower()):
+            path = legacy_path
     actual_hash = _sha256(path) if path.is_file() else None
     if given_hash is not None:
         if (not isinstance(given_hash, str) or len(given_hash) != 64 or
@@ -172,8 +190,9 @@ def _reference(value: Any, base: Path) -> dict[str, str | None] | None:
         if actual_hash is not None and actual_hash != given_hash.lower():
             raise ValueError("manifest reference SHA-256 does not match file")
     return {
-        "path": str(raw_path),
+        "path": str(path),
         "sha256": given_hash.lower() if given_hash is not None else actual_hash,
+        "verification": "verified_local" if actual_hash is not None else "identity_only",
     }
 
 
@@ -186,22 +205,55 @@ def _training_metadata(
     config = dict(config)
     config_hash = _sha256_json(config)
 
-    dataset = _reference(metadata.get("dataset_manifest"), base)
     dataset_hash = metadata.get("dataset_manifest_sha256")
-    if dataset_hash is None and dataset is not None:
-        dataset_hash = dataset["sha256"]
     if (not isinstance(dataset_hash, str) or len(dataset_hash) != 64 or
             any(char not in "0123456789abcdefABCDEF" for char in dataset_hash)):
         raise ValueError("checkpoint is missing dataset manifest SHA-256")
     dataset_hash = dataset_hash.lower()
+    repo_root = Path(__file__).resolve().parents[2]
+    dataset = _reference(
+        metadata.get("dataset_manifest"), base, expected_sha256=dataset_hash,
+        legacy_repo_root=repo_root,
+    )
+    if dataset is None or dataset["verification"] != "verified_local":
+        raise ValueError("dataset manifest must be available to verify its target scale")
     if (dataset is not None and dataset["sha256"] is not None and
             dataset["sha256"] != dataset_hash):
         raise ValueError("checkpoint dataset manifest hashes do not match")
+    try:
+        dataset_value = json.loads(Path(str(dataset["path"])).read_text(encoding="utf-8"))
+        contract = dataset_value.get("score_contract") if isinstance(dataset_value, dict) else None
+        target_scale = float(contract["target_scale"]) if isinstance(contract, dict) else float("nan")
+    except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError, KeyError):
+        target_scale = float("nan")
+    if not math.isfinite(target_scale) or target_scale <= 0:
+        raise ValueError("dataset manifest is missing a finite positive target scale")
+    if "dataset_target_scale" in metadata and not math.isclose(
+        float(metadata["dataset_target_scale"]), target_scale, rel_tol=1e-9, abs_tol=1e-12
+    ):
+        raise ValueError("checkpoint dataset target scale does not match manifest")
+    run_record = metadata.get("run_record")
+    if run_record is not None:
+        invocation = run_record.get("invocation") if isinstance(run_record, Mapping) else None
+        if (not isinstance(run_record, Mapping) or run_record.get("run_record_version") != 1 or
+                run_record.get("config_sha256") != config_hash or
+                not isinstance(invocation, Mapping) or
+                invocation.get("source") not in {"captured", "reconstructed"} or
+                not isinstance(run_record.get("code"), Mapping) or
+                not isinstance(run_record.get("dependencies"), Mapping) or
+                not isinstance(run_record.get("threads"), Mapping)):
+            raise ValueError("checkpoint run record is incomplete or mismatches training config")
     return {
         "config": config,
         "config_sha256": config_hash,
         "dataset_manifest": dataset,
         "dataset_manifest_sha256": dataset_hash,
+        "dataset_target_scale": target_scale,
+        "config_manifest": _reference(metadata.get("config_manifest"), base),
+        **{
+            key: dict(metadata[key]) for key in ("validation_identity", "selection", "run_record")
+            if isinstance(metadata.get(key), Mapping)
+        },
     }
 
 
@@ -211,8 +263,9 @@ def _manifest(
     header: WeightFileHeader,
     metadata: Mapping[str, Any],
     training: Mapping[str, Any],
+    network_file: Path | None = None,
 ) -> dict[str, Any]:
-    config = metadata.get("config_manifest")
+    config = training.get("config_manifest")
     architecture = {
         "feature_count": header.feature_count,
         "accumulator_size": header.accumulator_size,
@@ -232,6 +285,10 @@ def _manifest(
             "version": header.version,
             "header_size": header.header_size,
             "payload_order": list(PAYLOAD_ORDER),
+            "quantization_bits": {
+                "transformer": header.transformer_bits,
+                "dense": header.dense_bits,
+            },
         },
         "feature_layout_id": header.feature_layout_id,
         "architecture": architecture,
@@ -246,25 +303,30 @@ def _manifest(
             "runtime_score_units": "integer_runtime_score",
             "output_scale": header.output_scale,
             "perspective": "side_to_move",
-            "teacher_target_scale": 1.0 / header.output_scale,
+            "teacher_target_scale": training["dataset_target_scale"],
             "teacher_target_units": "normalized_evaluator_units",
             "runtime_rounding": "half_away_from_zero",
             "uci_cp_conversion": "none",
+            "dataset_target_scale": training["dataset_target_scale"],
         },
         "checkpoint": {
             "path": str(checkpoint.resolve()),
             "sha256": _sha256(checkpoint),
         },
         "dataset_manifest": training["dataset_manifest"],
-        "config_manifest": _reference(config, checkpoint.parent),
+        "config_manifest": config,
         "training": {
             "config": training["config"],
             "config_sha256": training["config_sha256"],
             "dataset_manifest_sha256": training["dataset_manifest_sha256"],
+            **{
+                key: training[key] for key in ("validation_identity", "selection", "run_record")
+                if key in training
+            },
         },
         "network": {
             "path": str(output.resolve()),
-            "sha256": _sha256(output),
+            "sha256": _sha256(network_file or output),
             "payload_size": header.payload_size,
             "payload_crc32": header.payload_crc32,
             "payload_crc32_hex": f"{header.payload_crc32:08x}",
@@ -282,11 +344,23 @@ def export_checkpoint(
     output_scale: float,
 ) -> None:
     """Export a checkpoint and write its stable, score-unit manifest."""
-    checkpoint = Path(checkpoint)
-    output = Path(output)
-    manifest = Path(manifest)
+    checkpoint = Path(checkpoint).expanduser().resolve(strict=False)
+    output = Path(output).expanduser().resolve(strict=False)
+    manifest = Path(manifest).expanduser().resolve(strict=False)
+    validate_artifact_paths([checkpoint], [output, manifest])
     state, metadata = _load_checkpoint(checkpoint)
     training = _training_metadata(metadata, checkpoint.parent)
+    target_scale = float(training["dataset_target_scale"])
+    if not math.isfinite(float(output_scale)) or float(output_scale) <= 0:
+        raise ValueError("output scale must be finite and positive")
+    if not math.isclose(target_scale, 1.0 / output_scale, rel_tol=1e-7, abs_tol=1e-12):
+        raise ValueError("dataset target scale does not match inverse output scale")
+    inputs = [checkpoint]
+    for reference_name in ("dataset_manifest", "config_manifest"):
+        reference = training.get(reference_name)
+        if isinstance(reference, Mapping) and reference.get("verification") == "verified_local":
+            inputs.append(Path(str(reference["path"])))
+    validate_artifact_paths(inputs, [output, manifest])
 
     shapes = {key: _shape(state[key]) for key in _STATE_KEYS}
     accumulator_size = shapes["white_bias"][0] if shapes["white_bias"] else 0
@@ -308,6 +382,14 @@ def export_checkpoint(
         raise ValueError("linear2 dimensions do not match linear1")
     if output_shape != (1, hidden_size):
         raise ValueError("output dimensions do not match linear2")
+    config = training["config"]
+    for name, expected in (
+        ("feature_count", feature_count),
+        ("accumulator_size", accumulator_size),
+        ("hidden_size", hidden_size),
+    ):
+        if config.get(name) != expected:
+            raise ValueError(f"training config {name} does not match checkpoint")
     expected_shapes = {
         "white_bias": (accumulator_size,),
         "black_bias": (accumulator_size,),
@@ -333,22 +415,33 @@ def export_checkpoint(
         "output_bias": _flatten(state["output.bias"])[0],
     }
     output.parent.mkdir(parents=True, exist_ok=True)
-    header = write_weight_file(
-        output,
-        values,
-        feature_count=feature_count,
-        accumulator_size=accumulator_size,
-        hidden_size=hidden_size,
-        transformer_scale=transformer_scale,
-        dense_scale=dense_scale,
-        output_scale=output_scale,
-    )
     manifest.parent.mkdir(parents=True, exist_ok=True)
-    manifest.write_text(
-        json.dumps(_manifest(checkpoint, output, header, metadata, training), indent=2)
-        + "\n",
-        encoding="utf-8",
-    )
+    staged: list[tuple[Path, Path]] = []
+    try:
+        net_fd, net_name = tempfile.mkstemp(prefix=f".{output.name}.", suffix=".tmp", dir=output.parent)
+        os.close(net_fd)
+        network_stage = Path(net_name)
+        staged.append((network_stage, output))
+        header = write_weight_file(
+            network_stage, values, feature_count=feature_count,
+            accumulator_size=accumulator_size, hidden_size=hidden_size,
+            transformer_scale=transformer_scale, dense_scale=dense_scale,
+            output_scale=output_scale,
+        )
+        manifest_fd, manifest_name = tempfile.mkstemp(
+            prefix=f".{manifest.name}.", suffix=".tmp", dir=manifest.parent
+        )
+        os.close(manifest_fd)
+        manifest_stage = Path(manifest_name)
+        staged.append((manifest_stage, manifest))
+        manifest_stage.write_text(
+            json.dumps(_manifest(checkpoint, output, header, metadata, training, network_stage), indent=2)
+            + "\n", encoding="utf-8",
+        )
+        publish_artifacts(staged, manifest_last=manifest)
+    finally:
+        for stage, _ in staged:
+            stage.unlink(missing_ok=True)
 
 
 def main() -> int:

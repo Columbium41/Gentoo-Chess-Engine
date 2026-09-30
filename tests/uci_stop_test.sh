@@ -36,6 +36,11 @@ def until(expected):
         if line.startswith('bestmove '):
             assert re.fullmatch(r'bestmove (0000|[a-h][1-8][a-h][1-8][qrbn]?)', line), line
             bestmoves += 1
+        elif line.startswith('info string build type '):
+            assert re.fullmatch(r'info string build type \S+ identity [0-9a-f]{64}', line), line
+        elif line.startswith('info string evaluator '):
+            assert line == 'info string evaluator classical' or line.startswith(
+                'info string evaluator nnue file '), line
         elif line.startswith('info '):
             assert re.fullmatch(r'info depth \d+ score (?:cp -?\d+|mate -?\d+) nodes \d+ pv(?: [a-h][1-8][a-h][1-8][qrbn]?)+', line), line
             if ' score mate ' in line:

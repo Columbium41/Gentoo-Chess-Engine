@@ -16,10 +16,12 @@ from pathlib import Path
 
 MATE_SCORE_CP = 30000
 TARGET_TEMPERATURE_CP = 400.0
+TEACHER_PARSER_VERSION = 2
 DEFAULT_TIMEOUT = 10.0
 
 _DEPTH_RE = re.compile(r"\bdepth\s+(\d+)\b")
 _SCORE_RE = re.compile(r"\bscore\s+(cp|mate)\s+([+-]?\d+)\b")
+_MULTIPV_RE = re.compile(r"\bmultipv\s+(\d+)\b")
 
 
 def score_contract(target_scale: float) -> dict[str, object]:
@@ -92,15 +94,21 @@ def _validate_fen(fen: str) -> str:
 class UciTeacher:
     """Run one UCI teacher process and reuse it for multiple positions."""
 
-    def __init__(self, engine_path: str | Path, timeout: float = DEFAULT_TIMEOUT):
+    def __init__(self, engine_path: str | Path, timeout: float = DEFAULT_TIMEOUT,
+                 hash_mb: int = 16):
         if not str(engine_path):
             raise ValueError("engine_path must be non-empty")
         self.engine_path = str(engine_path)
         self.timeout = _validate_timeout(timeout)
+        if isinstance(hash_mb, bool) or not isinstance(hash_mb, int) or hash_mb < 1:
+            raise ValueError("hash_mb must be a positive integer")
+        self.hash_mb = hash_mb
         self.process: subprocess.Popen[bytes] | None = None
         self._selector: selectors.BaseSelector | None = None
         self._engine_identity: dict[str, object] = {}
         self._read_buffer = bytearray()
+        self._supported_options: set[str] = set()
+        self._effective_options: dict[str, int] = {}
 
     def __enter__(self) -> "UciTeacher":
         self._ensure_started()
@@ -140,6 +148,7 @@ class UciTeacher:
         try:
             self._send("uci")
             self._wait_for_uci()
+            self._configure_options()
             self._send("isready")
             self._wait_for("readyok")
         except Exception:
@@ -215,6 +224,20 @@ class UciTeacher:
                 fields = line.split(maxsplit=2)
                 if len(fields) == 3 and fields[1] in {"name", "author"}:
                     self._engine_identity[fields[1]] = fields[2]
+            elif line.startswith("option name "):
+                name = line[len("option name "):].split(" type ", 1)[0]
+                self._supported_options.add(name.casefold())
+
+    def _configure_options(self) -> None:
+        requested = {"Hash": self.hash_mb, "Threads": 1, "MultiPV": 1}
+        missing = [name for name in requested if name.casefold() not in self._supported_options]
+        if missing:
+            raise TeacherProtocolError(
+                "teacher does not support required options: " + ", ".join(missing)
+            )
+        for name, value in requested.items():
+            self._send(f"setoption name {name} value {value}")
+            self._effective_options[name] = value
 
     def _wait_for(self, expected: str) -> None:
         deadline = time.monotonic() + self.timeout
@@ -226,6 +249,18 @@ class UciTeacher:
         fen = _validate_fen(fen)
         depth = _validate_depth(depth)
         self._ensure_started()
+        import chess
+
+        board = chess.Board(fen)
+        if not board.is_valid():
+            raise TeacherProtocolError("fen is not a valid chess position")
+        if board.is_checkmate():
+            return TeacherScore(-MATE_SCORE_CP, -1.0, 0, "mate", 0)
+        if board.is_game_over(claim_draw=True):
+            return TeacherScore(0, 0.0, 0, "cp", 0)
+        self._send("ucinewgame")
+        self._send("isready")
+        self._wait_for("readyok")
         self._send(f"position fen {fen}")
         self._send(f"go depth {depth}")
 
@@ -239,7 +274,11 @@ class UciTeacher:
                 if depth_match is None or score_match is None:
                     continue
                 observed_depth = int(depth_match.group(1))
-                if observed_depth > depth:
+                multipv_match = _MULTIPV_RE.search(line)
+                multipv = int(multipv_match.group(1)) if multipv_match else 1
+                if observed_depth != depth or multipv != 1:
+                    continue
+                if re.search(r"\b(?:lowerbound|upperbound)\b", line):
                     continue
                 kind = score_match.group(1)
                 value = int(score_match.group(2))
@@ -262,7 +301,7 @@ class UciTeacher:
             elif line.startswith("bestmove"):
                 if candidate is None:
                     raise TeacherProtocolError(
-                        "teacher returned bestmove without a valid score"
+                        f"teacher did not return an exact primary-PV score at depth {depth}"
                     )
                 return candidate
 
@@ -282,6 +321,8 @@ class UciTeacher:
             if resolved is not None and resolved.is_file()
             else None
         )
+        identity["supported_options"] = sorted(self._supported_options)
+        identity["effective_options"] = dict(self._effective_options)
         return identity
 
     def close(self) -> None:
@@ -323,6 +364,7 @@ __all__ = [
     "DEFAULT_TIMEOUT",
     "MATE_SCORE_CP",
     "TARGET_TEMPERATURE_CP",
+    "TEACHER_PARSER_VERSION",
     "TeacherError",
     "TeacherProtocolError",
     "TeacherScore",

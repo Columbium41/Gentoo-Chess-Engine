@@ -190,6 +190,28 @@ int main() {
     std::filesystem::remove(signed_roundtrip);
 
     const auto bytes = read_bytes(path);
+    auto overflowing_dequantization = bytes;
+    overflowing_dequantization[32] = 0xffU;
+    overflowing_dequantization[33] = 0xffU;
+    overflowing_dequantization[34] = 0x7fU;
+    overflowing_dequantization[35] = 0x7fU;
+    assert_rejected(path.string() + ".overflow", overflowing_dequantization,
+                    "finite");
+
+    auto reduced_fixture = parameters;
+    reduced_fixture.feature_count /= 2U;
+    reduced_fixture.white_transformer.resize(
+        reduced_fixture.feature_count * reduced_fixture.accumulator_size);
+    reduced_fixture.black_transformer.resize(
+        reduced_fixture.feature_count * reduced_fixture.accumulator_size);
+    bool rejected_reduced_binary = false;
+    try {
+        nnue::WeightFile::save(path.string() + ".reduced", reduced_fixture);
+    } catch (const std::invalid_argument&) {
+        rejected_reduced_binary = true;
+    }
+    assert(rejected_reduced_binary);
+
     auto bad_magic = bytes;
     bad_magic[0] = 'X';
     assert_rejected(path.string() + ".bad-magic", bad_magic, "bad magic");

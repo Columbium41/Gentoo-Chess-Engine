@@ -107,12 +107,13 @@ class ExportParityTest(unittest.TestCase):
             network = root / "candidate.nnue"
             manifest = root / "candidate.manifest.json"
             dataset = root / "dataset.manifest.json"
-            dataset.write_text('{"fixture":"parity"}\n', encoding="utf-8")
+            dataset.write_text('{"fixture":"parity","score_contract":{"target_scale":0.01}}\n', encoding="utf-8")
             dataset_hash = hashlib.sha256(dataset.read_bytes()).hexdigest()
             checkpoint.write_text(
                 json.dumps({
                     "state_dict": parity_state_dict(),
-                    "config": {"seed": 1, "fixture": "parity"},
+                    "config": {"seed": 1, "fixture": "parity", "feature_count": FEATURE_COUNT,
+                               "accumulator_size": ACCUMULATOR_SIZE, "hidden_size": HIDDEN_SIZE},
                     "dataset_manifest_sha256": dataset_hash,
                     "metadata": {
                         "dataset_manifest": {
@@ -145,6 +146,7 @@ class ExportParityTest(unittest.TestCase):
                 "teacher_target_units": "normalized_evaluator_units",
                 "runtime_rounding": "half_away_from_zero",
                 "uci_cp_conversion": "none",
+                "dataset_target_scale": 0.01,
             })
             self.assertEqual(header.payload_size, network.stat().st_size - 64)
             self.assertEqual(
@@ -209,12 +211,13 @@ class ExportParityTest(unittest.TestCase):
             checkpoint = root / "checkpoint.json"
             network = root / "candidate.nnue"
             dataset = root / "dataset.manifest.json"
-            dataset.write_text('{"fixture":"parity"}\n', encoding="utf-8")
+            dataset.write_text('{"fixture":"parity","score_contract":{"target_scale":0.01}}\n', encoding="utf-8")
             dataset_hash = hashlib.sha256(dataset.read_bytes()).hexdigest()
             checkpoint.write_text(
                 json.dumps({
                     "state_dict": parity_state_dict(),
-                    "config": {"seed": 1, "fixture": "parity"},
+                    "config": {"seed": 1, "fixture": "parity", "feature_count": FEATURE_COUNT,
+                               "accumulator_size": ACCUMULATOR_SIZE, "hidden_size": HIDDEN_SIZE},
                     "dataset_manifest_sha256": dataset_hash,
                     "metadata": {
                         "dataset_manifest": {

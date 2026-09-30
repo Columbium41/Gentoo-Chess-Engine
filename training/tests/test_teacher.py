@@ -5,8 +5,15 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+import chess
 
 from training.label_with_teacher import label_positions
+from training.nnue.manifest import _validated_record
+from training.nnue.sample_positions import zobrist_key
+from training.nnue.dataset import read_dataset
+from training.nnue.manifest import prepare_dataset
 from training.teacher import (
     TeacherProtocolError,
     TeacherTimeout,
@@ -17,6 +24,8 @@ from training.teacher import (
 
 
 START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+CHECKMATED_FEN = "7k/6Q1/6K1/8/8/8/8/8 b - - 0 1"
+STALEMATED_FEN = "7k/5Q2/6K1/8/8/8/8/8 b - - 0 1"
 ROOT = Path(__file__).parents[2]
 
 
@@ -37,6 +46,9 @@ class TeacherTest(unittest.TestCase):
             "    if command == 'uci':\n"
             "        print('id name Fake Teacher 1.0', flush=True)\n"
             "        print('id author test', flush=True)\n"
+            "        print('option name Hash type spin default 16 min 1 max 1024', flush=True)\n"
+            "        print('option name Threads type spin default 1 min 1 max 128', flush=True)\n"
+            "        print('option name MultiPV type spin default 1 min 1 max 500', flush=True)\n"
             "        print('uciok', flush=True)\n"
             "    elif command == 'isready':\n"
             "        print('readyok', flush=True)\n"
@@ -56,7 +68,7 @@ class TeacherTest(unittest.TestCase):
         )
         target = label_position(
             str(engine),
-            "8/8/8/8/8/8/8/K1k5 b - - 0 1",
+            "7k/8/8/8/8/8/P7/K7 b - - 0 1",
             6,
         )
         self.assertAlmostEqual(target, 2.0 / (1.0 + math.exp(-1.0)) - 1.0)
@@ -72,7 +84,7 @@ class TeacherTest(unittest.TestCase):
             "        print('info depth 0 score mate 0', flush=True)\n"
         )
         with UciTeacher(engine, timeout=1.0) as teacher:
-            result = teacher.score(START_FEN, 8)
+            result = teacher.score(CHECKMATED_FEN, 8)
         self.assertEqual(result.score_cp, -30000)
         self.assertEqual(result.target, -1.0)
         self.assertEqual((result.kind, result.value), ("mate", 0))
@@ -82,7 +94,7 @@ class TeacherTest(unittest.TestCase):
             "        print('info depth 0 score mate -0', flush=True)\n"
         )
         with UciTeacher(engine, timeout=1.0) as teacher:
-            result = teacher.score(START_FEN, 8)
+            result = teacher.score(CHECKMATED_FEN, 8)
         self.assertEqual(result.score_cp, -30000)
         self.assertEqual(result.target, -1.0)
         self.assertEqual((result.kind, result.value), ("mate", 0))
@@ -92,7 +104,7 @@ class TeacherTest(unittest.TestCase):
             "        print('info depth 5 score cp 0', flush=True)\n"
         )
         with UciTeacher(engine, timeout=1.0) as teacher:
-            result = teacher.score(START_FEN, 5)
+            result = teacher.score(STALEMATED_FEN, 5)
         self.assertEqual(result.score_cp, 0)
         self.assertEqual(result.target, 0.0)
         self.assertEqual((result.kind, result.value), ("cp", 0))
@@ -120,6 +132,87 @@ class TeacherTest(unittest.TestCase):
         self.assertEqual(result.depth, 3)
         self.assertEqual(result.kind, "cp")
         self.assertEqual(result.value, -50)
+
+    def test_requires_completed_exact_primary_pv_at_requested_depth(self):
+        engine = self.make_engine(
+            "        print('info depth 8 multipv 2 score cp -999 pv a2a4', flush=True)\n"
+            "        print('info depth 8 multipv 1 score cp 20 lowerbound pv e2e4', flush=True)\n"
+            "        print('info depth 7 multipv 1 score cp 30 pv d2d4', flush=True)\n"
+        )
+        with self.assertRaises(TeacherProtocolError):
+            label_position(str(engine), START_FEN, 8)
+
+    def test_uses_latest_exact_primary_score_only_after_bestmove(self):
+        engine = self.make_engine(
+            "        print('info depth 8 multipv 1 score cp 10 pv e2e4', flush=True)\n"
+            "        print('info depth 8 multipv 2 score cp 900 pv d2d4', flush=True)\n"
+            "        print('info depth 8 multipv 1 score cp 20 pv g1f3', flush=True)\n"
+        )
+        with UciTeacher(engine, timeout=1.0) as teacher:
+            result = teacher.score(START_FEN, 8)
+        self.assertEqual(result.score_cp, 20)
+        self.assertEqual(result.depth, 8)
+
+    def test_terminal_draw_can_use_lower_depth_score(self):
+        terminal = STALEMATED_FEN
+        engine = self.make_engine(
+            "        print('info depth 1 multipv 1 score cp 0 pv', flush=True)\n"
+        )
+        with UciTeacher(engine, timeout=1.0) as teacher:
+            result = teacher.score(terminal, 8)
+        self.assertEqual(result.target, 0.0)
+
+    def test_label_manifest_records_effective_search_policy(self):
+        engine = self.make_engine(
+            "        print('info depth 5 multipv 1 score cp 200 pv e2e4', flush=True)\n"
+        )
+        input_path = Path(self.directory.name) / "positions.jsonl"
+        output_path = Path(self.directory.name) / "labels.jsonl"
+        manifest_path = Path(self.directory.name) / "labels.manifest.json"
+        input_path.write_text(json.dumps({"game_id": "g1", "fen": START_FEN}) + "\n")
+        label_positions(input_path, output_path, manifest_path, str(engine), 5, timeout=1.0)
+        config = json.loads(manifest_path.read_text())["label_config"]
+        self.assertEqual(config["threads"], 1)
+        self.assertEqual(config["multipv"], 1)
+        self.assertIn("cache_reset", config)
+        identity = json.loads(manifest_path.read_text())["teacher"]
+        self.assertEqual(identity["effective_options"], {"Hash": 16, "Threads": 1, "MultiPV": 1})
+        self.assertIn("hash", identity["supported_options"])
+
+    def test_label_publication_rejects_input_output_alias(self):
+        engine = self.make_engine("        print('info depth 1 score cp 0', flush=True)\n")
+        input_path = Path(self.directory.name) / "positions.jsonl"
+        manifest_path = Path(self.directory.name) / "manifest.json"
+        original = json.dumps({"fen": START_FEN}) + "\n"
+        input_path.write_text(original)
+        with self.assertRaisesRegex(ValueError, "collides"):
+            label_positions(input_path, input_path, manifest_path, str(engine), 1)
+        self.assertEqual(input_path.read_text(), original)
+
+    def test_label_publication_rolls_back_prior_artifacts_on_replace_failure(self):
+        engine = self.make_engine("        print('info depth 1 score cp 0', flush=True)\n")
+        input_path = Path(self.directory.name) / "positions.jsonl"
+        output_path = Path(self.directory.name) / "labels.jsonl"
+        manifest_path = Path(self.directory.name) / "manifest.json"
+        input_path.write_text(json.dumps({"fen": START_FEN}) + "\n")
+        output_path.write_text("old labels\n")
+        manifest_path.write_text("old manifest\n")
+        import os
+        actual_replace = os.replace
+        failed = False
+
+        def fail_manifest_install(source, destination):
+            nonlocal failed
+            if Path(destination) == manifest_path and Path(source) != manifest_path and not failed:
+                failed = True
+                raise OSError("injected manifest replacement failure")
+            return actual_replace(source, destination)
+
+        with patch("training.artifacts.os.replace", side_effect=fail_manifest_install):
+            with self.assertRaisesRegex(OSError, "injected"):
+                label_positions(input_path, output_path, manifest_path, str(engine), 1)
+        self.assertEqual(output_path.read_text(), "old labels\n")
+        self.assertEqual(manifest_path.read_text(), "old manifest\n")
 
     def test_missing_engine_is_explicit(self):
         with self.assertRaises(TeacherUnavailable):
@@ -167,7 +260,10 @@ class TeacherTest(unittest.TestCase):
         output_path = Path(self.directory.name) / "labels.jsonl"
         manifest_path = Path(self.directory.name) / "labels.manifest.json"
         input_path.write_text(
-            json.dumps({"game_id": "g1", "fen": START_FEN, "ply": 12}) + "\n",
+            json.dumps({
+                "game_id": "g1", "fen": START_FEN, "ply": 12,
+                "zobrist": zobrist_key(chess.Board()), "source": 1, "phase": "opening",
+            }) + "\n",
             encoding="utf-8",
         )
 
@@ -196,6 +292,40 @@ class TeacherTest(unittest.TestCase):
         self.assertEqual(
             manifest["teacher"]["identity"]["name"], "Fake Teacher 1.0"
         )
+        metadata, _ = _validated_record(record, 1, 0.01, manifest)
+        self.assertTrue(metadata["verified_teacher_label"])
+        record["target"] = -abs(record["target"])
+        with self.assertRaisesRegex(ValueError, "target sign"):
+            _validated_record(record, 1, 0.01, manifest)
+
+    def test_labeled_jsonl_handoff_preserves_normalized_targets_and_mate_zero(self):
+        engine = self.make_engine(
+            "        print('info depth 8 multipv 1 score cp 400 pv e2e4', flush=True)\n"
+        )
+        root = Path(self.directory.name)
+        source, labeled, teacher_manifest = (
+            root / "positions.jsonl", root / "labeled.jsonl", root / "labels.manifest.json"
+        )
+        positions = []
+        for game_id, fen in (("cp", START_FEN), ("mate", CHECKMATED_FEN)):
+            board = chess.Board(fen)
+            positions.append({
+                "game_id": game_id, "fen": fen, "ply": 0,
+                "zobrist": zobrist_key(board), "source": 1,
+                "phase": "opening" if game_id == "cp" else "endgame",
+            })
+        source.write_text("".join(json.dumps(value) + "\n" for value in positions))
+        label_positions(source, labeled, teacher_manifest, str(engine), 8,
+                        output_scale=100.0)
+        train, validation, dataset_manifest = (
+            root / "train.nnd", root / "validation.nnd", root / "dataset.manifest.json"
+        )
+        prepare_dataset(labeled, teacher_manifest, train, validation, dataset_manifest,
+                        validation_fraction=0.5)
+        targets = {record.target for path in (train, validation) for record in read_dataset(path)}
+        self.assertIn(-1.0, targets)
+        self.assertTrue(any(abs(value - math.tanh(400.0 / 800.0)) < 1.0e-7
+                            for value in targets))
 
     def test_failed_batch_does_not_publish_partial_artifacts(self):
         engine = self.make_engine(

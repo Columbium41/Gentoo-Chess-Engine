@@ -4,6 +4,39 @@ project(chess_engine VERSION 0.1.0 LANGUAGES CXX)
 
 find_package(Threads REQUIRED)
 
+file(GLOB_RECURSE CHESS_ENGINE_RUNTIME_FILES CONFIGURE_DEPENDS
+    include/book/*.hpp include/chess/*.hpp include/eval/*.hpp
+    include/nnue/*.hpp include/search/*.hpp include/uci/*.hpp
+    src/book/*.cpp src/chess/*.cpp src/eval/*.cpp src/nnue/*.cpp
+    src/search/*.cpp src/uci/*.cpp
+)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    ${CHESS_ENGINE_RUNTIME_FILES})
+set(CHESS_ENGINE_RUNTIME_CONTENTS "")
+foreach(runtime_file IN LISTS CHESS_ENGINE_RUNTIME_FILES)
+    file(SHA256 "${runtime_file}" runtime_file_hash)
+    file(RELATIVE_PATH relative_runtime_file "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${runtime_file}")
+    string(APPEND CHESS_ENGINE_RUNTIME_CONTENTS
+        "${relative_runtime_file}:${runtime_file_hash};")
+endforeach()
+if(MSVC)
+    set(CHESS_ENGINE_WARNING_FLAGS "/W4 /permissive-")
+else()
+    set(CHESS_ENGINE_WARNING_FLAGS "-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion")
+endif()
+string(TOUPPER "${CMAKE_BUILD_TYPE}" CHESS_ENGINE_BUILD_TYPE_UPPER)
+set(CHESS_ENGINE_BUILD_TYPE "${CMAKE_BUILD_TYPE}")
+if(CHESS_ENGINE_BUILD_TYPE STREQUAL "")
+    set(CHESS_ENGINE_BUILD_TYPE "unknown")
+endif()
+string(SHA256 CHESS_ENGINE_BUILD_ID
+    "${CMAKE_CXX_COMPILER_ID}|${CMAKE_CXX_COMPILER_VERSION}|${CMAKE_CXX_COMPILER_TARGET}|${CMAKE_SYSTEM_NAME}|${CMAKE_OSX_ARCHITECTURES}|cxx_std_20|${CMAKE_CXX_FLAGS}|${CMAKE_CXX_FLAGS_${CHESS_ENGINE_BUILD_TYPE_UPPER}}|${CHESS_ENGINE_WARNING_FLAGS}|${CHESS_ENGINE_BUILD_TYPE}|${CHESS_ENGINE_RUNTIME_CONTENTS}")
+set(CHESS_ENGINE_GENERATED_INCLUDE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+file(MAKE_DIRECTORY "${CHESS_ENGINE_GENERATED_INCLUDE}/chess")
+file(WRITE "${CHESS_ENGINE_GENERATED_INCLUDE}/chess/build_info.hpp"
+    "#pragma once\n#include <string_view>\nnamespace chess::build_info {\ninline constexpr std::string_view type = \"${CHESS_ENGINE_BUILD_TYPE}\";\ninline constexpr std::string_view identity = \"${CHESS_ENGINE_BUILD_ID}\";\n}\n")
+
 add_library(chess_core STATIC
     src/book/opening_book.cpp
     src/eval/classical_evaluator.cpp
@@ -22,7 +55,7 @@ add_library(chess_core STATIC
 )
 
 target_compile_features(chess_core PUBLIC cxx_std_20)
-target_include_directories(chess_core PUBLIC include)
+target_include_directories(chess_core PUBLIC include "${CHESS_ENGINE_GENERATED_INCLUDE}")
 target_link_libraries(chess_core PUBLIC Threads::Threads)
 
 if(MSVC)

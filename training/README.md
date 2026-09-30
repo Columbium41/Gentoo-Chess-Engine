@@ -9,6 +9,242 @@ training/.venv/bin/python -m pip install --upgrade pip
 training/.venv/bin/python -m pip install 'torch>=2.0' 'numpy>=1.24' 'python-chess>=1.999'
 ```
 
+## Current implementation and strength status
+
+The CPU NNUE implementation, teacher/data boundary, deterministic trainer,
+exporter, actual-checkpoint parity gate, diagnostics, benchmark, and match gate
+are implemented. The runtime is scalar C++20, single-threaded, and uses the
+versioned v1 int16 payload. Classical evaluation is still the engine default;
+every unpromoted network remains experimental. Implementation completion and
+test passes do not imply that a candidate passed the unchanged strength gate.
+
+Teacher scores use the side-to-move perspective and normalize as
+`2 / (1 + exp(-score_cp / 400)) - 1`. The dataset target scale is `0.01`; the
+runtime `output_scale` is its inverse, `100`. The target scale is contract
+metadata, not an extra multiplier on each normalized label. NNUE scores are
+reported as `integer_runtime_score` with no UCI-centipawn conversion; only the
+classical evaluator uses `classical_centipawns`.
+
+Candidate selection was frozen before matches: `balanced-v2.pt`, epoch 1,
+checkpoint SHA-256
+`558d5ff59049e9d190462a458471183812af6c6266eed4a20598833500d1373d`, with
+exported network SHA-256
+`b9fb1eece88ae8189d32e97b150ea4da2ddb36e4e59434f3cdf5d7559cd95fa2`.
+The recorded controlled comparison covers the original master, a separately
+corrected master revision, and the untouched challenge holdout:
+
+| Candidate | Original master MSE / sign | Corrected master MSE / sign | Untouched challenge MSE / sign |
+| --- | ---: | ---: | ---: |
+| Fixed baseline | 0.05873870 / 62.3787% | 0.05904093 / 62.3916% | 0.29332934 / 54.5174% |
+| Balanced-v2 | 0.05887454 / 63.3791% | 0.05917903 / 63.3920% | 0.29481602 / 53.1294% |
+| Corrected-v2 | 0.05848980 / 62.2198% | 0.05879088 / 62.2327% | 0.29383984 / 54.2090% |
+
+Balanced-v2 slightly regresses original-master MSE despite its overall sign
+gain. On the 915 original-master positions with a material difference of at
+least four pawns, sign accuracy rises from 53.88% to 55.19%. On the 1,527
+equivalent untouched-challenge positions, it rises from 44.270% to 49.967%;
+the overall challenge MSE and sign results regress. The
+corrected-v2 checkpoint was trained from the separate mate-zero label
+revision, so its corrected-master result is not a same-target comparison
+against the original baseline. Shuffle-only and lower-learning-rate runs both
+regressed on the original master holdout. The full machine-readable results
+are in the ignored `networks/nnue-improvements-20260929/controlled-comparison.json`.
+The fixed original training-only probe measured dense layer 1 strictly inside
+its activation range on 5.18% of baseline values and 64.60% of lower-rate
+values. That lower-rate run regressed validation quality, so this does not
+establish saturation as the cause of weak material response. The selected
+checkpoint's 8.30% measurement came from a different Zobrist-selected 128-row
+training probe and is not a controlled baseline comparison. A separate frozen
+capture diagnostic found 5,121 available true capture paths; it sampled 256
+(72 one-ply, 184 two-ply), of which 241 had nonzero net-material change.
+Direction alignment on those 241 was 44.813% for baseline, 53.112% for
+balanced-v2, and 39.004% for lower-rate. These untuned diagnostics are not
+teacher utility or strength results.
+
+The current CPU profile v3 measured a bounded 2,048-position workload at
+15,212.89 versus 547.82 samples/second for EmbeddingBag and the legacy path
+(27.77× minibatch throughput). A separate no-grad evaluation workload took
+0.0437055 s with the legacy path and 0.01729146 s with EmbeddingBag; feature
+extraction took 0.20173275 s and 0.21218888 s, respectively. Summing feature
+extraction and evaluation gives 0.24543825 s versus 0.22948034 s, about 1.07×
+end-to-end faster for EmbeddingBag on this bounded workload. Prediction,
+gradient, first/final parameter, evaluation-output, and export checks stayed within stated
+tolerances; all 5,245,361 exported int16 slots matched. These are bounded
+training/evaluation profile results, not engine search throughput. The earlier
+profile-v2 report is explicitly invalidated because its legacy evaluation
+worker used EmbeddingBag; the invalidation and replacement are recorded in
+`networks/nnue-improvements-20260929/evidence-invalidations.json` and
+`current-cpu-profile-v3.json`.
+
+The frozen checkpoint's refreshed `selected-parity-v2.json` report now passes
+required 64/16 coverage, quantization/float/integer tolerances of 1/1/2
+runtime units, and the recorded continuation checks. The earlier parity report
+remains invalidated after the parity source closure changed. The refreshed
+Release benchmark completes without blockers but solves only 3 of 4 fixed
+tactical positions; the aspiration-window position expects `f3g5` and returns
+`d3f5`. The selected run measured 618,170.842 evaluations/second and 1.256×
+full refresh; baseline measured 612,866.852 evaluations/second and 1.258×.
+This is performance evidence only, not tactical acceptance.
+
+Two diagnostic attempts are retained as failed evidence: the first failed
+because python-chess manages `MultiPV`; the second completed cases but rejected
+four hand-written acceptable-move sets at the Stockfish 20-cp threshold. A
+separate Stockfish-verified suite is available at
+`tools/nnue_loss_regressions_v1.epd`: it combines the 12-position v2 diagnostic
+set with two historical queen-loss positions. Teacher searches and legal
+replays are recorded in matching JSON provenance files. Run it to a new report
+path so the failed reports remain available. The selected-candidate v3 run
+completed all 14 positions with zero blocking errors; NNUE and classical each
+matched 9/14 acceptable-move sets, and Stockfish's primary move matched 10/14.
+All 14 declared child-ranking references passed independent 20-cp verification,
+and live-process NNUE/classical activation checks passed. In four cases,
+Stockfish's selective root search differed from the independent root-child
+depth-3 ranking; reports retain both without tuning. Diagnostic v4 passed
+without blockers, but review found nested `source_pgn` paths needed complete
+alias/hash protection. That fix is in place, and `selected-diagnostics-v5.json`
+now passes with no blocking errors and verified source-PGN hash. The full
+post-guard Python suite passed 233/233 tests in 105.227 seconds with zero skips;
+focused tests passed 28/28 and compilation succeeded. Captured output is
+`networks/nnue-improvements-20260929/final-python-tests-v2.stderr`. The
+four-stage gate
+completed and rejected the candidate: both short slots scored
+0/4, both long slots scored 0 wins, 1 draw, 19 losses (raw score 0.025), and
+the candidate missed the hanging-rook probe against both reference slots.
+All stages had zero crashes, illegal moves, or time forfeits. Champion and
+classical slots use the same binary, configuration, and schedule, so there are
+two unique evidence groups plus two repeated groups, not 40 independent games.
+Each long slot used 10 opening pairs, 6 unique clusters, and 4 repeated pairs.
+No candidate is promoted. See the
+[implementation and traceability report](../docs/nnue-improvements-sep-29-implementation.md)
+for the complete task trace. The [final campaign report](../networks/nnue-improvements-20260929/report.md)
+contains the evidence summary and decision. The raw gate report is
+`networks/nnue-improvements-20260929/selected.gate.json` and
+`networks/nnue-improvements-20260929/selected.gate-statistics-v2.json`.
+
+Fresh self-play C/D shards were reproduced byte-for-byte across 18 records,
+with two distinct opening clusters and trajectories. Both games replayed
+legally for 13 plies, and every recorded FEN, Zobrist key, and absolute PGN ply
+matched; the running NNUE evaluator was confirmed in both processes. Strict
+handoff accepted all 18 verified teacher labels and produced disjoint 9/9
+split proofs. See the [self-play reproducibility report](../networks/nnue-improvements-20260929/selfplay-reproducibility.json).
+
+## Reproducible preparation-to-gate workflow
+
+The commands below assume the master labeled JSONL, its provenance manifest,
+and the unchanged source split are present under `data/nnue-generalization/`.
+The preparation command writes a separate balanced training set and preserves
+the fixed validation file. It caps only the dominant equal-material positive
+and negative training buckets at 12,000; the 23,290 validation records and
+their original holdout identity remain unchanged.
+
+```sh
+training/.venv/bin/python -m training.nnue.prepare_experiment balance-dataset \
+  data/nnue-generalization/combined.labeled.jsonl \
+  data/nnue-generalization/combined.labeled.manifest.json \
+  data/nnue-generalization/train.nnd \
+  data/nnue-generalization/validation.nnd \
+  data/nnue-improvements-20260929/prepared-balanced-v2 \
+  --cap 12000 --seed 53 \
+  --reference-manifest data/nnue-generalization/dataset.manifest.json
+```
+
+Train the supported 64/16 model with the declared seed, weight-2 decisive
+examples, fixed order, three-epoch maximum, and early stopping. The requested
+checkpoint path holds the best validation-MSE epoch; `.latest.pt` is the
+resumable latest state, and `.metrics.json` binds the selected checkpoint and
+validation identity.
+
+```sh
+training/.venv/bin/python -m training.nnue.train \
+  data/nnue-improvements-20260929/prepared-balanced-v2/train.nnd \
+  data/nnue-improvements-20260929/prepared-balanced-v2/validation.nnd \
+  data/nnue-improvements-20260929/prepared-balanced-v2/dataset.manifest.json \
+  checkpoints/nnue-improvements-20260929/balanced-v2.pt \
+  --epochs 3 --patience 2 --batch-size 256 --learning-rate 0.001 \
+  --seed 53 --accumulator-size 64 --hidden-size 16 \
+  --selection-metric mse --ordering fixed \
+  --decisive-threshold 0.25 --decisive-weight 2
+```
+
+Export with output scale 100, the inverse of the dataset target scale 0.01.
+Quantization scales are separate parameters; the values below match the
+current v1 selected payload.
+
+```sh
+training/.venv/bin/python -m training.nnue.export \
+  checkpoints/nnue-improvements-20260929/balanced-v2.pt \
+  networks/nnue-improvements-20260929/selected.nnue \
+  networks/nnue-improvements-20260929/selected.manifest.json \
+  --transformer-scale 0.0001 --dense-scale 0.0001 --output-scale 100
+```
+
+Build the optimized engine and both C++ parity helpers from the same
+configuration. Parity binds the actual checkpoint, exported candidate,
+manifest, helper binaries, engine identity, and held-out challenge ancestry.
+Required tolerances are 1 runtime unit for quantization and C++ float output,
+and 2 units for the rounded C++ integer output.
+
+```sh
+cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release
+cmake --build build-release --parallel
+ctest --test-dir build-release --output-on-failure
+
+training/.venv/bin/python -m training.nnue.parity \
+  checkpoints/nnue-improvements-20260929/balanced-v2.pt \
+  networks/nnue-improvements-20260929/selected.nnue \
+  networks/nnue-improvements-20260929/selected.manifest.json \
+  build-release/nnue_export_integration_test \
+  build-release/nnue_transition_test \
+  networks/nnue-improvements-20260929/selected-parity-v2.json \
+  --heldout-labels data/nnue-continuations/challenge-descendants.labeled.jsonl \
+  --engine build-release/chess_engine
+```
+
+Run the expanded versioned diagnostic suite against bundled Stockfish 19, then
+the optimized benchmark. Both confirm evaluator activation in the running
+process. The benchmark exits nonzero for blockers, incomplete searches,
+illegal moves, or a wrong expected tactical move; its historical failure
+index is under `networks/nnue-improvements-20260929/`.
+
+```sh
+training/.venv/bin/python -m training.nnue.diagnostics \
+  --candidate networks/nnue-improvements-20260929/selected.nnue \
+  --manifest networks/nnue-improvements-20260929/selected.manifest.json \
+  --classical-engine build-release/chess_engine \
+  --teacher-engine data/tools/stockfish/stockfish-macos-universal \
+  --positions tools/nnue_loss_regressions_v1.epd \
+  --output networks/nnue-improvements-20260929/selected-diagnostics-v5.json
+
+NNUE_TRANSITION_TEST=build-release/nnue_transition_test \
+tools/nnue_bench.sh build-release/chess_engine \
+  networks/nnue-improvements-20260929/selected.nnue \
+  tools/opening_positions.epd \
+  networks/nnue-improvements-20260929/selected-release-bench-v2.tsv
+```
+
+Finally, run the unchanged four-stage gate. Its defaults are 4 short games
+per opponent at depth 3 and 20 long games per opponent at 500 ms per move,
+seed 0, with a 512-ply cap. Each long-match score must reach at least 50%;
+the gate also rejects missed required diagnostics, illegal moves, crashes, and
+time forfeits. When no distinct champion network is supplied,
+the champion-engine and classical-engine slots use the same classical engine;
+the report identifies repeated evidence slots instead of treating them as
+independent results.
+
+```sh
+training/.venv/bin/python -m training.strength_gate \
+  --engine build-release/chess_engine \
+  --candidate networks/nnue-improvements-20260929/selected.nnue \
+  --candidate-manifest networks/nnue-improvements-20260929/selected.manifest.json \
+  --validation checkpoints/nnue-improvements-20260929/balanced-v2.metrics.json \
+  --parity networks/nnue-improvements-20260929/selected-parity-v2.json \
+  --integration-binary build-release/nnue_export_integration_test \
+  --transition-binary build-release/nnue_transition_test \
+  --short-games 4 --long-games 20 --short-depth 3 \
+  --long-move-time-ms 500 --seed 0 --max-plies 512 \
+  --output networks/nnue-improvements-20260929/selected-gate-v2.json
+```
+
 Build the C++ integration executable before running the real-model parity
 acceptance:
 
@@ -112,7 +348,7 @@ write its provenance beside it:
 mkdir -p networks
 training/.venv/bin/python -m training.nnue.export \
   checkpoints/run/checkpoint.pt networks/run.nnue networks/run.manifest.json \
-  --transformer-scale 0.001 --dense-scale 0.001 --output-scale 100
+  --transformer-scale 0.0001 --dense-scale 0.0001 --output-scale 100
 ```
 
 The manifest records the checkpoint and network SHA-256 hashes, the training
@@ -124,34 +360,18 @@ the sidecar and records both hashes and paths in the result JSON.
 
 ## Strength gate
 
-Save the JSON report printed by `training.nnue.train` as validation metrics,
-then compare a candidate with the current champion and classical evaluator:
+The gate requires the selected-checkpoint metrics sidecar, current actual
+parity report, candidate manifest, and both C++ helper binaries. Do not pass a
+training stdout report in place of the checkpoint-bound `.metrics.json`, and
+do not reuse parity from an earlier checkpoint or Release identity. The full
+current command and its match defaults are in the [reproducible workflow
+above](#reproducible-preparation-to-gate-workflow).
 
-```sh
-training/.venv/bin/python -m training.strength_gate \
-  --engine build/chess_engine \
-  --candidate networks/run.nnue \
-  --champion networks/champion.nnue \
-  --validation checkpoints/run/metrics.json \
-  --seed 42 --output networks/run.gate.json \
-  --champion-record networks/champion.json
-```
-
-Omit `--champion` when the current champion is classical. The gate searches
-`tools/match_positions.epd` with all three evaluators and records their best
-moves and scores. It then runs short depth-limited matches and longer timed
-matches against each opponent using the fixed opening file. Each match samples
-openings from the recorded seed and plays every selected
-position once with each color, so game counts must be even. The report stores
-engine and network hashes, UCI identities, time controls, seeds, validation
-metrics, position results, match JSON and PGN paths, and rejection reasons.
-The strength-gate EPD uses immediate mates and hanging-piece captures checked
-with Stockfish 19 and the classical engine. The separate
-`tests/search/tactical_positions.epd` keeps exact classical-search regression
-positions, including positions with several reasonable moves.
-The exit status is zero only for a promotion decision. The optional champion
-record is written only after a passing report has been saved. A candidate is
-rejected for a failed probe, an illegal move, crash, time forfeit, a missed
-tactical move solved by either reference evaluator, or a score below 50% in
-either longer match. The long match uses 500 ms per move by default and a
-30 second hard per-move wall timeout; tune these with the CLI options.
+The gate runs fixed probes, then four match slots: short and long against the
+champion and against classical. Defaults are 4 short games at depth 3 and 20
+long games at 500 ms per move, with seed 0 and a 512-ply cap. Each long slot
+must score at least 50%. Crashes, illegal moves, time forfeits, missed required
+tactics, failed parity/activation, or sub-threshold long results reject the
+candidate. If champion and classical use the same executable/configuration,
+the report identifies duplicate slots as repeated evidence. Exit status zero
+means promotion; implementation or parity completion alone does not.

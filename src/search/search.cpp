@@ -246,6 +246,9 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
     if (chess::is_threefold_repetition(position)) {
         return 0;
     }
+    if (eval::is_insufficient_material(position)) {
+        return 0;
+    }
 
     const auto side = position.side_to_move();
     const bool in_check = position.in_check(side);
@@ -420,6 +423,9 @@ Score quiescence(chess::Position& position, Score alpha, Score beta, int ply,
         return 0;
     }
     if (chess::is_threefold_repetition(position)) {
+        return 0;
+    }
+    if (eval::is_insufficient_material(position)) {
         return 0;
     }
 
@@ -743,7 +749,12 @@ void SearchStorage::set_position(const chess::Position& position) {
 }
 
 void SearchStorage::set_evaluator(const eval::Evaluator* evaluator) noexcept {
+    const auto generation = evaluator == nullptr ? 0U : evaluator->generation();
+    if (evaluator_ != evaluator || evaluator_generation_ != generation) {
+        transposition_table_.clear();
+    }
     evaluator_ = evaluator;
+    evaluator_generation_ = generation;
 }
 
 void SearchStorage::resize_transposition_table(std::size_t megabytes) {
@@ -769,6 +780,13 @@ SearchResult search(chess::Position position, const SearchLimits& limits) {
 }
 
 void search(SearchStorage& storage, const SearchLimits& limits) {
+    const auto generation = storage.evaluator_ == nullptr
+                                ? 0U
+                                : storage.evaluator_->generation();
+    if (storage.evaluator_generation_ != generation) {
+        storage.transposition_table_.clear();
+        storage.evaluator_generation_ = generation;
+    }
     storage.transposition_table_.new_search();
     run_search(storage.position_, limits, storage.result_,
                &storage.transposition_table_, storage.evaluator_,

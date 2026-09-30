@@ -126,7 +126,7 @@ PawnMasks make_pawn_masks() {
 
 const PawnMasks pawn_masks = make_pawn_masks();
 
-bool is_insufficient_material(const chess::Position& position) {
+bool is_insufficient_material_impl(const chess::Position& position) {
     const auto occupied_major =
         position.pieces(chess::Color::White, chess::PieceType::Pawn) |
         position.pieces(chess::Color::Black, chess::PieceType::Pawn) |
@@ -398,7 +398,7 @@ Score king_safety_for(const chess::Position& position, chess::Color color) {
 }
 
 Score white_perspective_score(const chess::Position& position) {
-    if (is_insufficient_material(position)) {
+    if (is_insufficient_material_impl(position)) {
         return 0;
     }
 
@@ -420,13 +420,27 @@ Score white_perspective_score(const chess::Position& position) {
 
 }  // namespace
 
+bool is_insufficient_material(const chess::Position& position) {
+    return is_insufficient_material_impl(position);
+}
+
+std::optional<Score> terminal_evaluation(const chess::Position& position) {
+    if (const auto terminal = terminal_score(position)) {
+        return terminal;
+    }
+    if (is_insufficient_material(position)) {
+        return 0;
+    }
+    return std::nullopt;
+}
+
 Score evaluate_classical_fast(const chess::Position& position) {
     const auto score = white_perspective_score(position);
     return position.side_to_move() == chess::Color::White ? score : -score;
 }
 
 Score evaluate_classical(const chess::Position& position) {
-    if (const auto terminal = terminal_score(position)) {
+    if (const auto terminal = terminal_evaluation(position)) {
         return *terminal;
     }
 

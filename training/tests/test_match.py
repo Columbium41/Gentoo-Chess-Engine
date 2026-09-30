@@ -7,7 +7,7 @@ import types
 import unittest
 from pathlib import Path
 
-from training.nnue.format import FEATURE_COUNT, encode_weight_file
+from training.nnue.format import FEATURE_COUNT
 
 ROOT = Path(__file__).parents[2]
 spec = importlib.util.spec_from_file_location("match", ROOT / "training/match.py")
@@ -21,8 +21,14 @@ class MatchHelpersTest(unittest.TestCase):
             "--engine-a", "a", "--engine-b", "b", "--engine-a-nnue-file", "candidate.nnue",
         ])
         chess, engine, pgn = fake_runtime(["e2e4"])
-        result = match.run_game(chess, engine, pgn, Path("a"), Path("b"),
-                                1, False, args)
+        old_activation = match._activation
+        match._activation = lambda _engine, network, _timeout: {"status": "confirmed" if network else "legacy/unconfirmed-classical",
+                                                      "evaluator": "nnue" if network else "classical"}
+        try:
+            result = match.run_game(chess, engine, pgn, Path("a"), Path("b"),
+                                    1, False, args)
+        finally:
+            match._activation = old_activation
         self.assertFalse(result["crash"])
         self.assertEqual(engine.configured, [
             {"NNUEFile": str(Path("candidate.nnue").resolve())},
@@ -43,8 +49,33 @@ class MatchHelpersTest(unittest.TestCase):
         self.assertGreater(match.score_to_elo(1, 100), 0)
         self.assertTrue(all(map(lambda x: abs(x) < float("inf"), match.elo_interval(1, 2))))
 
+    def test_paired_elo_uses_continuous_add_half_for_fractional_and_zero_scores(self):
+        convert = match.paired_score_to_elo
+        lower, point, upper = convert(0.0, 2), convert(0.25, 2), convert(0.9603, 2)
+        self.assertAlmostEqual(lower, -279.588, places=2)
+        self.assertLess(lower, point)
+        self.assertLess(point, upper)
+        self.assertAlmostEqual(convert(0.5, 2), 0.0)
+        self.assertLess(convert(0.2, 2), convert(0.3, 2))
+
+    def test_paired_elo_rejects_invalid_score_or_cluster_count(self):
+        with self.assertRaises(ValueError):
+            match.paired_score_to_elo(-0.01, 2)
+        with self.assertRaises(ValueError):
+            match.paired_score_to_elo(0.5, 0)
+
     def test_openings_ignore_comments_and_validate_in_order(self):
-        fake = types.SimpleNamespace(Board=lambda fen: None)
+        class Board:
+            def __init__(self, fen):
+                self._fen = fen
+
+            def is_valid(self):
+                return True
+
+            def fen(self):
+                return self._fen
+
+        fake = types.SimpleNamespace(Board=Board)
         old = sys.modules.get("chess")
         sys.modules["chess"] = fake
         try:
@@ -58,6 +89,22 @@ class MatchHelpersTest(unittest.TestCase):
             else:
                 sys.modules["chess"] = old
 
+    def test_openings_are_canonicalized_and_invalid_positions_rejected(self):
+        import chess
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "openings.epd"
+            start = chess.STARTING_FEN
+            path.write_text(f"{start.replace(' ', '  ')}; id spaced;\n"
+                            f"{start.rsplit(' ', 2)[0]}; id abbreviated;\n",
+                            encoding="utf-8")
+            self.assertEqual(match.load_opening_fens(path), [start, start])
+
+            path.write_text("8/8/8/8/8/8/8/4K3 w - - 0 1; id missing-king;\n",
+                            encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "invalid position on line 1"):
+                match.load_opening_fens(path)
+
     def test_seeded_openings_are_reproducible(self):
         self.assertEqual(match.select_openings(["a", "b", "c"], 20, 7),
                          match.select_openings(["a", "b", "c"], 20, 7))
@@ -70,6 +117,66 @@ class MatchHelpersTest(unittest.TestCase):
             self.assertNotEqual(first[1], second[1])
         with self.assertRaisesRegex(ValueError, "even"):
             match.select_paired_schedule(["a"], 3, 7)
+
+    def test_paired_schedule_cycles_pool_before_repeating_an_opening(self):
+        schedule = match.select_paired_schedule(["a", "b", "c"], 10, 7)
+        pairs = [schedule[index][0] for index in range(0, len(schedule), 2)]
+        self.assertEqual(len(set(pairs[:3])), 3)
+        self.assertEqual(len(set(pairs[3:])), 2)
+        self.assertEqual(pairs, [item[0] for item in
+                                 match.select_paired_schedule(["a", "b", "c"], 10, 7)[::2]])
+
+    def test_paired_uncertainty_uses_opening_clusters_not_games(self):
+        import chess
+
+        openings = [
+            chess.Board("7k/8/8/8/8/8/8/KR6 w - - 0 1").fen(),
+            chess.Board("7k/8/8/8/8/8/8/K1R5 w - - 0 1").fen(),
+            chess.Board("7k/8/8/8/8/8/8/K2R4 w - - 0 1").fen(),
+            chess.Board("7k/8/8/8/8/8/8/K3R3 w - - 0 1").fen(),
+        ]
+        games = []
+        for index in range(10):
+            opening = openings[index % 4]
+            games.extend([
+                {"OpeningFEN": opening, "white": "engine-a", "result": "0-1"},
+                {"OpeningFEN": opening, "white": "engine-b", "result": "1-0"},
+            ])
+        stats = match.paired_opening_statistics(games)
+        self.assertEqual(stats["pair_count"], 10)
+        self.assertEqual(stats["unique_opening_pairs"], 4)
+        self.assertEqual(stats["repeated_opening_pairs"], 6)
+        self.assertEqual(stats["independent_cluster_count"], 4)
+        self.assertEqual(stats["opening_cluster_candidate_score"], 0.0)
+        self.assertEqual(stats["cluster_score_95_interval"][0], 0.0)
+        self.assertGreater(stats["cluster_score_95_interval"][1], 0.0)
+
+    def test_paired_uncertainty_groups_canonically_equivalent_fens(self):
+        import chess
+
+        fen = chess.STARTING_FEN
+        abbreviated = fen.rsplit(" ", 2)[0]
+        games = [
+            {"OpeningFEN": fen, "white": "engine-a", "result": "1-0"},
+            {"OpeningFEN": fen, "white": "engine-b", "result": "0-1"},
+            {"OpeningFEN": abbreviated, "white": "engine-a", "result": "1-0"},
+            {"OpeningFEN": abbreviated, "white": "engine-b", "result": "0-1"},
+        ]
+        stats = match.paired_opening_statistics(games)
+        self.assertEqual(stats["pair_count"], 2)
+        self.assertEqual(stats["unique_opening_pairs"], 1)
+        self.assertEqual(stats["repeated_opening_pairs"], 1)
+        self.assertEqual(stats["independent_cluster_count"], 1)
+
+    def test_paired_statistics_reject_nonpaired_games(self):
+        import chess
+
+        with self.assertRaisesRegex(ValueError, "share an opening"):
+            match.paired_opening_statistics([
+                {"OpeningFEN": chess.STARTING_FEN, "white": "engine-a", "result": "1-0"},
+                {"OpeningFEN": chess.Board("7k/8/8/8/8/8/8/KR6 w - - 0 1").fen(),
+                 "white": "engine-b", "result": "0-1"},
+            ])
 
     def test_seeded_openings_and_colors_are_deterministic_and_independent(self):
         colors = match.select_color_assignments(20, 7)
@@ -105,27 +212,6 @@ class MatchHelpersTest(unittest.TestCase):
         self.assertEqual((args.games, args.depth, args.own_book, args.book_file), (2, 3, "true", Path("x")))
 
     def test_run_match_configures_and_records_verified_nnue_candidate(self):
-        values = {
-            "white_bias": [0.0],
-            "black_bias": [0.0],
-            "white_transformer": [0.0] * FEATURE_COUNT,
-            "black_transformer": [0.0] * FEATURE_COUNT,
-            "linear1": [0.0, 0.0],
-            "linear1_bias": [0.0],
-            "linear2": [0.0],
-            "linear2_bias": [0.0],
-            "output": [0.0],
-            "output_bias": 0.0,
-        }
-        binary, header = encode_weight_file(
-            values,
-            feature_count=FEATURE_COUNT,
-            accumulator_size=1,
-            hidden_size=1,
-            transformer_scale=0.25,
-            dense_scale=0.25,
-            output_scale=100.0,
-        )
         old = match.load_dependencies
         runtime = fake_runtime(["e2e4"], outcomes_after=1)
         old_chess = sys.modules.get("chess")
@@ -137,53 +223,44 @@ class MatchHelpersTest(unittest.TestCase):
                 engine = root / "engine"
                 engine.write_text("engine", encoding="utf-8")
                 network = root / "candidate.nnue"
-                network.write_bytes(binary)
+                checkpoint = root / "selected.pt"
+                dataset_manifest = root / "dataset.manifest.json"
                 manifest = root / "candidate.manifest.json"
-                training_config = {"seed": 0, "epochs": 1}
-                manifest_payload = {
-                    "manifest_version": 1,
-                    "kind": "nnue-candidate",
-                    "format": {
-                        "magic": "CHNNUE01",
-                        "version": header.version,
-                        "header_size": header.header_size,
-                    },
-                    "feature_layout_id": header.feature_layout_id,
-                    "architecture": {
-                        "feature_count": header.feature_count,
-                        "accumulator_size": header.accumulator_size,
-                        "hidden_size": header.hidden_size,
-                    },
-                    "quantization_scales": {
-                        "transformer": header.transformer_scale,
-                        "dense": header.dense_scale,
-                    },
-                    "output_scale": header.output_scale,
-                    "score_contract": {
-                        "model_output_units": "normalized_evaluator_units",
-                        "perspective": "side_to_move",
-                        "output_scale": header.output_scale,
-                    },
-                    "checkpoint": {"sha256": "b" * 64},
-                    "training": {
-                        "config": training_config,
-                        "config_sha256": hashlib.sha256(
-                            json.dumps(
-                                training_config,
-                                sort_keys=True,
-                                separators=(",", ":"),
-                            ).encode("utf-8")
-                        ).hexdigest(),
-                        "dataset_manifest_sha256": "a" * 64,
-                    },
-                    "network": {
-                        "path": str(network),
-                        "sha256": hashlib.sha256(binary).hexdigest(),
-                        "payload_crc32": header.payload_crc32,
-                        "payload_size": header.payload_size,
-                    },
+                training_config = {"seed": 0, "epochs": 1, "feature_count": FEATURE_COUNT,
+                                   "accumulator_size": 1, "hidden_size": 1}
+                dataset_manifest.write_text(json.dumps({"score_contract": {"target_scale": 0.01}}), encoding="utf-8")
+                dataset_hash = hashlib.sha256(dataset_manifest.read_bytes()).hexdigest()
+                config_hash = hashlib.sha256(json.dumps(training_config, sort_keys=True,
+                                                          separators=(",", ":")).encode()).hexdigest()
+                evaluation_config = {"metric_version": 2}
+                validation_identity = {
+                    "config_sha256": config_hash,
+                    "validation_dataset_sha256": "a" * 64,
+                    "count": 1,
+                    "metric_version": 2,
+                    "evaluation_config": evaluation_config,
+                    "evaluation_config_sha256": hashlib.sha256(json.dumps(
+                        evaluation_config, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
+                    "epoch": 1,
                 }
-                manifest.write_text(json.dumps(manifest_payload), encoding="utf-8")
+                selection = {"epoch": 1, "criterion": "mse",
+                             "history": [{"epoch": 1, "validation": {"count": 1}}]}
+                import torch
+                from training.nnue.export import export_checkpoint
+                from training.nnue.model import NnueModel
+                model = NnueModel(FEATURE_COUNT, 1, 1)
+                torch.save({"epoch": 1, "config": training_config,
+                            "dataset_manifest_sha256": dataset_hash,
+                            "model_state_dict": model.state_dict(),
+                            "metadata": {"dataset_manifest": str(dataset_manifest),
+                                         "dataset_manifest_sha256": dataset_hash,
+                                         "dataset_target_scale": 0.01,
+                                         "training_config": training_config,
+                                         "validation_identity": validation_identity,
+                                         "selection": selection}}, checkpoint)
+                export_checkpoint(checkpoint, network, manifest,
+                                  transformer_scale=0.25, dense_scale=0.25,
+                                  output_scale=100.0)
                 output = root / "match.json"
                 pgn = root / "match.pgn"
                 args = match.build_parser().parse_args([
@@ -192,7 +269,15 @@ class MatchHelpersTest(unittest.TestCase):
                     "--nnue-file", str(network), "--nnue-manifest", str(manifest),
                     "--output", str(output), "--pgn", str(pgn),
                 ])
-                match.run_match(args)
+                old_activation = match._activation
+                match._activation = lambda _engine, network, _timeout: {"status": "confirmed",
+                                                              "evaluator": "nnue" if network else "classical",
+                                                              "network_path": str(network.resolve()) if network else None,
+                                                              "network_sha256": hashlib.sha256(network.read_bytes()).hexdigest() if network else None}
+                try:
+                    match.run_match(args)
+                finally:
+                    match._activation = old_activation
 
                 payload = json.loads(output.read_text(encoding="utf-8"))
                 evaluator = payload["config"]["evaluator"]
@@ -230,7 +315,7 @@ class MatchHelpersTest(unittest.TestCase):
         self.assertIn('[FEN "custom-fen"]', result["pgn"])
         self.assertIn('[OpeningFEN "custom-fen"]', result["pgn"])
         self.assertEqual(result["OpeningFEN"], "custom-fen")
-        self.assertEqual(chess.boards[0].fen, "custom-fen")
+        self.assertEqual(chess.boards[0]._fen, "custom-fen")
 
     def test_run_game_rejects_illegal_move_and_records_termination(self):
         chess, engine, pgn = fake_runtime(["illegal"])
@@ -288,7 +373,7 @@ class MatchHelpersTest(unittest.TestCase):
                 opening.write("not-a-fen\n")
                 opening.flush()
                 args = match.build_parser().parse_args(["--engine-a", __file__, "--engine-b", __file__, "--openings", opening.name])
-                with self.assertRaisesRegex(SystemExit, r"cannot read openings: .*invalid FEN on line 1"):
+                with self.assertRaisesRegex(SystemExit, r"cannot read openings: .*invalid position on line 1"):
                     match.run_match(args)
         finally:
             match.load_dependencies = old
@@ -326,11 +411,18 @@ class MatchHelpersTest(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as directory:
                 opening = Path(directory) / "openings.epd"
-                opening.write_text("fen-a; id a;\nfen-b; id b;\n", encoding="utf-8")
+                opening.write_text("startpos; id a;\nstartpos; id b;\n", encoding="utf-8")
                 output, pgn = Path(directory) / "result.json", Path(directory) / "result.pgn"
                 args = match.build_parser().parse_args(["--engine-a", __file__, "--engine-b", __file__, "--games", "2", "--seed", "7", "--openings", str(opening), "--paired-openings", "--output", str(output), "--pgn", str(pgn), "--own-book", "true", "--book-file", "book", "--opponent-elo", "1500"])
                 match.run_match(args)
                 payload = json.loads(output.read_text(encoding="utf-8"))
+                self.assertEqual(payload["run_record"]["tool"], "training.match")
+                self.assertEqual(payload["run_record"]["invocation"]["source"], "reconstructed")
+                self.assertIn("seed", payload["run_record"]["config"])
+                self.assertIn(str((ROOT / "training/match.py").resolve()),
+                              payload["run_record"]["code"])
+                self.assertEqual(payload["run_record"]["inputs"]["openings"]["sha256"],
+                                 hashlib.sha256(opening.read_bytes()).hexdigest())
                 self.assertEqual(payload["config"]["engine_a"], __file__)
                 self.assertEqual(payload["config"]["engine_b"], __file__)
                 self.assertEqual(payload["config"]["depth"], 3)
@@ -340,7 +432,7 @@ class MatchHelpersTest(unittest.TestCase):
                 self.assertEqual(payload["config"]["own_book"], "true")
                 self.assertEqual(payload["config"]["book_file"], "book")
                 self.assertEqual(payload["config"]["evaluator"]["name"], "classical")
-                self.assertEqual(payload["config"]["evaluator"]["nnue"], "unimplemented")
+                self.assertEqual(payload["config"]["evaluator"], {"name": "classical"})
                 self.assertEqual(payload["config"]["resource_limits"]["depth"], 3)
                 self.assertIn("hardware", payload["config"])
                 self.assertEqual(payload["config"]["engine_a_identity"]["name"], "chess-engine")
@@ -352,8 +444,13 @@ class MatchHelpersTest(unittest.TestCase):
                 self.assertEqual(payload["summary"]["results"], ["1/2-1/2", "1/2-1/2"])
                 self.assertEqual(payload["summary"]["crashes"], 0)
                 self.assertEqual(payload["summary"]["time_forfeits"], 0)
-                for key in ("raw_score", "corrected_score", "relative_elo", "relative_elo_interval", "absolute_elo_estimate"):
+                for key in ("raw_score", "corrected_score", "relative_elo", "relative_elo_interval", "externally_calibrated_elo_estimate"):
                     self.assertIn(key, payload["summary"])
+                self.assertEqual(payload["summary"]["paired_opening_uncertainty"]["pair_count"], 1)
+                self.assertEqual(payload["summary"]["paired_opening_uncertainty"]["unique_opening_pairs"], 1)
+                self.assertEqual(payload["summary"]["relative_elo_interval_basis"], "unique_opening_cluster_95_interval_add_half")
+                self.assertEqual(payload["schedule"]["repeated_opening_pairs"], 0)
+                self.assertEqual(payload["schedule"]["trajectory_count"], 2)
                 self.assertIn("OpeningFEN", pgn.read_text(encoding="utf-8"))
         finally:
             match.load_dependencies = old
@@ -400,8 +497,10 @@ class MatchHelpersTest(unittest.TestCase):
 def fake_runtime(moves, initial_fen="startpos", play_error=None, outcomes_after=None):
     class Board:
         def __init__(self, fen=None):
-            self.fen = fen or "startpos"; self.turn = True; self.move_stack = []
+            self._fen = fen or "startpos"; self.turn = True; self.move_stack = []
             chess.boards.append(self)
+        def is_valid(self): return True
+        def fen(self): return self._fen
         @property
         def legal_moves(self): return [moves[min(len(self.move_stack), len(moves) - 1)]] if moves[0] != "illegal" else []
         def outcome(self, claim_draw=True):

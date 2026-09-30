@@ -1,0 +1,347 @@
+{
+  "base_suite": {
+    "kind": "nnue-diagnostic-suite-teacher-verification",
+    "path": "tools/nnue_diagnostic_positions_v2.epd",
+    "provenance": "tools/nnue_diagnostic_positions_v2.json",
+    "provenance_sha256": "941a0b965985b76b0951af3fb43205d40695e55bf30f47da66af2601b19fd58a",
+    "sha256": "91603b600a9eadecb928de9e710651796ffb41e55478543f37f3efe23db60edc",
+    "suite_version": 2
+  },
+  "cases": {
+    "historical_queen_loss_black": {
+      "candidate_bad_move": {
+        "ply": 6,
+        "san": "Kd8",
+        "uci": "e8d8"
+      },
+      "candidate_bad_move_ply": 6,
+      "candidate_color": "black",
+      "historical_bad_move_followup": {
+        "depth": 4,
+        "nodes": 235,
+        "pv_uci": [
+          "g3h4",
+          "d7d5",
+          "e4d5",
+          "c6a5"
+        ],
+        "score_cp_side_to_move": -1027
+      },
+      "pre_move_fen": "r1b1kbnr/pppp1ppp/2n5/4p3/2B1P2q/2N3P1/PPPP1P1P/R1BQK1NR b KQkq - 0 4",
+      "queen_loss_capture": {
+        "captured_color": "black",
+        "ply": 7,
+        "san": "gxh4",
+        "uci": "g3h4"
+      },
+      "replay_hash_chain": [
+        {
+          "chain_sha256": "8bc913c33190ffd414ceed5de5034cc0e7d06360b61f8f535c4a291ce9295020",
+          "fen_sha256": "8d5e60cbd3cd125bd3de031db0a97c59a6655a069271bcb7c35b2c0e3ec06a43",
+          "ply": 1,
+          "san": "Nc3",
+          "uci": "b1c3"
+        },
+        {
+          "chain_sha256": "8f597d9013c9533966b661768d6707002a6a6785ccbed3b3403737886d040b20",
+          "fen_sha256": "42b91284cccb7098796da41b574739ab693d1283d664d2b8cbf1b661811122af",
+          "ply": 2,
+          "san": "Nc6",
+          "uci": "b8c6"
+        },
+        {
+          "chain_sha256": "6c279364f98ea0cfb2c2d6ee47ab7d1330501229e9acf717dcc20cbd7ea38069",
+          "fen_sha256": "e640ff25010b45282fea91496bcb078979a793608f1db009fa1d48a885abf1e8",
+          "ply": 3,
+          "san": "Bc4",
+          "uci": "f1c4"
+        },
+        {
+          "chain_sha256": "0da80638caf70f0d070c9adb3ac0fc2c332815e653f778b817223a8bb028364b",
+          "fen_sha256": "e8880e47e042c3eb2877b87dfd942a68d4183d10d7d59fafdb0fd8c490fdcae0",
+          "ply": 4,
+          "san": "Qh4",
+          "uci": "d8h4"
+        },
+        {
+          "chain_sha256": "e6b035903c4604ffb5a0ca40740882644d61b0678c8156c28537bdd3f7559b38",
+          "fen_sha256": "608645758c1bbd212115bf0f6da66e9467546bef128d238517173716f2257347",
+          "ply": 5,
+          "san": "g3",
+          "uci": "g2g3"
+        },
+        {
+          "chain_sha256": "8da0a2293bafc91fac5e9e429c8cada880a51cca180b86989b6af29588c159fe",
+          "fen_sha256": "251b93b4d9c719466be800b3f8392617ddc06db6002a5ba97941508259dd3c3a",
+          "ply": 6,
+          "san": "Kd8",
+          "uci": "e8d8"
+        },
+        {
+          "chain_sha256": "3f9a58e66e7c16f9a33d4907aa1862a2afc5bf4d94d9ffb43853f5b98a911248",
+          "fen_sha256": "a93173e8cf70fb1386359eb00ed36e50cb352dc6d079c92ec698b2a53afeab23",
+          "ply": 7,
+          "san": "gxh4",
+          "uci": "g3h4"
+        }
+      ],
+      "replay_line": {
+        "san": [
+          "Nc3",
+          "Nc6",
+          "Bc4",
+          "Qh4",
+          "g3",
+          "Kd8"
+        ],
+        "uci": [
+          "b1c3",
+          "b8c6",
+          "f1c4",
+          "d8h4",
+          "g2g3",
+          "e8d8"
+        ]
+      },
+      "root_child_verification": {
+        "acceptable_moves": [
+          "h4d8",
+          "h4e7",
+          "h4f6"
+        ],
+        "accepted_move_scores": [
+          {
+            "move": "h4d8",
+            "nodes": 175,
+            "score_cp": -88
+          },
+          {
+            "move": "h4e7",
+            "nodes": 488,
+            "score_cp": -89
+          },
+          {
+            "move": "h4f6",
+            "nodes": 336,
+            "score_cp": -98
+          }
+        ],
+        "avoided_move_score": {
+          "depth": 3,
+          "method": "exact single-PV child search at depth 3 after ucinewgame and ping",
+          "move": "e8d8",
+          "nodes": 120,
+          "perspective": "root_side_to_move",
+          "score_cp": -852,
+          "units": "stockfish_search_centipawns"
+        },
+        "best_child_move": "h4d8",
+        "best_child_score_cp": -88,
+        "child_depth": 3,
+        "method": "ucinewgame and ping before every legal child; primary exact single-PV Stockfish 19 child depth-3 search at requested root depth 4; rank by root side-to-move centipawns; acceptable within 20 cp of highest child score.",
+        "root_depth": 4,
+        "tolerance_cp": 20
+      },
+      "setup_uci": [
+        "b1c3",
+        "b8c6",
+        "f1c4",
+        "d8h4",
+        "g2g3"
+      ],
+      "source_game_round": "4",
+      "source_headers": {
+        "Black": "engine-a",
+        "FEN": "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2",
+        "Result": "1-0",
+        "Round": "4",
+        "White": "engine-b"
+      },
+      "source_pgn_game_index": 4,
+      "start_fen": "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2",
+      "stockfish_primary_depth4": {
+        "depth": 4,
+        "nodes": 824,
+        "primary_move": "h4d8",
+        "pv_uci": [
+          "h4d8",
+          "f2f4",
+          "f8c5",
+          "d1h5"
+        ],
+        "score_cp_side_to_move": -55
+      }
+    },
+    "historical_queen_loss_white": {
+      "candidate_bad_move": {
+        "ply": 3,
+        "san": "Qh5",
+        "uci": "d1h5"
+      },
+      "candidate_bad_move_ply": 3,
+      "candidate_color": "white",
+      "historical_bad_move_followup": {
+        "depth": 4,
+        "nodes": 234,
+        "pv_uci": [
+          "g8f6",
+          "h5e2"
+        ],
+        "score_cp_side_to_move": -187
+      },
+      "pre_move_fen": "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/3B4/PPPP1PPP/RNBQK1NR w KQkq - 2 3",
+      "queen_loss_capture": {
+        "captured_color": "white",
+        "ply": 6,
+        "san": "gxh5",
+        "uci": "g6h5"
+      },
+      "replay_hash_chain": [
+        {
+          "chain_sha256": "2f77beee87c02cd11f4b0fbbdc6388619838acdd48dae79249363794cc6636d2",
+          "fen_sha256": "2f59deea3efb3b6ca5e989994260b4fac3cc98986805c5faed8e11d4ee2cf5b0",
+          "ply": 1,
+          "san": "Bd3",
+          "uci": "f1d3"
+        },
+        {
+          "chain_sha256": "592292cae886a855df615e18e8eacce9dd44c7cb27765f13fdbd39fb6efa5891",
+          "fen_sha256": "320df56c4fe46bb3a719630ac25f326400df80b6c573d34f17e008ec04239ffc",
+          "ply": 2,
+          "san": "Nc6",
+          "uci": "b8c6"
+        },
+        {
+          "chain_sha256": "ed49363a10748e78f0d0255afd5bb0472c8b38d9288ee996324856e98a340adb",
+          "fen_sha256": "fe26a9254047b8c4d594ecfb0a673950bbe37dd7af30e49f1096c35a606c6e49",
+          "ply": 3,
+          "san": "Qh5",
+          "uci": "d1h5"
+        },
+        {
+          "chain_sha256": "b037d2baa012574a2ef593ca920e3ccc9326d95f31a40dbe0725cacae4589256",
+          "fen_sha256": "dc0249e3e956de3065ae28326edea253eedc618a588dd4350c1145074f41fd42",
+          "ply": 4,
+          "san": "g6",
+          "uci": "g7g6"
+        },
+        {
+          "chain_sha256": "e81b9cba424d38b064d7557886bc1e2dfc58e9c893314706202c80458c0f1c5e",
+          "fen_sha256": "d73da66717395248563709baf51e9dcc864d7c9b581ca0aff75067875f19840a",
+          "ply": 5,
+          "san": "Nc3",
+          "uci": "b1c3"
+        },
+        {
+          "chain_sha256": "2326735507dfb8e1b7a37d3299dd255add231b2fd880dde113ff46af2cd8f6a9",
+          "fen_sha256": "d65b212b3004e58490b02f7af6638f794b42ef185adadbe07da6c22d5e017cfb",
+          "ply": 6,
+          "san": "gxh5",
+          "uci": "g6h5"
+        }
+      ],
+      "replay_line": {
+        "san": [
+          "Bd3",
+          "Nc6",
+          "Qh5"
+        ],
+        "uci": [
+          "f1d3",
+          "b8c6",
+          "d1h5"
+        ]
+      },
+      "root_child_verification": {
+        "acceptable_moves": [
+          "g1f3",
+          "b1c3",
+          "d3c4"
+        ],
+        "accepted_move_scores": [
+          {
+            "move": "g1f3",
+            "nodes": 177,
+            "score_cp": -23
+          },
+          {
+            "move": "b1c3",
+            "nodes": 168,
+            "score_cp": -30
+          },
+          {
+            "move": "d3c4",
+            "nodes": 712,
+            "score_cp": -34
+          }
+        ],
+        "avoided_move_score": {
+          "depth": 3,
+          "method": "exact single-PV child search at depth 3 after ucinewgame and ping",
+          "move": "d1h5",
+          "nodes": 159,
+          "perspective": "root_side_to_move",
+          "score_cp": -173,
+          "units": "stockfish_search_centipawns"
+        },
+        "best_child_move": "g1f3",
+        "best_child_score_cp": -23,
+        "child_depth": 3,
+        "method": "ucinewgame and ping before every legal child; primary exact single-PV Stockfish 19 child depth-3 search at requested root depth 4; rank by root side-to-move centipawns; acceptable within 20 cp of highest child score.",
+        "root_depth": 4,
+        "tolerance_cp": 20
+      },
+      "setup_uci": [
+        "f1d3",
+        "b8c6"
+      ],
+      "source_game_round": "3",
+      "source_headers": {
+        "Black": "engine-b",
+        "FEN": "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2",
+        "Result": "0-1",
+        "Round": "3",
+        "White": "engine-a"
+      },
+      "source_pgn_game_index": 3,
+      "start_fen": "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2",
+      "stockfish_primary_depth4": {
+        "depth": 4,
+        "nodes": 1164,
+        "primary_move": "g1f3",
+        "pv_uci": [
+          "g1f3",
+          "g8f6",
+          "e1g1",
+          "d7d5"
+        ],
+        "score_cp_side_to_move": -7
+      }
+    }
+  },
+  "independent_of_selected_nnue_outputs_and_heldout_data": true,
+  "kind": "historical-nnue-queen-loss-regressions",
+  "replay_hash_chain_algorithm": "SHA-256(initial NUL FEN; then previous_digest NUL ply NUL UCI NUL resulting_full_FEN)",
+  "schema_version": 1,
+  "selection_method": "Scan the preserved continuation corpus for actual engine-a queen losses; for each candidate color select the earliest avoidable losing move by game round then ply. White: Round 3 Qh5 at ply 3; queen captured on ply 6. Black: Round 4 Kd8 at ply 6; queen captured on ply 7. Reconstruct each pre-move position from the original PGN FEN and legal setup line.",
+  "source_pgn": {
+    "path": "networks/nnue-continuations/selected.gate-long-classical.pgn",
+    "sha256": "d7cc7687419f5c7f38e4bb2f5afd2f78915e18f4f3a03ab55980bd05b42eb06e"
+  },
+  "suite": {
+    "base_suite_prefix_count": 12,
+    "path": "tools/nnue_loss_regressions_v1.epd",
+    "position_count": 14,
+    "sha256": "5737e3aceeb89bf4cb7443886f663782ba7c0d8d6e129ace866e48c523e103b5"
+  },
+  "suite_version": 1,
+  "teacher": {
+    "acceptable_move_policy": "Independent exact primary child-depth-3 searches, ucinewgame plus ping before each legal root move; root POV; retain all moves within 20 cp.",
+    "binary": "/Users/charleyliu/Documents/GitHub/chess-engine/data/tools/stockfish/stockfish-macos-universal",
+    "hash_mb": 64,
+    "name": "Stockfish 19",
+    "root_primary_depth": 4,
+    "sha256": "8eed61129d1493c5d1f2fd9323f0c54c47ac49319911fbde18c6b9c87e8b13c5",
+    "threads": 1
+  }
+}

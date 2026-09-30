@@ -118,43 +118,18 @@ std::size_t dense_count(const NetworkParameters& parameters) {
            parameters.hidden_size + parameters.hidden_size + 1U;
 }
 
-void validate_parameters(const NetworkParameters& parameters) {
-    if (parameters.feature_count != kFeatureCount ||
-        parameters.accumulator_size == 0U ||
-        parameters.accumulator_size > kAccumulatorSize ||
-        parameters.hidden_size == 0U || parameters.hidden_size > kHiddenSize) {
-        throw std::invalid_argument("NNUE dimensions do not match HalfKP v1");
-    }
-
-    const auto expected_transformer =
-        parameters.feature_count * parameters.accumulator_size;
-    const auto expected_linear1 =
-        parameters.hidden_size * parameters.accumulator_size * 2U;
-    const auto expected_linear2 =
-        parameters.hidden_size * parameters.hidden_size;
-    if (parameters.white_bias.size() != parameters.accumulator_size ||
-        parameters.black_bias.size() != parameters.accumulator_size ||
-        parameters.white_transformer.size() != expected_transformer ||
-        parameters.black_transformer.size() != expected_transformer ||
-        parameters.linear1.size() != expected_linear1 ||
-        parameters.linear1_bias.size() != parameters.hidden_size ||
-        parameters.linear2.size() != expected_linear2 ||
-        parameters.linear2_bias.size() != parameters.hidden_size ||
-        parameters.output.size() != parameters.hidden_size) {
-        throw std::invalid_argument("NNUE weight dimensions do not match");
-    }
-    if (!std::isfinite(parameters.output_bias) ||
-        !std::isfinite(parameters.output_scale) ||
-        parameters.output_scale <= 0.0F) {
-        throw std::invalid_argument("NNUE output scale is invalid");
-    }
-}
-
 void validate_scale(float scale, const char* name) {
     if (!std::isfinite(scale) || scale <= 0.0F) {
         throw std::invalid_argument(std::string("NNUE ") + name +
                                     " scale is invalid");
     }
+}
+
+void validate_binary_parameters(const NetworkParameters& parameters) {
+    if (parameters.feature_count != kFeatureCount) {
+        throw std::invalid_argument("NNUE binary requires HalfKP v1 features");
+    }
+    validate_parameters(parameters);
 }
 
 std::int16_t quantize(float value, float scale) {
@@ -335,6 +310,11 @@ NetworkParameters WeightFile::load(const std::filesystem::path& path) {
     if (offset != payload.size()) {
         malformed(path, "payload decoding did not consume all data");
     }
+    try {
+        validate_parameters(parameters);
+    } catch (const std::invalid_argument& exception) {
+        malformed(path, exception.what());
+    }
     return parameters;
 }
 
@@ -345,7 +325,7 @@ NnueNetwork WeightFile::load_network(const std::filesystem::path& path) {
 void WeightFile::save(const std::filesystem::path& path,
                       const NetworkParameters& parameters,
                       QuantizationScales scales) {
-    validate_parameters(parameters);
+    validate_binary_parameters(parameters);
     validate_scale(scales.transformer, "transformer");
     validate_scale(scales.dense, "dense");
 

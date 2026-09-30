@@ -19,12 +19,23 @@ from training.nnue.sample_positions import (  # noqa: E402
     zobrist_key,
 )
 from training.selfplay import _publish_files, _temporary_path  # noqa: E402
+from training.artifacts import validate_artifact_paths  # noqa: E402
+from training.run_record import build_run_record  # noqa: E402
 
 
 MANIFEST_VERSION = 1
 CONTINUATION_SOURCE = 3
 _UINT64_MAX = (1 << 64) - 1
 _CAPTURE_VALUES = {1: 100, 2: 320, 3: 330, 4: 500, 5: 900, 6: 0}
+
+
+def _augmentation_code_paths() -> tuple[Path, ...]:
+    root = Path(__file__).resolve().parents[1]
+    return tuple(root / relative for relative in (
+        "training/augment_positions.py", "training/selfplay.py",
+        "training/nnue/sample_positions.py", "training/artifacts.py",
+        "training/run_record.py",
+    ))
 
 
 def _integer(
@@ -140,6 +151,9 @@ def augment_records(
         descendants.append(
             {
                 "game_id": game_id,
+                "root_game_id": root.get("root_game_id", game_id),
+                "opening_id": root.get("opening_id"),
+                "opening_cluster_id": root.get("opening_cluster_id"),
                 "parent_fen": root["fen"],
                 "parent_zobrist": root_key,
                 "moves": moves,
@@ -186,10 +200,8 @@ def augment_records(
 
 def _paths(input_path: Path, output_path: Path, manifest_path: Path,
            exclusions: Sequence[Path]) -> None:
-    paths = [input_path, output_path, manifest_path, *exclusions]
-    resolved = [path.resolve() for path in paths]
-    if len(set(resolved)) != len(resolved):
-        raise ValueError("input, output, manifest, and exclusion paths must differ")
+    validate_artifact_paths([input_path, *exclusions, *_augmentation_code_paths()],
+                            [output_path, manifest_path])
 
 
 def generate_augmentations(
@@ -200,6 +212,8 @@ def generate_augmentations(
     seed: int = 55,
     max_parents: int = 8192,
     exclude_positions: Sequence[Path] = (),
+    invocation: Sequence[str] | None = None,
+    invocation_source: str = "reconstructed",
 ) -> dict[str, object]:
     """Generate JSONL descendants and their deterministic provenance manifest."""
     seed = _integer(seed, "seed")
@@ -267,10 +281,26 @@ def generate_augmentations(
                 "max_plies_per_branch": 2,
                 "deduplicate": "Zobrist keys from inputs, exclusions, and prior descendants; traverse excluded first-ply positions",
             },
+            "run_record": build_run_record(
+                tool="augment-positions-v1",
+                seed=seed,
+                config={"seed": seed, "max_parents": max_parents,
+                        "exclusion_count": len(exclusion_paths),
+                        "deterministic": True},
+                invocation=tuple(invocation) if invocation is not None else (
+                    "generate_augmentations", str(input_path), "--output", str(output_path),
+                    "--manifest", str(manifest_path)),
+                invocation_source=invocation_source,
+                input_paths={
+                    "positions": input_path,
+                    **{f"excluded_{index}": path for index, path in enumerate(exclusion_paths)},
+                },
+                code_paths=_augmentation_code_paths(),
+            ),
         }
         temporary_manifest = _temporary_path(manifest_path, ".tmp")
         temporary_manifest.write_text(
-            json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+            json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False) + "\n",
             encoding="utf-8",
         )
         _publish_files(
@@ -307,6 +337,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             seed=args.seed,
             max_parents=args.max_parents,
             exclude_positions=args.exclude_positions,
+            invocation=tuple(sys.argv if argv is None else argv),
+            invocation_source="captured",
         )
     except (OSError, ValueError) as error:
         print(f"augmentation failed: {error}", file=sys.stderr)

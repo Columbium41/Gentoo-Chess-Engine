@@ -16,6 +16,7 @@ from training.selfplay import (
     UciEngine,
     _publish_files,
     mix_records,
+    mix_records_with_audit,
     parse_legal_move,
     run_selfplay,
 )
@@ -35,6 +36,23 @@ class SelfPlayTest(unittest.TestCase):
     def tearDown(self):
         self.directory.cleanup()
 
+    def assert_samples_match_pgn(self, pgn_path, records):
+        by_game = {}
+        with Path(pgn_path).open(encoding="utf-8") as source:
+            while (game := chess.pgn.read_game(source)) is not None:
+                board = game.board()
+                snapshots = {0: (board.fen(en_passant="fen"), zobrist_key(board))}
+                for ply, move in enumerate(game.mainline_moves(), 1):
+                    self.assertIn(move, board.legal_moves)
+                    board.push(move)
+                    snapshots[ply] = (board.fen(en_passant="fen"), zobrist_key(board))
+                by_game[game.headers["GameId"]] = snapshots
+        for record in records:
+            snapshot = by_game[record["game_id"]].get(record["ply"])
+            self.assertIsNotNone(snapshot, f"missing PGN ply {record['ply']} for {record['game_id']}")
+            self.assertEqual(record["fen"], snapshot[0])
+            self.assertEqual(record["zobrist"], snapshot[1])
+
     def make_engine(self, body: str) -> Path:
         path = Path(self.directory.name) / "fake-engine.py"
         path.write_text(
@@ -47,6 +65,8 @@ class SelfPlayTest(unittest.TestCase):
             "        print('id author test', flush=True)\n"
             "        print('uciok', flush=True)\n"
             "    elif command == 'isready':\n"
+            "        print('info string build type Release identity " + "a" * 64 + "', flush=True)\n"
+            "        print('info string evaluator classical', flush=True)\n"
             "        print('readyok', flush=True)\n"
             "    elif command.startswith('go depth '):\n"
             + body
@@ -77,10 +97,46 @@ class SelfPlayTest(unittest.TestCase):
             "        print('id name Fake Game Engine 1.0', flush=True)\n"
             "        print('uciok', flush=True)\n"
             "    elif command == 'isready':\n"
+            "        print('info string build type Release identity " + "a" * 64 + "', flush=True)\n"
+            "        print('info string evaluator classical', flush=True)\n"
             "        print('readyok', flush=True)\n"
             "    elif command.startswith('go depth '):\n"
             "        print('bestmove ' + moves[move_index], flush=True)\n"
             "        move_index += 1\n"
+            "    elif command == 'quit':\n"
+            "        break\n",
+            encoding="utf-8",
+        )
+        path.chmod(0o755)
+        return path
+
+    def make_board_aware_engine(self) -> Path:
+        path = Path(self.directory.name) / "board-aware-engine.py"
+        path.write_text(
+            f"#!{sys.executable}\n"
+            "import sys, chess\n"
+            "fen = chess.STARTING_FEN\n"
+            "network = ''\n"
+            "for raw_command in sys.stdin:\n"
+            "    command = raw_command.strip()\n"
+            "    if command == 'uci':\n"
+            "        print('id name Board Aware Fake', flush=True)\n"
+            "        print('option name NNUEFile type string default <empty>', flush=True)\n"
+            "        print('uciok', flush=True)\n"
+            "    elif command.startswith('setoption name NNUEFile value '):\n"
+            "        network = command.split(' value ', 1)[1]\n"
+            "    elif command == 'isready':\n"
+            "        print('info string build type Release identity " + "b" * 64 + "', flush=True)\n"
+            "        if network:\n"
+            "            print('info string evaluator nnue file ' + network, flush=True)\n"
+            "        else:\n"
+            "            print('info string evaluator classical', flush=True)\n"
+            "        print('readyok', flush=True)\n"
+            "    elif command.startswith('position fen '):\n"
+            "        fen = command[len('position fen '):]\n"
+            "    elif command.startswith('go depth '):\n"
+            "        board = chess.Board(fen)\n"
+            "        print('bestmove ' + sorted(move.uci() for move in board.legal_moves)[0], flush=True)\n"
             "    elif command == 'quit':\n"
             "        break\n",
             encoding="utf-8",
@@ -97,6 +153,9 @@ class SelfPlayTest(unittest.TestCase):
             "    command = raw_command.strip()\n"
             "    if command == 'uci':\n"
             "        print('id name Fake Teacher 1.0', flush=True)\n"
+            "        print('option name Hash type spin default 16 min 1 max 65536', flush=True)\n"
+            "        print('option name Threads type spin default 1 min 1 max 1', flush=True)\n"
+            "        print('option name MultiPV type spin default 1 min 1 max 1', flush=True)\n"
             "        print('uciok', flush=True)\n"
             "    elif command == 'isready':\n"
             "        print('readyok', flush=True)\n"
@@ -176,7 +235,7 @@ class SelfPlayTest(unittest.TestCase):
             with UciEngine(engine_path, timeout=1.0) as engine:
                 engine.search("startpos", 3)
 
-    def test_mix_records_deduplicates_then_balances_source_and_phase(self):
+    def test_mix_records_deduplicates_and_preserves_source_phase_buckets(self):
         selfplay = [
             {"zobrist": 1, "source": SELFPLAY_SOURCE, "phase": "opening"},
             {"zobrist": 2, "source": SELFPLAY_SOURCE, "phase": "endgame"},
@@ -199,11 +258,215 @@ class SelfPlayTest(unittest.TestCase):
             counts,
             {
                 (SELFPLAY_SOURCE, "opening"): 1,
-                (SELFPLAY_SOURCE, "endgame"): 1,
+                (SELFPLAY_SOURCE, "endgame"): 2,
                 (1, "opening"): 1,
                 (1, "endgame"): 1,
             },
         )
+
+    def test_seeded_openings_are_legal_distinct_and_reproducible(self):
+        from training.selfplay import _opening_schedule
+
+        first = _opening_schedule(16, seed=29)
+        second = _opening_schedule(16, seed=29)
+        self.assertEqual(first, second)
+        self.assertEqual(len({row["opening_id"] for row in first}), 16)
+        self.assertEqual(len({row["opening_cluster_id"] for row in first}), 16)
+        for opening in first:
+            board = chess.Board()
+            for uci in opening["moves"]:
+                move = chess.Move.from_uci(uci)
+                self.assertIn(move, board.legal_moves)
+                board.push(move)
+        self.assertEqual(_opening_schedule(2, seed=29, policy="none"), [
+            {"opening_id": "startpos", "opening_cluster_id": selfplay_module._opening_cluster_id(chess.Board()),
+             "opening_cluster_root_zobrist": zobrist_key(chess.Board()),
+             "opening_cluster_prefix": [], "moves": []},
+            {"opening_id": "startpos", "opening_cluster_id": selfplay_module._opening_cluster_id(chess.Board()),
+             "opening_cluster_root_zobrist": zobrist_key(chess.Board()),
+             "opening_cluster_prefix": [], "moves": []},
+        ])
+
+    def test_opening_clusters_follow_replayed_base_position_not_display_name(self):
+        from training.selfplay import _OPENING_LINES, _opening_schedule
+
+        scheduled = _opening_schedule(20, seed=29)
+        positions = []
+        for opening in scheduled:
+            board = chess.Board()
+            for uci in opening["moves"]:
+                move = chess.Move.from_uci(uci)
+                self.assertIn(move, board.legal_moves)
+                board.push(move)
+            positions.append((board.fen(en_passant="fen"), zobrist_key(board)))
+            self.assertEqual(len(board.move_stack), len(opening["moves"]))
+            name = next(name for name, _ in _OPENING_LINES
+                        if opening["opening_id"].startswith(f"{name}-v1-"))
+            base_moves = dict(_OPENING_LINES)[name]
+            base = chess.Board()
+            for uci in base_moves:
+                move = chess.Move.from_uci(uci)
+                self.assertIn(move, base.legal_moves)
+                base.push(move)
+            self.assertEqual(opening["opening_cluster_prefix"], list(base_moves))
+            self.assertEqual(opening["opening_cluster_root_zobrist"], zobrist_key(base))
+            self.assertEqual(opening["opening_cluster_id"],
+                             f"opening-root-v1-{zobrist_key(base):016x}")
+        self.assertEqual(len({fen for fen, _ in positions}), len(positions))
+        self.assertEqual(len({key for _, key in positions}), len(positions))
+        self.assertTrue(any(scheduled[index]["opening_cluster_id"] ==
+                            scheduled[index + 16]["opening_cluster_id"] for index in range(4)))
+
+    def test_default_mixing_preserves_all_unique_records(self):
+        records = []
+        key = 0
+        for source, phase, count in (
+            (SELFPLAY_SOURCE, "middlegame", 5000),
+            (1, "endgame", 1),
+            (1, "opening", 5),
+        ):
+            for _ in range(count):
+                records.append({"zobrist": key, "source": source, "phase": phase})
+                key += 1
+        self.assertEqual(len(mix_records(records)), 5006)
+
+    def test_explicit_mixture_cap_keeps_rare_bucket_and_records_audit(self):
+        records = ([{"zobrist": key, "source": SELFPLAY_SOURCE, "phase": "middlegame"}
+                   for key in range(100)]
+                   + [{"zobrist": 1000, "source": 1, "phase": "endgame"}])
+        mixed, audit = mix_records_with_audit(records, seed=12, max_per_bucket=8)
+        self.assertEqual(len(mixed), 9)
+        self.assertEqual([row["zobrist"] for row in mixed if row["source"] == 1], [1000])
+        self.assertEqual(audit["seed"], 12)
+        self.assertEqual(audit["max_per_bucket"], 8)
+        self.assertEqual(audit["discard_reasons"]["bucket_cap"], 92)
+        self.assertIn("phase_side_material", audit["before"])
+        self.assertIn("target_sign", audit["after"])
+
+    def test_engine_confirms_reported_active_evaluator_and_build(self):
+        engine_path = self.make_board_aware_engine()
+        with UciEngine(engine_path, timeout=1.0) as engine:
+            evidence = engine.confirm_evaluator(None)
+        self.assertEqual(evidence["status"], "confirmed")
+        self.assertEqual(evidence["evaluator"], "classical")
+        self.assertEqual(evidence["build_type"], "Release")
+        self.assertEqual(evidence["build_identity"], "b" * 64)
+
+    @unittest.skipUnless(chess is not None, "python-chess is required")
+    def test_multi_game_selfplay_records_distinct_openings_and_trajectories(self):
+        engine = self.make_board_aware_engine()
+        root = Path(self.directory.name)
+
+        first = run_selfplay(
+            engine, games=3, depth=1, timeout=2.0, max_plies=4,
+            seed=211, min_ply=0, output=root / "one.jsonl",
+            pgn=root / "one.pgn", manifest=root / "one.manifest.json",
+        )
+        second_root = root / "repeat"
+        second = run_selfplay(
+            engine, games=3, depth=1, timeout=2.0, max_plies=4,
+            seed=211, min_ply=0, output=second_root / "positions.jsonl",
+            pgn=second_root / "games.pgn", manifest=second_root / "manifest.json",
+        )
+        self.assertEqual((root / "one.jsonl").read_bytes(),
+                         (second_root / "positions.jsonl").read_bytes())
+        self.assertEqual([row["trajectory_sha256"] for row in first["games"]],
+                         [row["trajectory_sha256"] for row in second["games"]])
+        self.assertEqual(len({row["opening_id"] for row in first["games"]}), 3)
+        self.assertEqual(len({row["trajectory_sha256"] for row in first["games"]}), 3)
+        records = [json.loads(line) for line in (root / "one.jsonl").read_text().splitlines()]
+        self.assertEqual(len({record["game_id"] for record in records}), 3)
+        self.assertEqual(len({record["root_game_id"] for record in records}), 3)
+        self.assertEqual(len({record["opening_cluster_id"] for record in records}), 3)
+        self.assert_samples_match_pgn(root / "one.pgn", records)
+        for row in first["games"]:
+            game_records = [record for record in records if record["game_id"] == row["game_id"]]
+            self.assertEqual({record["ply"] for record in game_records},
+                             set(range(len(row["opening_prefix"]),
+                                       len(row["opening_prefix"]) + 5)))
+            self.assertLessEqual(row["plies"] - len(row["opening_prefix"]), 4)
+        shard_manifest = json.loads((root / "one.manifest.json").read_text())
+        self.assertEqual(shard_manifest["run_record"]["invocation"]["source"], "reconstructed")
+        self.assertIn("training/nnue/sample_positions.py",
+                      "\n".join(shard_manifest["run_record"]["code"]))
+
+    def test_prefix_initial_sample_obeys_absolute_min_ply_and_sampling_interval(self):
+        engine = self.make_board_aware_engine()
+        root = Path(self.directory.name)
+        payload = run_selfplay(
+            engine, games=1, depth=1, timeout=2.0, max_plies=4,
+            seed=311, min_ply=5, sample_every=2, output=root / "policy.jsonl",
+            pgn=root / "policy.pgn", manifest=root / "policy.manifest.json",
+        )
+        records = [json.loads(line) for line in (root / "policy.jsonl").read_text().splitlines()]
+        game = payload["games"][0]
+        prefix_plies = len(game["opening_prefix"])
+        self.assertEqual(prefix_plies, 5)
+        self.assertEqual([row["ply"] for row in records],
+                         list(range(prefix_plies, prefix_plies + 5, 2)))
+        self.assert_samples_match_pgn(root / "policy.pgn", records)
+        saved = json.loads((root / "policy.manifest.json").read_text())
+        self.assertEqual(saved["selfplay"]["configuration"]["max_plies_after_opening_prefix"], 4)
+
+    def test_cli_selfplay_marks_captured_invocation(self):
+        engine = self.make_engine("        print('bestmove e2e4', flush=True)\n")
+        root = Path(self.directory.name)
+        self.assertEqual(selfplay_module.main([
+            str(engine), "--games", "1", "--depth", "1", "--timeout", "1",
+            "--max-plies", "1", "--min-ply", "0", "--opening-policy", "none",
+            "--output", str(root / "cli.jsonl"), "--pgn", str(root / "cli.pgn"),
+            "--manifest", str(root / "cli.manifest.json"),
+        ]), 0)
+        manifest = json.loads((root / "cli.manifest.json").read_text())
+        self.assertEqual(manifest["run_record"]["invocation"]["source"], "captured")
+
+    def test_selfplay_output_cannot_alias_engine_or_master_input(self):
+        engine = self.make_engine("        print('bestmove e2e4', flush=True)\n")
+        with self.assertRaisesRegex(ValueError, "collid|differ"):
+            run_selfplay(engine, output=engine, pgn=Path(self.directory.name) / "g.pgn",
+                         manifest=Path(self.directory.name) / "m.json")
+        master = Path(self.directory.name) / "master.jsonl"
+        master.write_text("", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "collid"):
+            run_selfplay(engine, output=master, master_positions=master,
+                         pgn=Path(self.directory.name) / "g2.pgn",
+                         manifest=Path(self.directory.name) / "m2.json")
+
+    def test_selfplay_rejects_unverified_nnue_before_starting_engine(self):
+        marker = Path(self.directory.name) / "started.txt"
+        engine = self.make_game_engine(["e2e4"], marker)
+        network = Path(self.directory.name) / "candidate.nnue"
+        network.write_bytes(b"fixture payload")
+        with self.assertRaises((OSError, ValueError)):
+            run_selfplay(
+                engine, nnue_file=network,
+                output=Path(self.directory.name) / "out.jsonl",
+                pgn=Path(self.directory.name) / "games.pgn",
+                manifest=Path(self.directory.name) / "manifest.json",
+            )
+        self.assertFalse(marker.exists())
+
+    def test_selfplay_output_cannot_alias_verified_nested_candidate_inputs(self):
+        engine = self.make_engine("        print('bestmove e2e4', flush=True)\n")
+        root = Path(self.directory.name)
+        network = root / "candidate.nnue"
+        network.write_bytes(b"network")
+        manifest_path = network.with_suffix(".manifest.json")
+        manifest_path.write_text("{}")
+        nested = {}
+        for name in ("checkpoint", "dataset_manifest", "config_manifest"):
+            path = root / f"{name}.json"
+            path.write_text(name)
+            nested[name] = {"path": str(path.resolve())}
+        verified = {**nested, "network": {"path": str(network.resolve())}}
+        with patch.object(selfplay_module, "verify_network_manifest", return_value=verified):
+            for index, name in enumerate(("checkpoint", "dataset_manifest", "config_manifest")):
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, "collid"):
+                    run_selfplay(
+                        engine, nnue_file=network,
+                        output=Path(nested[name]["path"]),
+                        pgn=root / f"{index}.pgn", manifest=root / f"{index}.manifest.json",
+                    )
 
     @unittest.skipUnless(chess is not None, "python-chess is required")
     def test_mix_records_deduplicates_fen_and_zobrist_representations(self):
@@ -265,7 +528,6 @@ class SelfPlayTest(unittest.TestCase):
         manifest = root / "shard.manifest.json"
         network = root / "candidate.nnue"
         master = root / "master.jsonl"
-        network.write_bytes(b"fake network")
         master.write_text("", encoding="utf-8")
 
         payload = run_selfplay(
@@ -282,8 +544,8 @@ class SelfPlayTest(unittest.TestCase):
             teacher_path=teacher,
             teacher_depth=2,
             teacher_timeout=1.0,
-            nnue_file=network,
             master_positions=master,
+            opening_policy="none",
         )
 
         records = [json.loads(line) for line in output.read_text().splitlines()]
@@ -299,10 +561,7 @@ class SelfPlayTest(unittest.TestCase):
             "side_to_move",
         )
         self.assertEqual(manifest_payload["selfplay"]["configuration"]["depth"], 2)
-        self.assertEqual(
-            manifest_payload["selfplay"]["configuration"]["nnue_file_sha256"],
-            hashlib.sha256(network.read_bytes()).hexdigest(),
-        )
+        self.assertIsNone(manifest_payload["selfplay"]["configuration"]["nnue_file_sha256"])
         self.assertEqual(
             manifest_payload["mixing"]["master_positions_sha256"],
             hashlib.sha256(master.read_bytes()).hexdigest(),
@@ -332,6 +591,7 @@ class SelfPlayTest(unittest.TestCase):
             output=first / "positions.jsonl",
             pgn=first / "games.pgn",
             manifest=first / "manifest.json",
+            opening_policy="none",
         )
         run_selfplay(
             engine,
@@ -344,6 +604,7 @@ class SelfPlayTest(unittest.TestCase):
             output=second / "positions.jsonl",
             pgn=second / "games.pgn",
             manifest=second / "manifest.json",
+            opening_policy="none",
         )
 
         self.assertEqual(len(marker.read_text(encoding="utf-8").splitlines()), 4)

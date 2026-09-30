@@ -7,12 +7,48 @@ except ModuleNotFoundError:
 
 
 if torch is not None:
-    from training.nnue.model import NnueModel
+    from training.nnue.model import NnueModel, validate_training_architecture
     from training.nnue.spec import ACCUMULATOR_SIZE, FEATURE_COUNT, HIDDEN_SIZE
 
 
 @unittest.skipUnless(torch is not None, "PyTorch is not installed")
 class ModelTest(unittest.TestCase):
+    def test_training_architecture_gate_requires_explicit_small_fixture_opt_in(self):
+        self.assertFalse(validate_training_architecture(64, 16))
+        self.assertFalse(validate_training_architecture(256, 32))
+        self.assertTrue(validate_training_architecture(4, 8, allow_fixture=True))
+        for pair in ((64, 32), (256, 16), (128, 16), (4, 16)):
+            with self.subTest(pair=pair):
+                with self.assertRaisesRegex(ValueError, "supported architecture"):
+                    validate_training_architecture(*pair, allow_fixture=True)
+
+    def test_embedding_bag_accumulation_matches_values_and_gradients(self):
+        torch.manual_seed(23)
+        model = NnueModel(feature_count=32, accumulator_size=4, hidden_size=3)
+        inputs = [[1, 4, 7], [], [2, 5]]
+        bias = model.white_bias
+        observed = model._accumulate(model.white_transformer, bias, inputs)
+        observed.sum().backward()
+        observed_weight_grad = model.white_transformer.weight.grad.clone()
+        observed_bias_grad = bias.grad.clone()
+
+        reference = NnueModel(feature_count=32, accumulator_size=4, hidden_size=3)
+        reference.load_state_dict(model.state_dict())
+        reference_rows = [reference.white_transformer(torch.tensor(row)).sum(dim=0)
+                          if row else torch.zeros_like(reference.white_bias)
+                          for row in inputs]
+        expected = torch.clamp(torch.stack(reference_rows) + reference.white_bias,
+                               min=0.0, max=1.0)
+        expected.sum().backward()
+
+        self.assertTrue(torch.allclose(observed.detach(), expected.detach(),
+                                       rtol=0.0, atol=1e-7))
+        self.assertTrue(torch.allclose(observed_weight_grad,
+                                       reference.white_transformer.weight.grad,
+                                       rtol=0.0, atol=1e-7))
+        self.assertTrue(torch.allclose(observed_bias_grad, reference.white_bias.grad,
+                                       rtol=0.0, atol=1e-7))
+
     def test_fresh_position_accumulators_are_not_clipped(self):
         torch.manual_seed(17)
         model = NnueModel()
