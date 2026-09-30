@@ -247,14 +247,9 @@ class UciTeacher:
                     score_cp = value
                     target = normalise_score(score_cp)
                 else:
-                    score_cp = (
-                        MATE_SCORE_CP
-                        if value > 0
-                        else -MATE_SCORE_CP
-                        if value < 0
-                        else 0
-                    )
-                    target = float(1 if value > 0 else -1 if value < 0 else 0)
+                    # UCI mate 0 means the side to move is already checkmated.
+                    score_cp = MATE_SCORE_CP if value > 0 else -MATE_SCORE_CP
+                    target = float(1 if value > 0 else -1)
                 current = TeacherScore(
                     score_cp=score_cp,
                     target=target,

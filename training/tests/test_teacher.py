@@ -67,6 +67,46 @@ class TeacherTest(unittest.TestCase):
         )
         self.assertEqual(label_position(str(engine), START_FEN, 4), -1.0)
 
+    def test_mate_zero_labels_checkmated_side_to_move_as_losing(self):
+        engine = self.make_engine(
+            "        print('info depth 0 score mate 0', flush=True)\n"
+        )
+        with UciTeacher(engine, timeout=1.0) as teacher:
+            result = teacher.score(START_FEN, 8)
+        self.assertEqual(result.score_cp, -30000)
+        self.assertEqual(result.target, -1.0)
+        self.assertEqual((result.kind, result.value), ("mate", 0))
+
+    def test_mate_negative_zero_labels_checkmated_side_to_move_as_losing(self):
+        engine = self.make_engine(
+            "        print('info depth 0 score mate -0', flush=True)\n"
+        )
+        with UciTeacher(engine, timeout=1.0) as teacher:
+            result = teacher.score(START_FEN, 8)
+        self.assertEqual(result.score_cp, -30000)
+        self.assertEqual(result.target, -1.0)
+        self.assertEqual((result.kind, result.value), ("mate", 0))
+
+    def test_cp_zero_remains_a_draw(self):
+        engine = self.make_engine(
+            "        print('info depth 5 score cp 0', flush=True)\n"
+        )
+        with UciTeacher(engine, timeout=1.0) as teacher:
+            result = teacher.score(START_FEN, 5)
+        self.assertEqual(result.score_cp, 0)
+        self.assertEqual(result.target, 0.0)
+        self.assertEqual((result.kind, result.value), ("cp", 0))
+
+    def test_positive_mate_remains_winning(self):
+        engine = self.make_engine(
+            "        print('info depth 4 score mate 2', flush=True)\n"
+        )
+        with UciTeacher(engine, timeout=1.0) as teacher:
+            result = teacher.score(START_FEN, 4)
+        self.assertEqual(result.score_cp, 30000)
+        self.assertEqual(result.target, 1.0)
+        self.assertEqual((result.kind, result.value), ("mate", 2))
+
     def test_teacher_returns_raw_score_and_observed_depth(self):
         engine = self.make_engine(
             "        print('info depth 3 score cp -50', flush=True)\n"

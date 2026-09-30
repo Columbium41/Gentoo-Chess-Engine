@@ -60,6 +60,39 @@ teacher, source/phase counts, split hashes, input/output checksums, and a
 canonical configuration hash. The `.nnd` files and manifests are generated
 artifacts and should remain outside Git.
 
+## Continuation augmentation
+
+Generate short, deterministic legal continuations from a labeled JSONL shard:
+
+```sh
+training/.venv/bin/python -m training.augment_positions \
+  data/labeled.jsonl \
+  --output data/continuations.jsonl \
+  --manifest data/continuations.manifest.json \
+  --seed 55 --max-parents 8192 \
+  --exclude-positions data/validation.jsonl
+```
+
+The tool validates each input `game_id`, FEN, non-negative ply, and matching
+uint64 Zobrist key before writing. It sorts parents by `(game_id, ply,
+zobrist)`, samples at most 8192 with the seed, and makes up to two branches of
+at most two plies per parent. At the root it chooses a highest-value legal
+capture and one seeded quiet move when available; if no capture exists, it
+chooses up to two distinct seeded quiet moves. Replies prefer a highest-value
+capture and otherwise use one seeded legal move. Tied captures use sorted UCI
+moves with the seeded RNG. En passant and promotion captures are included.
+
+Descendants use source `3`, retain the root `game_id`, and record the root FEN,
+root Zobrist key, and UCI move sequence. Position keys found in the input,
+exclusion files, or earlier descendants are omitted; an excluded first-ply
+position is still traversed to find a new second-ply position. Since the root
+game grouping is retained, descendants stay with that game during train and
+validation splitting. Descendants are unlabeled: run the teacher labeler on
+the output before using them for training. The manifest records the input,
+exclusion, and output hashes, sampling policy, source, and parent and
+descendant counts. Input, output, manifest, and exclusion paths must be
+distinct.
+
 ## Training objective
 
 Training uses mean squared error, with targets whose absolute normalized score
