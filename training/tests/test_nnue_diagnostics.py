@@ -84,6 +84,96 @@ class NnueDiagnosticsTest(unittest.TestCase):
             with self.subTest(fields=fields), self.assertRaisesRegex(ValueError, message):
                 _completed_analysis(Engine(fields), board, 2, 1.0, "cp")
 
+    def _run_fake_diagnostics(self, analysis_fallback=False, post_fallback=False):
+        from unittest import mock
+        from training.nnue import diagnostics
+        from training.uci_activation import EvaluatorFallbackError
+        cases = [{"id": f"c{i}", "fen": chess.STARTING_FEN, "depth": 2,
+                  "acceptable_moves": ["e2e4"]} for i in (1, 2)]
+        quit_calls = []
+
+        class Engine:
+            def __init__(self, path):
+                self.path = path
+            def configure(self, options): pass
+            def ping(self): pass
+            def quit(self): quit_calls.append(self.path)
+
+        def analysis(engine, board, depth, timeout, units):
+            return {"depth": depth, "nodes": 3, "pv": [chess.Move.from_uci("e2e4")],
+                    "score": chess.engine.PovScore(chess.engine.Cp(10), chess.WHITE)}
+
+        def post(engine, timeout=None):
+            if post_fallback:
+                raise EvaluatorFallbackError("post-run evaluator status is not healthy NNUE")
+            return {"backend": "nnue", "fallback_evals": 0}
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            files = {name: root / name for name in ("net.nnue", "m.json", "classical", "teacher", "cases.epd")}
+            for path in files.values():
+                path.write_bytes(path.name.encode())
+            def popen_uci(path, timeout=None):
+                return Engine(path)
+            with mock.patch.object(diagnostics, "verify_network_manifest", return_value={"checkpoint": {"sha256": "0" * 64}}), \
+                 mock.patch.object(diagnostics, "load_diagnostics", return_value=cases), \
+                 mock.patch.object(diagnostics, "_suite_provenance", return_value=({"path": "x"}, [])), \
+                 mock.patch.object(diagnostics, "validate_artifact_paths"), \
+                 mock.patch.object(diagnostics, "build_run_record", return_value={}), \
+                 mock.patch.object(diagnostics, "verify_engine_activation", return_value={"status": "confirmed"}), \
+                 mock.patch.object(diagnostics, "verify_no_runtime_fallback", side_effect=post), \
+                 mock.patch.object(diagnostics, "_static_eval", return_value={"value": 1}), \
+                 mock.patch.object(diagnostics, "_completed_analysis", side_effect=analysis), \
+                 mock.patch.object(diagnostics, "_rank_root_moves", return_value=[]), \
+                 mock.patch.object(diagnostics, "_acceptable_root_moves", return_value=["e2e4"]), \
+                 mock.patch.object(chess.engine.SimpleEngine, "popen_uci", side_effect=popen_uci):
+                if analysis_fallback:
+                    # The NNUE engine is the first one analysed.
+                    first = []
+                    def completed(engine, board, depth, timeout, units):
+                        first.append(engine) if not first else None
+                        if engine is first[0]:
+                            raise EvaluatorFallbackError("evaluator_status backend classical_fallback")
+                        return analysis(engine, board, depth, timeout, units)
+                    patcher = mock.patch.object(diagnostics, "_completed_analysis", side_effect=completed)
+                    patcher.start(); self.addCleanup(patcher.stop)
+                report = diagnostics.run_diagnostics(
+                    files["net.nnue"], files["m.json"], files["classical"], files["teacher"],
+                    root / "out.json", positions=files["cases.epd"])
+            self.assertTrue((root / "out.json").is_file())
+        return report, quit_calls
+
+    def test_healthy_nnue_diagnostics_pass(self):
+        report, quit_calls = self._run_fake_diagnostics()
+        self.assertEqual(report["status"], "passed")
+        self.assertIsNone(report["evaluator_fallback"])
+        self.assertEqual(len(report["positions"]), 2)
+        self.assertEqual(len(quit_calls), 3)
+
+    def test_fallback_during_search_marks_report_contaminated_and_stops(self):
+        report, quit_calls = self._run_fake_diagnostics(analysis_fallback=True)
+        self.assertEqual(report["status"], "contaminated")
+        self.assertEqual(report["evaluator_fallback"]["engine"], "nnue")
+        self.assertEqual(len(report["positions"]), 1)
+        self.assertEqual(len(quit_calls), 3)
+
+    def test_fallback_found_only_post_case_marks_report_contaminated(self):
+        report, _ = self._run_fake_diagnostics(post_fallback=True)
+        self.assertEqual(report["status"], "contaminated")
+        self.assertTrue(any("contaminated" in e for e in report["blocking_errors"]))
+
+    def test_search_info_string_fallback_record_is_rejected(self):
+        from training.uci_activation import EvaluatorFallbackError
+        class Engine:
+            protocol = type("P", (), {"send_line": lambda self, line: None})()
+            def ping(self): pass
+            def analyse(self, *a, **k):
+                return {"depth": 2, "nodes": 10, "pv": [chess.Move.from_uci("e2e4")],
+                        "score": chess.engine.PovScore(chess.engine.Cp(1), chess.WHITE),
+                        "string": "evaluator_status backend classical_fallback fallback_evals 1"}
+        with self.assertRaises(EvaluatorFallbackError):
+            _completed_analysis(Engine(), chess.Board(), 2, 1.0, "cp")
+
     def test_managed_multipv_uci_option_is_not_configured(self):
         with tempfile.TemporaryDirectory() as temporary:
             engine_path = Path(temporary) / "engine.py"

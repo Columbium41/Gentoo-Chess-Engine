@@ -28,13 +28,16 @@ except ImportError:  # pragma: no cover - surfaced in report
     chess = None
 
 try:
-    from training.artifacts import publish_artifacts, validate_artifact_paths
+    from training.artifacts import publish_artifacts, transitive_provenance_paths, validate_artifact_paths
     from training.nnue.network_manifest import verify_network_manifest
     from training.run_record import build_run_record
+    from training.uci_activation import (
+        EvaluatorFallbackError, is_fallback_record, parse_evaluator_status)
 except ModuleNotFoundError:
-    from ..artifacts import publish_artifacts, validate_artifact_paths
+    from ..artifacts import publish_artifacts, transitive_provenance_paths, validate_artifact_paths
     from .network_manifest import verify_network_manifest
     from ..run_record import build_run_record
+    from ..uci_activation import EvaluatorFallbackError, is_fallback_record, parse_evaluator_status
 
 
 HANDSHAKE_TIMEOUT = 10.0
@@ -42,6 +45,10 @@ SEARCH_TIMEOUT = 60.0
 HELPER_TIMEOUT = 120.0
 _IDENTITY = re.compile(r"^info string build type (\S+) identity ([0-9a-fA-F]{64})$")
 _ACTIVE_NNUE = re.compile(r"^info string evaluator nnue file (.+)$")
+
+
+class ReportPathRejected(ValueError):
+    """The requested report path collides with an input; no report is written."""
 
 
 @dataclass
@@ -196,7 +203,11 @@ class UciProcess:
 
 def _activation(lines: list[str], network: Path) -> dict[str, str]:
     build_type = identity = active = None
+    status = None
     for line in lines:
+        if is_fallback_record(line):
+            raise EvaluatorFallbackError(f"engine reported NNUE runtime fallback: {line}")
+        status = parse_evaluator_status(line) or status
         match = _IDENTITY.fullmatch(line)
         if match:
             build_type, identity = match.group(1), match.group(2).lower()
@@ -208,7 +219,22 @@ def _activation(lines: list[str], network: Path) -> dict[str, str]:
         raise RuntimeError(f"requested NNUE is not active: requested {requested}, engine reports {active}")
     if not build_type or not identity:
         raise RuntimeError("engine omitted build type or build identity confirmation")
+    if status is None or status["backend"] != "nnue":
+        raise RuntimeError("engine did not report evaluator_status backend nnue for the requested NNUE")
     return {"build_type": build_type, "build_identity": identity, "active_network": active}
+
+
+def _verify_runtime_backend(client: UciProcess) -> None:
+    """Post-run isready: the live session must still report healthy NNUE."""
+    client.send("isready")
+    lines = client.until(lambda line: line == "readyok", HANDSHAKE_TIMEOUT)
+    status = None
+    for line in lines:
+        if is_fallback_record(line):
+            raise EvaluatorFallbackError(f"engine reported NNUE runtime fallback: {line}")
+        status = parse_evaluator_status(line) or status
+    if status is None or status["backend"] != "nnue" or status["fallback_evals"] != 0:
+        raise EvaluatorFallbackError(f"post-run evaluator status is not healthy NNUE: {status}")
 
 
 def _search(client: UciProcess, record: PositionRecord) -> tuple[int, int, float, str]:
@@ -218,9 +244,12 @@ def _search(client: UciProcess, record: PositionRecord) -> tuple[int, int, float
     deadline = start + SEARCH_TIMEOUT
     depth = nodes = 0
     bestmove: str | None = None
+    fallback: str | None = None
     while bestmove is None:
         line = client._line(deadline)
         client.lines.append(line)
+        if fallback is None and is_fallback_record(line):
+            fallback = line
         if line.startswith("info "):
             tokens = line.split()
             for name in ("depth", "nodes"):
@@ -234,6 +263,9 @@ def _search(client: UciProcess, record: PositionRecord) -> tuple[int, int, float
         elif line.startswith("bestmove "):
             fields = line.split()
             bestmove = fields[1] if len(fields) > 1 else "0000"
+    if fallback is not None:
+        raise EvaluatorFallbackError(
+            f"{record.identifier}: engine reported NNUE runtime fallback: {fallback}")
     return depth, nodes, (time.monotonic() - start) * 1000, bestmove
 
 
@@ -263,6 +295,7 @@ def run(args: argparse.Namespace, *, invocation: Sequence[str] | None = None) ->
     rows: list[tuple[str, ...]] = []
     failures = 0
     blockers = 0
+    evaluator_fallback = False
 
     def add(kind, key, value, unit="", status="pass", details=""):
         rows.append((str(kind), str(key), str(value), str(unit), str(status), str(details)))
@@ -428,6 +461,11 @@ def run(args: argparse.Namespace, *, invocation: Sequence[str] | None = None) ->
                                     f"acceptable={','.join(record.expected)};bestmove={move}")
                                 if not tactical: failures += 1
                             if not accepted: failures += 1
+                        except EvaluatorFallbackError as error:
+                            all_search_complete = False; evaluator_fallback = True; blockers += 1
+                            add("blocker", "evaluator_fallback", "contaminated", "status", "blocked", str(error))
+                            engine_usable = False
+                            break
                         except Exception as error:
                             all_search_complete = False; failures += 1
                             add("search", key, "failed", "status", "fail", str(error))
@@ -435,6 +473,14 @@ def run(args: argparse.Namespace, *, invocation: Sequence[str] | None = None) ->
                             break
                     if not engine_usable:
                         break
+                if engine_usable:
+                    try:
+                        _verify_runtime_backend(engine_client)
+                    except Exception as error:
+                        all_search_complete = False; blockers += 1
+                        evaluator_fallback = evaluator_fallback or isinstance(error, EvaluatorFallbackError)
+                        add("blocker", "evaluator_fallback" if isinstance(error, EvaluatorFallbackError)
+                            else "post_run_verification", "contaminated", "status", "blocked", str(error))
                 diagnostics = engine_client.close()
                 engine_stderr = diagnostics
                 engine_client = None
@@ -442,6 +488,8 @@ def run(args: argparse.Namespace, *, invocation: Sequence[str] | None = None) ->
                     add("diagnostics", "engine_stderr", diagnostics.strip()[-8000:], "text")
         except Exception as error:
             blockers += 1; all_search_complete = False
+            if isinstance(error, EvaluatorFallbackError):
+                evaluator_fallback = True
             add("blocker", "engine_process", "failed", "status", "blocked", str(error))
             if engine_client is not None:
                 engine_stderr = engine_client.close(); engine_client = None
@@ -453,21 +501,26 @@ def run(args: argparse.Namespace, *, invocation: Sequence[str] | None = None) ->
 
     add("summary", "search_complete", str(all_search_complete).lower(), "bool", "pass" if all_search_complete else "fail")
     add("summary", "tactical_failure_count", failures, "count", "pass" if failures == 0 else "fail")
+    add("summary", "evaluator_fallback", str(evaluator_fallback).lower(), "bool", "blocked" if evaluator_fallback else "pass")
     add("summary", "blocker_count", blockers, "count", "pass" if blockers == 0 else "blocked")
     try:
         report_inputs = [path for path in (engine_path, network_path, manifest, helper,
                                             *(path for _, path in suite_paths), *code_paths)
                          if path is not None and path.is_file()]
+        if manifest is not None:
+            # Checkpoint, dataset/config manifests, membership, labeled sources and
+            # dataset files named (transitively) by the candidate manifest.
+            report_inputs.extend(transitive_provenance_paths([manifest]))
         try:
             validate_artifact_paths(report_inputs, (output,))
         except ValueError as error:
-            blockers += 1
-            add("blocker", "report_path", output, "path", "blocked", str(error))
-            output = Path(__file__).resolve().parents[2] / "build/nnue-bench-results.tsv"
-            validate_artifact_paths(report_inputs, (output,))
-            rows[-2] = ("summary", "blocker_count", str(blockers), "count", "blocked", f"{blockers} blocker(s)")
+            # Never redirect the report silently: a colliding request is rejected.
+            raise ReportPathRejected(f"report path rejected: {error}") from error
         _write(output, rows)
         print(f"NNUE benchmark report: {output}")
+    except ReportPathRejected as error:
+        print(f"benchmark report REJECTED, nothing written: {error}", file=sys.stderr)
+        return 1
     except Exception as error:
         print(f"unable to publish benchmark TSV {output}: {error}", file=sys.stderr)
         return 1

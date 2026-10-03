@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from training.run_record import build_run_record
+from training.run_record import build_run_record, continuation_differences
 
 
 class RunRecordTest(unittest.TestCase):
@@ -26,6 +26,24 @@ class RunRecordTest(unittest.TestCase):
         self.assertIn("python", record["dependencies"])
         self.assertIn("deterministic", record)
         self.assertIn("threads", record)
+
+    def test_continuation_differences_detect_code_threads_and_missing_parent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            code = Path(directory) / "loss.py"
+            code.write_text("a\n")
+            parent = build_run_record(tool="t", config={}, code_paths=[code])
+            self.assertEqual(continuation_differences(parent, parent), [])
+            code.write_text("b\n")
+            child = build_run_record(tool="t", config={}, code_paths=[code],
+                                     resume={"start_epoch": 1})
+        self.assertEqual(child["resume"], {"start_epoch": 1})
+        child["threads"] = {**child["threads"], "torch_intraop": 99}
+        child["deterministic"] = not parent["deterministic"]
+        self.assertEqual(continuation_differences(parent, child), [
+            "code changed: loss.py", "threads changed: torch_intraop",
+            "deterministic setting changed"])
+        self.assertEqual(continuation_differences(None, child),
+                         ["parent run record is missing or unsupported"])
 
 
 if __name__ == "__main__":

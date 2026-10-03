@@ -1,8 +1,12 @@
 #pragma once
 
+#include <array>
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 
 #include "chess/position.hpp"
 #include "nnue/accumulator.hpp"
@@ -31,8 +35,24 @@ public:
 
     void set_nnue(std::shared_ptr<const nnue::NnueNetwork> network) noexcept;
     void clear_nnue() noexcept;
+    // True when an NNUE network is configured, even if its session has
+    // failed and evaluations are now served by the classical fallback.
     bool uses_nnue() const noexcept;
     std::uint64_t generation() const noexcept { return generation_; }
+    // Revision of the installed network contents (0 without NNUE).
+    std::uint64_t network_revision() const noexcept;
+
+    // NNUE session failure contract: the first inference exception marks the
+    // configured NNUE session failed. From then on, every evaluation uses the
+    // classical evaluator until set_nnue/clear_nnue/assignment starts a new
+    // session, so a failed session never alternates evaluator contracts.
+    bool nnue_failed() const noexcept;
+    // Number of evaluations served by the classical fallback in this session.
+    std::uint64_t fallback_count() const noexcept;
+    // "nnue", "classical", or "classical_fallback" (failed NNUE session).
+    const char* active_backend() const noexcept;
+    // Bounded reason recorded at the first failure; empty when not failed.
+    std::string failure_reason() const;
 
     Score evaluate_fast(const chess::Position& position) const;
     Score evaluate_fast(const chess::Position& position,
@@ -41,8 +61,18 @@ public:
     nnue::Accumulator make_accumulator() const noexcept;
 
 private:
+    static constexpr std::size_t kReasonCapacity = 160;
+
+    Score fallback(const chess::Position& position,
+                   const char* reason) const;
+    void copy_failure_state(const Evaluator& other) noexcept;
+    void reset_failure_state() noexcept;
+
     std::shared_ptr<const nnue::NnueNetwork> network_;
     std::uint64_t generation_ = 0;
+    mutable std::atomic<bool> failed_{false};
+    mutable std::atomic<std::uint64_t> fallback_count_{0};
+    mutable std::array<char, kReasonCapacity> failure_reason_{};
 };
 
 }  // namespace eval

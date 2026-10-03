@@ -273,6 +273,56 @@ class ExportTest(unittest.TestCase):
                 )
             self.assertEqual(checkpoint.read_text(encoding="utf-8"), "{}\n")
 
+    def _provenance_fixture(self, root):
+        labels, membership = root / "labels.jsonl", root / "membership.json"
+        labels.write_bytes(b"labels\n")
+        membership.write_bytes(b"membership\n")
+        dataset = root / "dataset.json"
+        dataset.write_text(json.dumps({
+            "score_contract": {"target_scale": 0.01},
+            "inputs": {"labeled_positions": {"path": "labels.jsonl", "sha256": "0" * 64}},
+            "split_membership": {"path": "membership.json", "sha256": "0" * 64}}))
+        digest = hashlib.sha256(dataset.read_bytes()).hexdigest()
+        checkpoint = root / "checkpoint.json"
+        checkpoint.write_text(json.dumps({
+            "state_dict": fixture_state_dict(),
+            "config": {"seed": 7, "feature_count": 40960, "accumulator_size": 4, "hidden_size": 2},
+            "dataset_manifest_sha256": digest,
+            "metadata": {"dataset_manifest": {"path": dataset.name, "sha256": digest}}}))
+        return checkpoint, dataset, labels, membership
+
+    def test_export_rejects_transitive_input_destinations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            checkpoint, dataset, labels, membership = self._provenance_fixture(root)
+            (root / "link.json").symlink_to(membership)
+            before = {path: path.read_bytes() for path in (checkpoint, dataset, labels, membership)}
+            cases = (
+                (membership, root / "ok.json"),                       # payload over membership
+                (root / "ok.nnue", labels),                            # sidecar over labeled source
+                (root / "sub" / ".." / "labels.jsonl", root / "ok.json"),  # relative path
+                (root / "ok.nnue", root / "link.json"),                # symlink to membership
+                (root / "ok.nnue", dataset),                           # dataset manifest
+            )
+            for output, manifest in cases:
+                with self.subTest(output=str(output), manifest=str(manifest)):
+                    with self.assertRaisesRegex(ValueError, "collid"):
+                        export_checkpoint(checkpoint, output, manifest, transformer_scale=0.25,
+                                          dense_scale=0.25, output_scale=100.0)
+                    for path, data in before.items():
+                        self.assertEqual(path.read_bytes(), data)
+            self.assertFalse((root / "ok.nnue").exists())
+            self.assertFalse((root / "ok.json").exists())
+
+    def test_export_publishes_when_outputs_are_distinct_from_transitive_inputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            checkpoint, dataset, labels, membership = self._provenance_fixture(root)
+            export_checkpoint(checkpoint, root / "ok.nnue", root / "ok.json",
+                              transformer_scale=0.25, dense_scale=0.25, output_scale=100.0)
+            self.assertTrue((root / "ok.nnue").is_file())
+            self.assertEqual(labels.read_bytes(), b"labels\n")
+
     def test_export_rejects_changed_local_dataset_manifest(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

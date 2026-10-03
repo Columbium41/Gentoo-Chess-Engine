@@ -19,6 +19,20 @@ from training.import_pgn import (
 
 MASTER_GAME_SOURCE = 1
 MANIFEST_VERSION = 1
+# Sampling policy version 2 ply convention (shared by master sampling, self-play,
+# and continuation augmentation):
+#   ply             = plies since the supplied root position (root = 0). It drives
+#                     min_ply, sample_every, descendant offsets, and PGN replay.
+#   root_ply_offset = the root FEN's game ply: 2 * (fullmove - 1) + (1 if black
+#                     to move else 0). It is 0 for startpos.
+#   game_ply        = root_ply_offset + ply, the absolute game ply of the board.
+#                     Phase classification uses game_ply.
+# Version 1 used ply for phase, which mislabeled custom roots with fullmove > 1.
+SAMPLE_POLICY_VERSION = 2
+PLY_CONVENTION = (
+    "ply=plies since root; root_ply_offset=FEN game-ply offset; "
+    "game_ply=root_ply_offset+ply; phase uses game_ply"
+)
 _MASK64 = (1 << 64) - 1
 _SPLITMIX_INCREMENT = 0x9E3779B97F4A7C15
 
@@ -33,6 +47,8 @@ class SampledPosition:
     zobrist: int
     source: int
     phase: str
+    root_ply_offset: int = 0
+    game_ply: int = 0
 
 
 def _splitmix64(state: int) -> tuple[int, int]:
@@ -99,6 +115,13 @@ def zobrist_key(board) -> int:
     return key & _MASK64
 
 
+def game_ply_of(board) -> int:
+    """Absolute game ply implied by a board's fullmove number and side to move."""
+    import chess
+
+    return 2 * (board.fullmove_number - 1) + (1 if board.turn == chess.BLACK else 0)
+
+
 def _phase(board, ply: int) -> str:
     import chess
 
@@ -154,7 +177,7 @@ def sample_positions(
     seen: set[int] = set()
     records: list[SampledPosition] = []
 
-    def maybe_add(game: ImportedGame, board, ply: int) -> None:
+    def maybe_add(game: ImportedGame, board, ply: int, offset: int) -> None:
         if ply < min_ply or (ply - min_ply) % sample_every != 0:
             return
         if sample_rate < 1.0 and chooser.random() >= sample_rate:
@@ -171,13 +194,16 @@ def sample_positions(
                 ply=ply,
                 zobrist=key,
                 source=MASTER_GAME_SOURCE,
-                phase=_phase(board, ply),
+                phase=_phase(board, offset + ply),
+                root_ply_offset=offset,
+                game_ply=offset + ply,
             )
         )
 
     for game in _game_iter(games_or_path):
         board = chess.Board(game.initial_fen)
-        maybe_add(game, board, 0)
+        offset = game_ply_of(board)
+        maybe_add(game, board, 0, offset)
         for ply, uci in enumerate(game.moves, 1):
             move = chess.Move.from_uci(uci)
             if move not in board.legal_moves:
@@ -185,7 +211,7 @@ def sample_positions(
                     f"game {game.game_id}: illegal move {uci} at ply {ply}"
                 )
             board.push(move)
-            maybe_add(game, board, ply)
+            maybe_add(game, board, ply, offset)
 
     return records
 
@@ -244,6 +270,8 @@ def build_manifest(
         "python_chess_version": chess_version,
         "source": {"code": MASTER_GAME_SOURCE, "name": "master-game"},
         "sample_policy": {
+            "version": SAMPLE_POLICY_VERSION,
+            "ply_convention": PLY_CONVENTION,
             "deduplicate": deduplicate,
             "min_ply": min_ply,
             "sample_every": sample_every,
@@ -304,7 +332,10 @@ def sample_master_games(
 __all__ = [
     "MANIFEST_VERSION",
     "MASTER_GAME_SOURCE",
+    "PLY_CONVENTION",
+    "SAMPLE_POLICY_VERSION",
     "SampledPosition",
+    "game_ply_of",
     "build_manifest",
     "sample_master_games",
     "sample_positions",

@@ -54,6 +54,7 @@ def build_run_record(
     invocation_source: str = "captured",
     input_paths: Mapping[str, Path] | None = None,
     code_paths: Iterable[Path] = (),
+    resume: Mapping[str, object] | None = None,
 ) -> dict[str, Any]:
     """Capture configuration, invocation, source/input hashes, and runtime IDs."""
     if invocation_source not in {"captured", "reconstructed"}:
@@ -84,7 +85,7 @@ def build_run_record(
     torch_threads, torch_interop_threads, torch_deterministic = _torch_settings()
     if deterministic is None:
         deterministic = torch_deterministic
-    return {
+    record = {
         "run_record_version": 1,
         "tool": tool,
         "config": config_value,
@@ -106,6 +107,42 @@ def build_run_record(
         },
         "deterministic": deterministic,
     }
+    if resume is not None:
+        record["resume"] = dict(resume)
+    return record
 
 
-__all__ = ["build_run_record"]
+def continuation_differences(previous: object, current: Mapping[str, Any]) -> list[str]:
+    """List behavior, dependency, determinism, and thread differences between records.
+
+    Code is compared by file name so relocating a checkout is not a difference.
+    An absent or malformed parent record is itself a difference.
+    """
+    if not isinstance(previous, Mapping) or previous.get("run_record_version") != 1:
+        return ["parent run record is missing or unsupported"]
+    differences = []
+
+    def names(record: Mapping[str, Any]) -> dict[str, object]:
+        code = record.get("code")
+        return {Path(path).name: digest for path, digest in code.items()} \
+            if isinstance(code, Mapping) else {}
+
+    old_code, new_code = names(previous), names(current)
+    for name in sorted(old_code.keys() | new_code.keys()):
+        if old_code.get(name) != new_code.get(name):
+            differences.append(f"code changed: {name}")
+    for section, keys in (("dependencies", None), ("threads", ("torch_intraop",
+                          "torch_interop", "environment"))):
+        old, new = previous.get(section), current.get(section)
+        if not isinstance(old, Mapping) or not isinstance(new, Mapping):
+            differences.append(f"{section} missing from parent run record")
+            continue
+        for key in sorted(set(keys or (old.keys() | new.keys()))):
+            if old.get(key) != new.get(key):
+                differences.append(f"{section} changed: {key}")
+    if previous.get("deterministic") != current.get("deterministic"):
+        differences.append("deterministic setting changed")
+    return differences
+
+
+__all__ = ["build_run_record", "continuation_differences"]

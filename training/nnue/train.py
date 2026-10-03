@@ -15,14 +15,18 @@ from pathlib import Path
 import torch
 
 from ..artifacts import publish_artifacts, validate_artifact_paths
-from ..run_record import build_run_record
+from ..run_record import build_run_record, continuation_differences
 from .dataset import (DATASET_FEATURE_LAYOUT_ID, DATASET_HEADER_SIZE, DATASET_MAGIC,
-                      DATASET_RECORD_SIZE, DATASET_VERSION, read_dataset)
+                      DATASET_RECORD_SIZE, DATASET_VERSION, read_dataset,
+                      read_validated_boards)
+from .features import board_pieces, feature_indices
 from .manifest import MANIFEST_VERSION, _resolve_manifest_path, verify_split_membership
 from .model import NnueModel, validate_training_architecture
+from .sample_positions import _phase
 from .spec import ACCUMULATOR_SIZE, FEATURE_COUNT, HIDDEN_SIZE
-from .validate import (EVALUATION_GROUP_DEFINITIONS, METRIC_VERSION, _examples,
-                       _predictions, validate_model)
+from .terminal_mask import MASK_KIND, MASK_VERSION, load_terminal_mask
+from .validate import (_MATERIAL_VALUES, EVALUATION_GROUP_DEFINITIONS, METRIC_VERSION,
+                       _examples, _predictions, validate_model)
 
 
 DEFAULT_DECISIVE_THRESHOLD = 0.25
@@ -31,6 +35,12 @@ DEFAULT_SELECTION_METRIC = "mse"
 SHUFFLE_BUFFER_SIZE = 4096
 MAX_ACCUMULATOR_SIZE = 256
 MAX_HIDDEN_SIZE = 32
+DEFAULT_MATERIAL_ANCHOR_COEFFICIENT = 0.0
+DEFAULT_MATERIAL_ANCHOR_DENOMINATOR_CP = 800.0
+MATERIAL_ANCHOR_PIECE_VALUES_CP = {"pawn": 100, "knight": 320, "bishop": 330,
+                                   "rook": 500, "queen": 900, "king": 0}
+# Indexed by python-chess piece type (1 = pawn ... 6 = king).
+_ANCHOR_VALUES_CP = (0, 100, 320, 330, 500, 900, 0)
 
 
 def _sha256(path: Path) -> str:
@@ -120,6 +130,82 @@ def _training_loss(predictions, targets, *, decisive_threshold: float,
     return loss
 
 
+def stm_material_cp(pieces, white_to_move: bool) -> int:
+    """Physical material balance in centipawns from the side to move's view."""
+    white = sum(_ANCHOR_VALUES_CP[piece_type] * (1 if color else -1)
+                for _, piece_type, color in pieces)
+    return white if white_to_move else -white
+
+
+def material_anchor_target(material_cp: float, denominator_cp: float) -> float:
+    return math.tanh(material_cp / denominator_cp)
+
+
+def _material_anchor_loss(predictions, anchor_targets, eligible):
+    """Mean squared anchor error over eligible rows; zero for a batch without any."""
+    if not bool(eligible.any()):
+        return predictions.sum() * 0.0
+    loss = torch.mean((predictions[eligible] - anchor_targets[eligible]) ** 2)
+    if not torch.isfinite(loss):
+        raise ValueError("material anchor loss must be finite")
+    return loss
+
+
+def _anchor_examples(path: Path, batch_size: int):
+    """``validate._examples`` tuples extended with ``(row, zobrist, stm_material_cp)``.
+
+    The first seven fields are built exactly as in ``validate._examples`` so
+    predictions and teacher targets are unchanged; the suffix only feeds the
+    auxiliary material-anchor term and its terminal-mask lookup.
+    """
+    batch = []
+    for row, (record, board) in enumerate(read_validated_boards(path)):
+        pieces = board_pieces(board)
+        white, black = feature_indices(board, pieces)
+        material = sum(_MATERIAL_VALUES[piece_type] * (1 if color else -1)
+                       for _, piece_type, color in pieces)
+        white_to_move = bool(record.side_to_move)
+        batch.append((white, black, white_to_move, record.target,
+                      str(record.source), _phase(board, record.ply), material,
+                      row, record.zobrist, stm_material_cp(pieces, white_to_move)))
+        if len(batch) == batch_size:
+            yield batch
+            batch = []
+    if batch:
+        yield batch
+
+
+def _material_anchor_config(sidecar: Path, train: Path, manifest: Path, *,
+                            coefficient: float, denominator_cp: float):
+    """Load the train-split terminal mask and describe every anchor parameter."""
+    mask = load_terminal_mask(sidecar, "train", train, dataset_manifest=manifest)
+    payload = json.loads(sidecar.read_text(encoding="utf-8"))
+    entry = payload["splits"]["train"]
+    policy_hash = hashlib.sha256(json.dumps(
+        payload["policy"], sort_keys=True, separators=(",", ":"),
+        ensure_ascii=False, allow_nan=False).encode()).hexdigest()
+    return mask, {
+        "objective": "teacher_weighted_mse + coefficient * material_anchor_mse",
+        "coefficient": coefficient,
+        "denominator_cp": denominator_cp,
+        "target": "tanh(stm_material_cp / denominator_cp)",
+        "piece_values_cp": dict(MATERIAL_ANCHOR_PIECE_VALUES_CP),
+        "perspective": "side_to_move",
+        "reduction": "mean over terminal-mask-eligible rows of each minibatch; "
+                     "zero for a minibatch without eligible rows",
+        "terminal_mask": {
+            "kind": MASK_KIND, "mask_version": MASK_VERSION,
+            "sidecar_sha256": _sha256(sidecar),
+            "dataset_manifest_sha256": payload["inputs"]["dataset_manifest"]["sha256"],
+            "policy_sha256": policy_hash,
+            "eligible_status": payload["policy"]["eligible_status"],
+            "split": "train", "nnd_sha256": mask.nnd_sha256,
+            "zobrist_sequence_sha256": entry["zobrist_sequence_sha256"],
+            "records": entry["records"], "eligible_records": entry["eligible_records"],
+            "excluded_records": entry["excluded_records"]},
+    }
+
+
 def _latest_path(checkpoint: Path) -> Path:
     return checkpoint.with_name(f"{checkpoint.stem}.latest{checkpoint.suffix}")
 
@@ -192,10 +278,10 @@ def _publish_torch_and_json(torch_payload: dict, json_payload: dict,
 
 
 def _bounded_shuffle(path: Path, batch_size: int, buffer_size: int,
-                     rng: random.Random):
+                     rng: random.Random, examples=None):
     """Shuffle a stream with at most buffer_size feature examples resident."""
     buffer = []
-    for batch in _examples(path, batch_size):
+    for batch in (examples or _examples)(path, batch_size):
         for example in batch:
             if len(buffer) < buffer_size:
                 buffer.append(example)
@@ -227,7 +313,10 @@ def train_model(train: Path, validation: Path, manifest: Path, checkpoint: Path,
                 decisive_weight: float = DEFAULT_DECISIVE_WEIGHT,
                 selection_metric: str = DEFAULT_SELECTION_METRIC,
                 ordering: str = "fixed", shuffle_buffer_size: int = SHUFFLE_BUFFER_SIZE,
-                patience: int | None = None, invocation: list[str] | None = None):
+                patience: int | None = None, invocation: list[str] | None = None,
+                new_experiment: bool = False, terminal_mask: Path | None = None,
+                material_anchor_coefficient: float = DEFAULT_MATERIAL_ANCHOR_COEFFICIENT,
+                material_anchor_denominator_cp: float = DEFAULT_MATERIAL_ANCHOR_DENOMINATOR_CP):
     """Train through ``epochs`` total epochs, selecting the lowest validation metric."""
     if not isinstance(epochs, int) or isinstance(epochs, bool) or epochs < 1:
         raise ValueError("epochs and batch_size must be positive integers")
@@ -255,14 +344,27 @@ def train_model(train: Path, validation: Path, manifest: Path, checkpoint: Path,
     if patience is not None and (not isinstance(patience, int) or isinstance(patience, bool)
                                  or patience < 1):
         raise ValueError("patience must be a positive integer or None")
+    if (isinstance(material_anchor_coefficient, bool)
+            or not math.isfinite(material_anchor_coefficient)
+            or material_anchor_coefficient < 0):
+        raise ValueError("material_anchor_coefficient must be finite and non-negative")
+    if (isinstance(material_anchor_denominator_cp, bool)
+            or not math.isfinite(material_anchor_denominator_cp)
+            or material_anchor_denominator_cp <= 0):
+        raise ValueError("material_anchor_denominator_cp must be finite and positive")
+    if material_anchor_coefficient > 0 and terminal_mask is None:
+        raise ValueError("a material anchor requires a terminal mask sidecar")
 
     train, validation, manifest, checkpoint = map(
         lambda item: Path(item).expanduser().resolve(strict=False),
         (train, validation, manifest, checkpoint))
+    if terminal_mask is not None:
+        terminal_mask = Path(terminal_mask).expanduser().resolve(strict=False)
     latest, metrics_path = _latest_path(checkpoint), _metrics_path(checkpoint)
     source_paths = _manifest_source_paths(manifest)
     validate_artifact_paths(
-        (train, validation, manifest, *source_paths),
+        (train, validation, manifest, *source_paths,
+         *(() if terminal_mask is None else (terminal_mask,))),
         (checkpoint, latest, metrics_path),
     )
     # This is a source + record + game/root-game proof, before any model creation.
@@ -281,6 +383,14 @@ def train_model(train: Path, validation: Path, manifest: Path, checkpoint: Path,
               "shuffle_buffer_size": shuffle_buffer_size, "patience": patience}
     if fixture_only:
         config["fixture_only"] = True
+    anchor_mask = None
+    if terminal_mask is not None:
+        # Present only when the anchor is configured, so baseline configs (and
+        # their resume checks) are unchanged.
+        anchor_mask, config["material_anchor"] = _material_anchor_config(
+            terminal_mask, train, manifest,
+            coefficient=float(material_anchor_coefficient),
+            denominator_cp=float(material_anchor_denominator_cp))
     config_bytes = json.dumps(config, sort_keys=True, separators=(",", ":"),
                               ensure_ascii=False, allow_nan=False).encode()
     config_hash = hashlib.sha256(config_bytes).hexdigest()
@@ -306,7 +416,10 @@ def train_model(train: Path, validation: Path, manifest: Path, checkpoint: Path,
         best_score = math.inf
         stale_epochs = 0
         resume_path = latest if latest.exists() else checkpoint
+        resume_info = None
+        saved = None
         if resume:
+            parent_hash = _sha256(resume_path)  # before this run replaces it
             try:
                 saved = torch.load(resume_path, map_location="cpu", weights_only=False)
             except TypeError:
@@ -314,6 +427,9 @@ def train_model(train: Path, validation: Path, manifest: Path, checkpoint: Path,
             if saved["config"] != config or saved["dataset_manifest_sha256"] != manifest_hash:
                 raise ValueError("checkpoint configuration or dataset manifest mismatch")
             start_epoch = saved["epoch"]
+            resume_info = {"parent_checkpoint_path": str(resume_path),
+                           "parent_checkpoint_sha256": parent_hash,
+                           "start_epoch": start_epoch}
             if start_epoch > epochs:
                 raise ValueError("checkpoint epoch exceeds requested epochs")
             model.load_state_dict(saved["model_state_dict"])
@@ -331,7 +447,9 @@ def train_model(train: Path, validation: Path, manifest: Path, checkpoint: Path,
             invocation_source="captured" if invocation is not None else "reconstructed",
             input_paths={"train": train, "validation": validation, "manifest": manifest,
                          **{f"proof_source_{index}": path
-                            for index, path in enumerate(source_paths)}},
+                            for index, path in enumerate(source_paths)},
+                         **({} if terminal_mask is None
+                            else {"terminal_mask": terminal_mask})},
             code_paths=(
                 Path(__file__), Path(__file__).with_name("validate.py"),
                 Path(__file__).with_name("model.py"),
@@ -341,9 +459,24 @@ def train_model(train: Path, validation: Path, manifest: Path, checkpoint: Path,
                 Path(__file__).with_name("sample_positions.py"),
                 Path(__file__).parents[1] / "teacher.py",
                 Path(__file__).with_name("spec.py"),
+                Path(__file__).with_name("terminal_mask.py"),
                 Path(__file__).parents[1] / "run_record.py",
                 Path(__file__).parents[1] / "artifacts.py",
-            ))
+            ), resume=resume_info)
+        if resume_info is not None:
+            parent_record = saved.get("metadata", {}).get("run_record")
+            differences = continuation_differences(parent_record, run_record)
+            if differences and not new_experiment:
+                raise ValueError("incompatible continuation (pass new_experiment/"
+                                 "--new-experiment to declare a new experiment): "
+                                 + "; ".join(differences))
+            parent_resume = (parent_record.get("resume")
+                             if isinstance(parent_record, dict) else None)
+            resume_info.update({
+                "continuation": "new_experiment" if differences else "same_environment",
+                "differences": differences,
+                "parent_resume": parent_resume})
+            run_record["resume"] = resume_info
 
         def identity(epoch: int) -> dict:
             count = split_proof["validation_records"]
@@ -380,11 +513,15 @@ def train_model(train: Path, validation: Path, manifest: Path, checkpoint: Path,
                             if patience is None or stale_epochs < patience else ())
         for epoch in remaining_epochs:
             model.train()
+            source = _examples if anchor_mask is None else _anchor_examples
             if ordering == "shuffle":
-                epoch_examples = _bounded_shuffle(train, batch_size, shuffle_buffer_size, py_rng)
+                epoch_examples = _bounded_shuffle(train, batch_size, shuffle_buffer_size,
+                                                  py_rng, source)
             else:
-                epoch_examples = (example for batch in _examples(train, batch_size)
+                epoch_examples = (example for batch in source(train, batch_size)
                                   for example in batch)
+            totals = {"batches": 0, "rows": 0, "eligible_rows": 0,
+                      "teacher_loss_sum": 0.0, "anchor_loss_sum": 0.0}
             for batch in _batches(epoch_examples, batch_size):
                 targets = torch.tensor([example[3] for example in batch],
                                        dtype=torch.float32, device="cpu")
@@ -393,6 +530,20 @@ def train_model(train: Path, validation: Path, manifest: Path, checkpoint: Path,
                 loss = _training_loss(predictions, targets,
                                       decisive_threshold=decisive_threshold,
                                       decisive_weight=decisive_weight)
+                if anchor_mask is not None:
+                    eligible = torch.tensor(anchor_mask.eligibility(
+                        [example[7] for example in batch],
+                        [example[8] for example in batch]), dtype=torch.bool)
+                    anchor_targets = torch.tensor(
+                        [material_anchor_target(example[9], material_anchor_denominator_cp)
+                         for example in batch], dtype=torch.float32, device="cpu")
+                    anchor = _material_anchor_loss(predictions, anchor_targets, eligible)
+                    totals["batches"] += 1
+                    totals["rows"] += len(batch)
+                    totals["eligible_rows"] += int(eligible.sum())
+                    totals["teacher_loss_sum"] += loss.item()
+                    totals["anchor_loss_sum"] += anchor.item()
+                    loss = loss + material_anchor_coefficient * anchor
                 loss.backward()
                 optimizer.step()
             validation_metrics = validate_model(validation, model, config)
@@ -400,7 +551,15 @@ def train_model(train: Path, validation: Path, manifest: Path, checkpoint: Path,
             if not math.isfinite(metric):
                 raise ValueError("validation selection metric must be finite")
             improved = metric < best_score
-            history.append({"epoch": epoch, "validation": validation_metrics})
+            entry = {"epoch": epoch, "validation": validation_metrics}
+            if anchor_mask is not None and totals["batches"]:
+                entry["training_objective"] = {
+                    "batches": totals["batches"], "rows": totals["rows"],
+                    "anchor_eligible_rows": totals["eligible_rows"],
+                    "mean_batch_teacher_loss": totals["teacher_loss_sum"] / totals["batches"],
+                    "mean_batch_material_anchor_loss":
+                        totals["anchor_loss_sum"] / totals["batches"]}
+            history.append(entry)
             if improved:
                 best_score, best_epoch, stale_epochs = metric, epoch, 0
             else:
@@ -460,6 +619,8 @@ def main(argv=None) -> int:
     parser.add_argument("--accumulator-size", type=int, choices=(64, 256), default=256)
     parser.add_argument("--hidden-size", type=int, choices=(16, 32), default=32)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--new-experiment", action="store_true",
+                        help="allow resuming across changed code/dependency/thread settings")
     parser.add_argument("--selection-metric", choices=("mse", "mae"), default="mse")
     parser.add_argument("--ordering", choices=("fixed", "shuffle"), default="fixed")
     parser.add_argument("--shuffle-buffer-size", type=int, default=SHUFFLE_BUFFER_SIZE)
@@ -468,6 +629,13 @@ def main(argv=None) -> int:
                         default=DEFAULT_DECISIVE_THRESHOLD)
     parser.add_argument("--decisive-weight", type=float,
                         default=DEFAULT_DECISIVE_WEIGHT)
+    parser.add_argument("--terminal-mask", type=Path,
+                        help="terminal-mask sidecar for the training split; enables "
+                             "the material-anchor term")
+    parser.add_argument("--material-anchor-coefficient", type=float,
+                        default=DEFAULT_MATERIAL_ANCHOR_COEFFICIENT)
+    parser.add_argument("--material-anchor-denominator-cp", type=float,
+                        default=DEFAULT_MATERIAL_ANCHOR_DENOMINATOR_CP)
     args = parser.parse_args(argv)
     if (args.accumulator_size, args.hidden_size) not in {(64, 16), (256, 32)}:
         print("training failed: supported dimensions are 64/16 and 256/32", file=sys.stderr)
@@ -478,12 +646,16 @@ def main(argv=None) -> int:
                              learning_rate=args.learning_rate, seed=args.seed,
                              accumulator_size=args.accumulator_size,
                              hidden_size=args.hidden_size, resume=args.resume,
+                             new_experiment=args.new_experiment,
                              selection_metric=args.selection_metric,
                              ordering=args.ordering,
                              shuffle_buffer_size=args.shuffle_buffer_size,
                              patience=args.patience,
                              decisive_threshold=args.decisive_threshold,
                              decisive_weight=args.decisive_weight,
+                             terminal_mask=args.terminal_mask,
+                             material_anchor_coefficient=args.material_anchor_coefficient,
+                             material_anchor_denominator_cp=args.material_anchor_denominator_cp,
                              invocation=list(sys.argv if argv is None else [sys.argv[0], *argv]))
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(f"training failed: {error}", file=sys.stderr)

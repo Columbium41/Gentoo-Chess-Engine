@@ -419,6 +419,24 @@ void report_search(const search::SearchResult& result, bool terminal,
     protocol << '\n' << std::flush;
 }
 
+// Machine-readable evaluator status. A failed NNUE session reports backend
+// classical_fallback; harnesses must treat any such record as contaminated.
+void write_evaluator_status(const eval::Evaluator& evaluator,
+                            std::ostream& protocol) {
+    protocol << "info string evaluator_status backend "
+             << evaluator.active_backend() << " fallback_evals "
+             << evaluator.fallback_count() << '\n';
+}
+
+std::string sanitized(std::string text) {
+    for (auto& character : text) {
+        if (std::iscntrl(static_cast<unsigned char>(character)) != 0) {
+            character = ' ';
+        }
+    }
+    return text;
+}
+
 void report_book_move(chess::Move move, std::ostream& protocol) {
     protocol << "bestmove ";
     write_move(protocol, move);
@@ -441,8 +459,22 @@ int UciController::run(std::istream& input, std::ostream& protocol,
                        std::ostream& diagnostics) {
     auto position = chess::Position::startpos();
     std::mutex protocol_mutex;
+    const auto diagnose_fallback = [&] {
+        if (!evaluator_.nnue_failed() || fallback_diagnosed_) {
+            return;
+        }
+        fallback_diagnosed_ = true;
+        diagnostics << "nnue failure: evaluator fell back to classical for "
+                    << active_nnue_file_.string() << ": "
+                    << sanitized(evaluator_.failure_reason()) << '\n'
+                    << std::flush;
+    };
     search::SearchController search_controller([&](const search::SearchResult& result) {
         const std::lock_guard lock(protocol_mutex);
+        if (evaluator_.nnue_failed()) {
+            diagnose_fallback();
+            write_evaluator_status(evaluator_, protocol);
+        }
         report_search(result, result.best_move.from == result.best_move.to, protocol);
     });
     search_controller.set_evaluator(&evaluator_);
@@ -481,7 +513,12 @@ int UciController::run(std::istream& input, std::ostream& protocol,
             const std::lock_guard lock(protocol_mutex);
             protocol << "info string build type " << chess::build_info::type
                      << " identity " << chess::build_info::identity << '\n';
-            if (evaluator_.uses_nnue()) {
+            write_evaluator_status(evaluator_, protocol);
+            if (evaluator_.nnue_failed()) {
+                diagnose_fallback();
+                protocol << "info string evaluator classical_fallback file "
+                         << active_nnue_file_.string() << '\n';
+            } else if (evaluator_.uses_nnue()) {
                 protocol << "info string evaluator nnue file "
                          << active_nnue_file_.string() << '\n';
             } else {
@@ -492,11 +529,19 @@ int UciController::run(std::istream& input, std::ostream& protocol,
             stop_search();
             const auto score = evaluator_.evaluate(position);
             const std::lock_guard lock(protocol_mutex);
+            const bool nnue_score =
+                evaluator_.uses_nnue() && !evaluator_.nnue_failed();
+            if (evaluator_.nnue_failed()) {
+                diagnose_fallback();
+                write_evaluator_status(evaluator_, protocol);
+            }
             protocol << "info string eval raw_score " << score << " units "
-                     << (evaluator_.uses_nnue() ? "integer_runtime_score"
-                                                : "classical_centipawns")
+                     << (nnue_score ? "integer_runtime_score"
+                                    : "classical_centipawns")
                      << " contract "
-                     << (evaluator_.uses_nnue() ? "nnue-v1" : "classical-v1")
+                     << (nnue_score ? "nnue-v1"
+                         : evaluator_.uses_nnue() ? "classical-fallback-v1"
+                                                  : "classical-v1")
                      << '\n' << std::flush;
         } else if (tokens[0] == "setoption") {
             stop_search();
@@ -527,12 +572,14 @@ int UciController::run(std::istream& input, std::ostream& protocol,
             if (changing_nnue_file) {
                 if (candidate.nnue_file.empty()) {
                     evaluator_.clear_nnue();
+                    fallback_diagnosed_ = false;
                     active_nnue_file_.clear();
                 } else {
                     try {
                         auto network = std::make_shared<const nnue::NnueNetwork>(
                             nnue::WeightFile::load_network(candidate.nnue_file));
                         evaluator_.set_nnue(std::move(network));
+                        fallback_diagnosed_ = false;
                         std::error_code path_error;
                         auto active_path = std::filesystem::absolute(
                             candidate.nnue_file, path_error);

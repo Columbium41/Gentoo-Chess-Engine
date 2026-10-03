@@ -32,6 +32,7 @@ try:
                     if stripped == 'isready' and line.startswith('info string '):
                         assert (line.startswith('info string build type ') or
                                 line.strip() == 'info string evaluator classical' or
+                                line.strip() == 'info string evaluator_status backend classical fallback_evals 0' or
                                 line.startswith('info string evaluator nnue file ')), line
                         continue
                     if line.startswith(end):
@@ -49,6 +50,7 @@ function info_line(line) {
     return line ~ /^info depth [1-9][0-9]* score cp -?[0-9]+ nodes [0-9]+ pv [a-h][1-8][a-h][1-8][qrbn]?( [a-h][1-8][a-h][1-8][qrbn]?)*$/
 }
 /^info string (build type|evaluator) / { next }
+$0 == "info string evaluator_status backend classical fallback_evals 0" { next }
 { protocol_line++ }
 protocol_line == 1 && $0 != "id name chess-engine" { fail() }
 protocol_line == 2 && $0 != "id author chess-engine" { fail() }

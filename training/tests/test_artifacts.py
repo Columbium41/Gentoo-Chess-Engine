@@ -3,7 +3,40 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from training.artifacts import publish_artifacts, validate_artifact_paths
+import json
+
+from training.artifacts import (
+    publish_artifacts, transitive_provenance_paths, validate_artifact_paths,
+)
+
+
+class TransitiveProvenanceTest(unittest.TestCase):
+    def test_follows_nested_manifests_relative_paths_and_cycles(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "sub").mkdir()
+            top, dataset = root / "top.json", root / "sub" / "dataset.json"
+            top.write_text(json.dumps({
+                "checkpoint": {"path": str(root / "ckpt.pt"), "sha256": "0" * 64},
+                "dataset_manifest": {"path": "sub/dataset.json", "sha256": "0" * 64},
+                "config_manifest": "config.json"}))
+            dataset.write_text(json.dumps({
+                "inputs": {"labeled_positions": {"path": "../labels.jsonl", "sha256": "0" * 64}},
+                "split_membership": {"path": str(root / "m.json"), "sha256": "0" * 64},
+                "outputs": {"train": {"path": "train.nnd", "sha256": "0" * 64}},
+                "cycle": {"path": str(top), "sha256": "0" * 64}}))
+            found = {path.resolve() for path in transitive_provenance_paths([top])}
+            for expected in (top, root / "ckpt.pt", dataset, root / "config.json",
+                             root / "labels.jsonl", root / "m.json", root / "sub" / "train.nnd"):
+                self.assertIn(expected.resolve(), found)
+
+    def test_checkpoint_style_documents_are_walked(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            found = transitive_provenance_paths(
+                documents=[({"dataset_manifest": "d.json", "x": [{"path": "p.bin", "sha256": "1"}]}, root)])
+            self.assertEqual({path.resolve() for path in found},
+                             {(root / "d.json").resolve(), (root / "p.bin").resolve()})
 
 
 class ArtifactPublicationTest(unittest.TestCase):

@@ -9,6 +9,7 @@ from pathlib import Path
 
 from training.nnue.export import export_checkpoint
 from training.nnue.format import PAYLOAD_ORDER, read_weight_file
+from training.nnue.parity import parse_helper_tsv
 
 
 FEATURE_COUNT = 40960
@@ -194,13 +195,17 @@ class ExportParityTest(unittest.TestCase):
                 delta=2.0e-5,
             )
 
-    def test_cpp_integration_scores_the_python_exported_fixture(self):
-        binary = Path(
+    @staticmethod
+    def integration_binary():
+        return Path(
             os.environ.get(
                 "NNUE_EXPORT_INTEGRATION_TEST",
                 Path(__file__).resolve().parents[2] / "build" / "nnue_export_integration_test",
             )
         )
+
+    def test_cpp_integration_scores_the_python_exported_fixture(self):
+        binary = self.integration_binary()
         self.assertTrue(
             binary.is_file(),
             f"required nnue_export_integration_test is missing: {binary}; "
@@ -252,6 +257,73 @@ class ExportParityTest(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
+            records = parse_helper_tsv(result.stdout)
+            self.assertEqual(records[("metadata", "helper")]["value"],
+                             "nnue_export_integration_test")
+            self.assertEqual(len(records[("metadata", "build_identity")]["value"]), 64)
+            self.assertEqual(records[("measurement", "case_count")]["value"], "2")
+            self.assertLessEqual(float(records[("measurement", "max_float_drift")]["value"]), 1.0)
+            self.assertLessEqual(float(records[("measurement", "max_integer_drift")]["value"]), 1.0)
+            for key in ("corrupt_payload_rejected", "candidate_float_parity",
+                        "candidate_integer_parity"):
+                self.assertEqual(records[("acceptance", key)]["status"], "pass")
+            self.assertEqual({key for kind, key in records if kind == "case"}, {"1", "2"})
+
+            # A mismatching case is reported with its measured drift, not just an exit code.
+            mismatch = root / "mismatch-cases.tsv"
+            mismatch.write_text(cases.read_text().replace("190.", "193.", 1), encoding="utf-8")
+            result = subprocess.run(
+                [str(binary), str(network), str(mismatch), "1.0", "1.0"],
+                text=True, capture_output=True, check=False,
+            )
+            self.assertEqual(result.returncode, 1)
+            records = parse_helper_tsv(result.stdout)
+            self.assertEqual(records[("acceptance", "candidate_float_parity")]["status"], "fail")
+            self.assertEqual(records[("measurement", "float_failure_count")]["value"], "1")
+            self.assertAlmostEqual(float(records[("measurement", "max_float_drift")]["value"]), 3.0,
+                                   delta=1.0e-3)
+
+    def test_cpp_corruption_fixture_leaves_read_only_candidate_directory_untouched(self):
+        binary = self.integration_binary()
+        self.assertTrue(binary.is_file(), f"required nnue_export_integration_test is missing: {binary}")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            candidate_dir = root / "candidate"
+            candidate_dir.mkdir()
+            checkpoint = root / "checkpoint.json"
+            network = candidate_dir / "candidate.nnue"
+            dataset = root / "dataset.manifest.json"
+            dataset.write_text('{"fixture":"parity","score_contract":{"target_scale":0.01}}\n', encoding="utf-8")
+            dataset_hash = hashlib.sha256(dataset.read_bytes()).hexdigest()
+            checkpoint.write_text(json.dumps({
+                "state_dict": parity_state_dict(),
+                "config": {"seed": 1, "fixture": "parity", "feature_count": FEATURE_COUNT,
+                           "accumulator_size": ACCUMULATOR_SIZE, "hidden_size": HIDDEN_SIZE},
+                "dataset_manifest_sha256": dataset_hash,
+                "metadata": {"dataset_manifest": {"path": dataset.name, "sha256": dataset_hash}},
+            }), encoding="utf-8")
+            export_checkpoint(checkpoint, network, root / "candidate.manifest.json",
+                              transformer_scale=TRANSFORMER_SCALE, dense_scale=DENSE_SCALE,
+                              output_scale=OUTPUT_SCALE)
+            header, values = read_weight_file(network)
+            cases = root / "cases.tsv"
+            write_exported_cases(cases, values, header.output_scale)
+            sentinel = candidate_dir / "candidate.nnue.corrupt"
+            sentinel.write_bytes(b"pre-existing sentinel\n")
+            before = {path.name: path.read_bytes() for path in candidate_dir.iterdir()}
+            try:
+                for mode in (0o755, 0o555):
+                    os.chmod(candidate_dir, mode)
+                    for arguments in ((str(network), str(cases), "1.0", "1.0"), (str(network),)):
+                        with self.subTest(mode=oct(mode), arguments=len(arguments)):
+                            result = subprocess.run([str(binary), *arguments], text=True,
+                                                    capture_output=True, check=False)
+                            self.assertEqual(result.returncode, 0, result.stderr)
+                            self.assertEqual(
+                                {path.name: path.read_bytes() for path in candidate_dir.iterdir()},
+                                before)
+            finally:
+                os.chmod(candidate_dir, 0o755)
 
 
 if __name__ == "__main__":

@@ -34,6 +34,9 @@ private:
     Options options_;
     eval::Evaluator evaluator_;
     std::filesystem::path active_nnue_file_;
+    // One stderr diagnostic per failed NNUE session; guarded by the run
+    // loop's protocol mutex and reset whenever NNUEFile changes.
+    bool fallback_diagnosed_ = false;
     book::OpeningBook opening_book_;
 };
 

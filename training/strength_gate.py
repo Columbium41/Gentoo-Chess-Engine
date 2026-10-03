@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import re
 import sys
 import tempfile
@@ -17,11 +18,14 @@ from training import match
 from training.artifacts import publish_artifacts, validate_artifact_paths
 from training.nnue.network_manifest import verify_network_manifest
 from training.nnue.parity import verify_parity_report
-from training.uci_activation import verify_engine_activation
+from training.uci_activation import (
+    EvaluatorFallbackError, check_info_for_fallback, verify_engine_activation,
+    verify_no_runtime_fallback)
 from training.run_record import build_run_record
 
 
 ROOT = Path(__file__).resolve().parents[1]
+MAX_FAILURE_MESSAGE = 2000
 
 
 def sha256(path):
@@ -152,6 +156,8 @@ def probe(engine_path, network_path, positions, timeout_ms):
         for position in positions:
             board = chess.Board(position["fen"])
             info = engine.analyse(board, chess.engine.Limit(depth=position["depth"]))
+            if network_path is not None:
+                check_info_for_fallback(info)
             pv = info.get("pv", [])
             move = pv[0].uci() if pv else None
             if move is None or pv[0] not in board.legal_moves:
@@ -169,6 +175,9 @@ def probe(engine_path, network_path, positions, timeout_ms):
                                       if mate is not None else
                                       {"kind": "raw_score", "value": score.score(), "units": units}),
                             "depth": info["depth"], "nodes": info["nodes"]})
+        if network_path is not None:
+            # Cumulative isready counter catches fallbacks missed per search.
+            verify_no_runtime_fallback(engine, timeout=timeout_ms / 1000.0)
         return identity, activation, results
     finally:
         engine.quit()
@@ -197,11 +206,90 @@ def rejection_reasons(report):
         for opponent in ("champion", "classical")
     }:
         reasons.append("four staged matches are required")
+    if report.get("evaluator_fallback"):
+        reasons.append("NNUE runtime fallback during fixed-position probe; "
+                       f"evidence is contaminated: {report['evaluator_fallback']['error']}")
+    for item in report.get("matches", []):
+        count = item["summary"].get("evaluator_fallbacks", 0)
+        if count or item["summary"].get("evidence_valid") is False:
+            reasons.append(f"{item['stage']} match against {item['opponent']} had "
+                           f"{count} game(s) with NNUE runtime fallback; evidence is contaminated")
     if report.get("probe_error"):
         reasons.append(f"fixed-position probe failed: {report['probe_error']}")
     if report.get("match_error"):
         reasons.append(f"match execution failed: {report['match_error']}")
     return reasons
+
+
+def _file_identity(path):
+    try:
+        path = Path(path)
+        return {"path": str(path.resolve()),
+                "sha256": sha256(path) if path.is_file() else None}
+    except OSError:
+        return {"path": str(path), "sha256": None}
+
+
+def _publish_preflight_failure(args, invocation, invocation_source, step, error,
+                               inputs, candidate_manifest, staged_results):
+    """Publish a bounded blocked record for a failed prerequisite.
+
+    The record is only written when the requested report path is safe: it
+    must not alias any known input (including references read best-effort from
+    the manifests), must not be a directory, and any prior file there must be
+    writable. Otherwise the original error propagates and prior evidence stays.
+    Never writes a champion record or touches inputs.
+    """
+    references = list(inputs)
+    for manifest in (candidate_manifest, getattr(args, "champion_manifest", None)):
+        try:
+            data = json.loads(Path(manifest).read_text(encoding="utf-8"))
+            references.extend(Path(item["path"]) for item in
+                              (data.get("checkpoint"), data.get("dataset_manifest"),
+                               data.get("config_manifest"))
+                              if isinstance(item, dict) and isinstance(item.get("path"), str))
+        except (OSError, ValueError, AttributeError, TypeError):
+            pass
+    output = args.output
+    try:
+        validate_artifact_paths(references, [output, *staged_results,
+                                             *([args.champion_record] if args.champion_record else [])])
+    except ValueError:
+        raise error
+    if output.is_dir() or (output.exists() and not os.access(output, os.W_OK)):
+        raise error
+    message = f"{type(error).__name__}: {error}"
+    if len(message) > MAX_FAILURE_MESSAGE:
+        message = message[:MAX_FAILURE_MESSAGE] + "...[truncated]"
+    names = ("engine", "classical_engine", "champion_engine", "candidate",
+             "candidate_manifest", "champion", "champion_manifest", "validation",
+             "parity", "integration_binary", "transition_binary", "positions", "openings")
+    values = {"candidate_manifest": candidate_manifest}
+    identities = {}
+    for name in names:
+        path = values.get(name, getattr(args, name, None))
+        if path:
+            identities[name] = _file_identity(path)
+    record = {
+        "schema_version": 1,
+        "record_type": "gate_preflight_failure",
+        "decision": "blocked",
+        "failed_prerequisite": step,
+        "error": message,
+        "rejection_reasons": [f"preflight failed at {step}: {message}"],
+        "invocation": {"argv": list(invocation) if invocation is not None else None,
+                       "source": invocation_source},
+        "identities": identities,
+        "output": str(output.resolve()),
+        "replaced_prior_report_sha256": sha256(output) if output.is_file() else None,
+        "champion_record_updated": False,
+    }
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".strength-gate-", dir=output.parent) as temporary:
+        stage = Path(temporary) / output.name
+        stage.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        publish_artifacts([(stage, output)], manifest_last=output)
+    return record
 
 
 def run_gate(args, *, invocation=None, invocation_source="reconstructed"):
@@ -223,76 +311,88 @@ def run_gate(args, *, invocation=None, invocation_source="reconstructed"):
         raise ValueError("promotion record must differ from gate inputs, match outputs, and report")
     if args.output.resolve() in {Path(path).resolve() for path in inputs}:
         raise ValueError("gate report must differ from gate inputs")
-    candidate = verify_network_manifest(args.candidate, candidate_manifest)
-    champion_manifest = (args.champion_manifest or args.champion.with_suffix(".manifest.json")) if args.champion else None
-    champion = verify_network_manifest(args.champion, champion_manifest) if args.champion else None
-    for verified in (candidate, champion):
-        if verified:
-            inputs.extend(Path(reference["path"]) for reference in
-                          (verified.get("checkpoint"), verified.get("dataset_manifest"),
-                           verified.get("config_manifest"))
-                          if isinstance(reference, dict) and reference.get("path"))
-    validate_artifact_paths(inputs, [args.output, *staged_results,
-                                     *([args.champion_record] if args.champion_record else [])])
-    for path in (args.engine, args.classical_engine, args.champion_engine):
-        if not path.is_file():
-            raise ValueError(f"engine is not a file: {path}")
-    validation = load_validation(args.validation, candidate)
-    parity = verify_parity_report(
-        args.parity, candidate_manifest,
-        integration_binary=args.integration_binary,
-        transition_binary=args.transition_binary,
-        engine_binary=args.engine,
-    )
-    positions = load_positions(args.positions)
-    report = {
-        "run_record": build_run_record(
-            tool="training.strength_gate",
-            config={"positions": str(args.positions.resolve()), "openings": str(args.openings.resolve()),
-                    "short_games": args.short_games, "long_games": args.long_games,
-                    "short_depth": args.short_depth, "long_move_time_ms": args.long_move_time_ms,
-                    "timeout_ms": args.timeout_ms, "max_plies": args.max_plies, "seed": args.seed},
-            seed=args.seed, input_paths={f"input_{i}": Path(path) for i, path in enumerate(inputs)},
-            invocation=invocation, invocation_source=invocation_source,
-            code_paths=[Path(__file__), Path(__file__).parent / "match.py",
-                        Path(__file__).parent / "artifacts.py", Path(__file__).parent / "run_record.py",
-                        Path(__file__).parent / "uci_activation.py",
-                        Path(__file__).parent / "nnue/network_manifest.py",
-                        Path(__file__).parent / "nnue/parity.py",
-                        Path(__file__).parent / "nnue/export.py",
-                        Path(__file__).parent / "nnue/model.py",
-                        Path(__file__).parent / "nnue/features.py",
-                        Path(__file__).parent / "nnue/dataset.py",
-                        Path(__file__).parent / "nnue/spec.py",
-                        Path(__file__).parent / "nnue/format.py"]),
-        "schema_version": 1,
-        "candidate": match.candidate_metadata(args.candidate, candidate_manifest),
-        "champion": (match.candidate_metadata(args.champion, champion_manifest)
-                     if champion else {"name": "classical"}),
-        "validation": validation,
-        "validation_identity": candidate["training"]["validation_identity"],
-        "selection": candidate["training"]["selection"],
-        "validation_path": str(args.validation.resolve()),
-        "validation_sha256": sha256(args.validation),
-        "parity": {"path": str(args.parity.resolve()), "sha256": sha256(args.parity),
-                   "status": parity["status"],
-                   "required_coverage_satisfied": parity["required_coverage_satisfied"],
-                   "binaries": parity["binaries"], "engine": parity["engine"]},
-        "engines": {name: {"path": str(path.resolve()), "sha256": sha256(path)}
-                    for name, path in (("candidate", args.engine),
-                                       ("champion", args.champion_engine),
-                                       ("classical", args.classical_engine))},
-        "config": {"positions": str(args.positions.resolve()),
-                   "positions_sha256": sha256(args.positions),
-                   "openings": str(args.openings.resolve()),
-                   "openings_sha256": sha256(args.openings),
-                   "short_games": args.short_games, "long_games": args.long_games,
-                   "short_depth": args.short_depth,
-                   "long_move_time_ms": args.long_move_time_ms,
-                   "timeout_ms": args.timeout_ms, "max_plies": args.max_plies,
-                   "seed": args.seed},
-        "positions": [], "matches": [],
-    }
+    step = "candidate_manifest"
+    try:
+        candidate = verify_network_manifest(args.candidate, candidate_manifest)
+        step = "champion_manifest"
+        champion_manifest = (args.champion_manifest or args.champion.with_suffix(".manifest.json")) if args.champion else None
+        champion = verify_network_manifest(args.champion, champion_manifest) if args.champion else None
+        for verified in (candidate, champion):
+            if verified:
+                inputs.extend(Path(reference["path"]) for reference in
+                              (verified.get("checkpoint"), verified.get("dataset_manifest"),
+                               verified.get("config_manifest"))
+                              if isinstance(reference, dict) and reference.get("path"))
+        step = "input_artifact_paths"
+        validate_artifact_paths(inputs, [args.output, *staged_results,
+                                         *([args.champion_record] if args.champion_record else [])])
+        step = "engine_files"
+        for path in (args.engine, args.classical_engine, args.champion_engine):
+            if not path.is_file():
+                raise ValueError(f"engine is not a file: {path}")
+        step = "validation_metrics"
+        validation = load_validation(args.validation, candidate)
+        step = "parity"
+        parity = verify_parity_report(
+            args.parity, candidate_manifest,
+            integration_binary=args.integration_binary,
+            transition_binary=args.transition_binary,
+            engine_binary=args.engine,
+        )
+        step = "positions"
+        positions = load_positions(args.positions)
+        step = "report_inputs"
+        report = {
+            "run_record": build_run_record(
+                tool="training.strength_gate",
+                config={"positions": str(args.positions.resolve()), "openings": str(args.openings.resolve()),
+                        "short_games": args.short_games, "long_games": args.long_games,
+                        "short_depth": args.short_depth, "long_move_time_ms": args.long_move_time_ms,
+                        "timeout_ms": args.timeout_ms, "max_plies": args.max_plies, "seed": args.seed},
+                seed=args.seed, input_paths={f"input_{i}": Path(path) for i, path in enumerate(inputs)},
+                invocation=invocation, invocation_source=invocation_source,
+                code_paths=[Path(__file__), Path(__file__).parent / "match.py",
+                            Path(__file__).parent / "artifacts.py", Path(__file__).parent / "run_record.py",
+                            Path(__file__).parent / "uci_activation.py",
+                            Path(__file__).parent / "nnue/network_manifest.py",
+                            Path(__file__).parent / "nnue/parity.py",
+                            Path(__file__).parent / "nnue/export.py",
+                            Path(__file__).parent / "nnue/model.py",
+                            Path(__file__).parent / "nnue/features.py",
+                            Path(__file__).parent / "nnue/dataset.py",
+                            Path(__file__).parent / "nnue/spec.py",
+                            Path(__file__).parent / "nnue/format.py"]),
+            "schema_version": 1,
+            "candidate": match.candidate_metadata(args.candidate, candidate_manifest),
+            "champion": (match.candidate_metadata(args.champion, champion_manifest)
+                         if champion else {"name": "classical"}),
+            "validation": validation,
+            "validation_identity": candidate["training"]["validation_identity"],
+            "selection": candidate["training"]["selection"],
+            "validation_path": str(args.validation.resolve()),
+            "validation_sha256": sha256(args.validation),
+            "parity": {"path": str(args.parity.resolve()), "sha256": sha256(args.parity),
+                       "status": parity["status"],
+                       "required_coverage_satisfied": parity["required_coverage_satisfied"],
+                       "binaries": parity["binaries"], "engine": parity["engine"]},
+            "engines": {name: {"path": str(path.resolve()), "sha256": sha256(path)}
+                        for name, path in (("candidate", args.engine),
+                                           ("champion", args.champion_engine),
+                                           ("classical", args.classical_engine))},
+            "config": {"positions": str(args.positions.resolve()),
+                       "positions_sha256": sha256(args.positions),
+                       "openings": str(args.openings.resolve()),
+                       "openings_sha256": sha256(args.openings),
+                       "short_games": args.short_games, "long_games": args.long_games,
+                       "short_depth": args.short_depth,
+                       "long_move_time_ms": args.long_move_time_ms,
+                       "timeout_ms": args.timeout_ms, "max_plies": args.max_plies,
+                       "seed": args.seed},
+            "positions": [], "matches": [],
+        }
+    except (OSError, UnicodeError, ValueError, KeyError) as error:
+        return _publish_preflight_failure(args, invocation, invocation_source, step, error,
+                                          inputs, candidate_manifest, staged_results)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     staged_files = []
     with tempfile.TemporaryDirectory(prefix=".strength-gate-", dir=args.output.parent) as temporary:
@@ -311,6 +411,9 @@ def run_gate(args, *, invocation=None, invocation_source="reconstructed"):
                                                    for name in probes}}
                                    for index, position in enumerate(positions)]
         except Exception as error:
+            if isinstance(error, EvaluatorFallbackError):
+                report["evaluator_fallback"] = {"stage": "probe",
+                                                "error": f"{type(error).__name__}: {error}"}
             report["probe_error"] = f"{type(error).__name__}: {error}"
 
         if not report.get("probe_error"):
@@ -419,6 +522,10 @@ def main(argv=None):
         report = run_gate(args, invocation=actual_argv, invocation_source="captured")
     except (OSError, UnicodeError, ValueError, KeyError) as error:
         print(f"strength gate failed: {error}", file=sys.stderr)
+        return 2
+    if report["decision"] == "blocked":
+        print(f"strength gate blocked at {report['failed_prerequisite']}: {report['error']}; "
+              f"failure record: {args.output}", file=sys.stderr)
         return 2
     print(f"{report['decision']}: {args.output}")
     return 0 if report["decision"] == "promote" else 1

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <vector>
@@ -64,6 +65,10 @@ public:
     const NetworkParameters& parameters() const noexcept {
         return parameters_;
     }
+    // Process-unique, nonzero revision. Construction, copy/move assignment,
+    // and being moved from all assign a fresh value, so caches keyed by it
+    // (e.g. search TT invalidation) never reuse scores from replaced contents.
+    std::uint64_t revision() const noexcept { return revision_; }
 
 private:
     friend class Accumulator;
@@ -72,6 +77,7 @@ private:
 
     NetworkParameters parameters_;
     std::shared_ptr<const NetworkIdentity> identity_;
+    std::uint64_t revision_ = 0;
 };
 
 }  // namespace nnue

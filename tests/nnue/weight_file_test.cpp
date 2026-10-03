@@ -230,6 +230,38 @@ int main() {
     truncated.pop_back();
     assert_rejected(path.string() + ".truncated", truncated, "truncated");
 
+    auto trailing = bytes;
+    trailing.push_back(0);
+    assert_rejected(path.string() + ".trailing", trailing, "trailing");
+
+    assert_rejected(path.string() + ".empty", {}, "truncated header");
+    assert_rejected(path.string() + ".short-header",
+                    std::vector<std::uint8_t>(bytes.begin(), bytes.begin() + 40),
+                    "truncated header");
+
+    // A header-only file claiming an enormous payload is rejected from the
+    // header alone, without allocating the claimed payload.
+    auto huge_claim = std::vector<std::uint8_t>(
+        bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(kHeaderSize));
+    for (std::size_t index = 0; index < 8; ++index) {
+        huge_claim[40 + index] = 0xffU;
+    }
+    assert_rejected(path.string() + ".huge", huge_claim,
+                    "payload size does not match dimensions");
+
+    auto header_only = std::vector<std::uint8_t>(
+        bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(kHeaderSize));
+    assert_rejected(path.string() + ".header-only", header_only,
+                    "truncated payload");
+
+    auto infinite_output_scale = bytes;
+    infinite_output_scale[36] = 0;
+    infinite_output_scale[37] = 0;
+    infinite_output_scale[38] = 0x80U;
+    infinite_output_scale[39] = 0x7fU;
+    assert_rejected(path.string() + ".inf-scale", infinite_output_scale,
+                    "invalid quantization scale");
+
     auto bad_checksum = bytes;
     bad_checksum[kHeaderSize] ^= 1U;
     assert_rejected(path.string() + ".bad-checksum", bad_checksum,

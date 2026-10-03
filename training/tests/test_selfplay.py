@@ -10,6 +10,7 @@ from unittest.mock import patch
 import training.selfplay as selfplay_module
 from training.selfplay import (
     SELFPLAY_SOURCE,
+    SelfPlayEvaluatorFallback,
     SelfPlayProcessError,
     SelfPlayProtocolError,
     SelfPlayTimeout,
@@ -115,7 +116,7 @@ class SelfPlayTest(unittest.TestCase):
         path.write_text(
             f"#!{sys.executable}\n"
             "import sys, chess\n"
-            "fen = chess.STARTING_FEN\n"
+            "board = chess.Board()\n"
             "network = ''\n"
             "for raw_command in sys.stdin:\n"
             "    command = raw_command.strip()\n"
@@ -132,10 +133,12 @@ class SelfPlayTest(unittest.TestCase):
             "        else:\n"
             "            print('info string evaluator classical', flush=True)\n"
             "        print('readyok', flush=True)\n"
-            "    elif command.startswith('position fen '):\n"
-            "        fen = command[len('position fen '):]\n"
+            "    elif command.startswith('position '):\n"
+            "        head, _, moves = command[len('position '):].partition(' moves ')\n"
+            "        board = chess.Board() if head == 'startpos' else chess.Board(head[len('fen '):])\n"
+            "        for token in moves.split():\n"
+            "            board.push_uci(token)\n"
             "    elif command.startswith('go depth '):\n"
-            "        board = chess.Board(fen)\n"
             "        print('bestmove ' + sorted(move.uci() for move in board.legal_moves)[0], flush=True)\n"
             "    elif command == 'quit':\n"
             "        break\n",
@@ -143,6 +146,86 @@ class SelfPlayTest(unittest.TestCase):
         )
         path.chmod(0o755)
         return path
+
+    def make_status_engine(self, mode: str) -> Path:
+        """Board-aware NNUE fake that reports evaluator_status records.
+
+        mode: healthy | mid (fallback record before 2nd bestmove) |
+        silent (counter becomes nonzero but no per-search record).
+        """
+        path = Path(self.directory.name) / f"status-engine-{mode}.py"
+        path.write_text(
+            f"#!{sys.executable}\n"
+            "import sys, chess\n"
+            f"mode = {mode!r}\n"
+            "board = chess.Board()\n"
+            "network = ''\n"
+            "searches = 0\n"
+            "for raw_command in sys.stdin:\n"
+            "    command = raw_command.strip()\n"
+            "    if command == 'uci':\n"
+            "        print('id name Status Fake', flush=True)\n"
+            "        print('option name NNUEFile type string default <empty>', flush=True)\n"
+            "        print('uciok', flush=True)\n"
+            "    elif command.startswith('setoption name NNUEFile value '):\n"
+            "        network = command.split(' value ', 1)[1]\n"
+            "    elif command == 'isready':\n"
+            "        bad = mode != 'healthy' and searches >= 2\n"
+            "        backend = 'classical_fallback' if bad else 'nnue'\n"
+            "        print('info string evaluator_status backend ' + backend + ' fallback_evals ' + ('5' if bad else '0'), flush=True)\n"
+            "        print('info string build type Release identity " + "c" * 64 + "', flush=True)\n"
+            "        print('info string evaluator nnue file ' + network, flush=True)\n"
+            "        print('readyok', flush=True)\n"
+            "    elif command.startswith('position '):\n"
+            "        head, _, moves = command[len('position '):].partition(' moves ')\n"
+            "        board = chess.Board() if head == 'startpos' else chess.Board(head[len('fen '):])\n"
+            "        for token in moves.split():\n"
+            "            board.push_uci(token)\n"
+            "    elif command.startswith('go depth '):\n"
+            "        searches += 1\n"
+            "        if mode == 'mid' and searches == 2:\n"
+            "            print('info string evaluator_status backend classical_fallback fallback_evals 1', flush=True)\n"
+            "        print('bestmove ' + sorted(move.uci() for move in board.legal_moves)[0], flush=True)\n"
+            "    elif command == 'quit':\n"
+            "        break\n",
+            encoding="utf-8",
+        )
+        path.chmod(0o755)
+        return path
+
+    def _play_status(self, mode):
+        network = Path(self.directory.name) / "net.nnue"
+        network.write_bytes(b"net")
+        return selfplay_module.play_game(
+            self.make_status_engine(mode), max_plies=4, timeout=5.0,
+            engine_options={"NNUEFile": str(network)})
+
+    def test_nnue_selfplay_rejects_fallback_during_search(self):
+        with self.assertRaises(SelfPlayEvaluatorFallback):
+            self._play_status("mid")
+
+    def test_nnue_selfplay_rejects_fallback_found_only_by_post_run_check(self):
+        with self.assertRaisesRegex(SelfPlayEvaluatorFallback, "fallback"):
+            self._play_status("silent")
+
+    def test_healthy_nnue_selfplay_records_post_run_status(self):
+        game = self._play_status("healthy")
+        self.assertEqual(game["activation"]["post_run_backend"], "nnue")
+        self.assertEqual(game["activation"]["post_run_fallback_evals"], 0)
+        self.assertEqual(game["activation"]["status"], "confirmed")
+
+    def test_nnue_selfplay_cli_rejects_with_exit_3_and_no_output(self):
+        network = Path(self.directory.name) / "net2.nnue"
+        network.write_bytes(b"net")
+        engine = self.make_status_engine("mid")
+        out = Path(self.directory.name) / "cli-fallback.jsonl"
+        with patch.object(selfplay_module, "run_selfplay",
+                          side_effect=SelfPlayEvaluatorFallback("boom")), \
+             patch("sys.stderr", new_callable=io.StringIO) as err:
+            code = selfplay_module.main(["--engine", str(engine), "--output", str(out)])
+        self.assertEqual(code, 3)
+        self.assertIn("REJECTED", err.getvalue())
+        self.assertFalse(out.exists())
 
     def make_teacher(self) -> Path:
         path = Path(self.directory.name) / "fake-teacher.py"

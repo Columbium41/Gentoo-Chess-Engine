@@ -83,27 +83,60 @@ float read_f32(std::span<const std::uint8_t> bytes, std::size_t& offset) {
     return std::bit_cast<float>(read_u32(bytes, offset));
 }
 
-std::vector<std::uint8_t> read_file(const std::filesystem::path& path) {
-    std::ifstream input(path, std::ios::binary);
-    if (!input) {
+// Opened stream positioned after the fixed header plus the actual file size.
+struct OpenedFile {
+    std::ifstream input;
+    std::uint64_t size = 0;
+    std::vector<std::uint8_t> header;
+};
+
+OpenedFile open_file(const std::filesystem::path& path) {
+    OpenedFile file;
+    file.input.open(path, std::ios::binary);
+    if (!file.input) {
         throw std::runtime_error("unable to open NNUE file '" + path.string() +
                                  "'");
     }
-    input.seekg(0, std::ios::end);
-    const auto end = input.tellg();
+    file.input.seekg(0, std::ios::end);
+    const auto end = file.input.tellg();
     if (end < 0) {
         malformed(path, "unable to determine file size");
     }
-    input.seekg(0, std::ios::beg);
-    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(end));
-    if (!bytes.empty()) {
-        input.read(reinterpret_cast<char*>(bytes.data()),
-                   static_cast<std::streamsize>(bytes.size()));
+    file.size = static_cast<std::uint64_t>(end);
+    file.input.seekg(0, std::ios::beg);
+    const auto header_bytes = static_cast<std::size_t>(
+        std::min<std::uint64_t>(file.size, kWeightFileHeaderSize));
+    file.header.resize(header_bytes);
+    if (header_bytes != 0U) {
+        file.input.read(reinterpret_cast<char*>(file.header.data()),
+                        static_cast<std::streamsize>(header_bytes));
     }
-    if (!input || input.gcount() != static_cast<std::streamsize>(bytes.size())) {
+    if (!file.input ||
+        file.input.gcount() != static_cast<std::streamsize>(header_bytes)) {
         malformed(path, "truncated file");
     }
-    return bytes;
+    return file;
+}
+
+// Reads exactly payload_size bytes; the size was already validated against the
+// v1 dimension-derived limit, so this allocation is bounded.
+std::vector<std::uint8_t> read_payload(OpenedFile& file,
+                                       const WeightFileMetadata& metadata,
+                                       const std::filesystem::path& path) {
+    std::vector<std::uint8_t> payload(
+        static_cast<std::size_t>(metadata.payload_size));
+    if (!payload.empty()) {
+        file.input.read(reinterpret_cast<char*>(payload.data()),
+                        static_cast<std::streamsize>(payload.size()));
+    }
+    if (!file.input ||
+        file.input.gcount() != static_cast<std::streamsize>(payload.size())) {
+        malformed(path, "truncated file");
+    }
+    if (crc32(payload) != metadata.payload_checksum) {
+        malformed(path, "checksum failure");
+    }
+    return payload;
 }
 
 std::size_t transformer_count(const NetworkParameters& parameters) {
@@ -173,7 +206,9 @@ std::vector<float> read_values(std::span<const std::uint8_t> payload,
     return values;
 }
 
+// Validates the fixed header and the actual file size only; no payload is read.
 WeightFileMetadata parse_metadata(std::span<const std::uint8_t> bytes,
+                                  std::uint64_t file_size,
                                   const std::filesystem::path& path) {
     if (bytes.size() < kWeightFileHeaderSize) {
         malformed(path, "truncated header");
@@ -242,17 +277,11 @@ WeightFileMetadata parse_metadata(std::span<const std::uint8_t> bytes,
     const auto expected_file_size =
         static_cast<std::uint64_t>(kWeightFileHeaderSize) +
         metadata.payload_size;
-    if (static_cast<std::uint64_t>(bytes.size()) < expected_file_size) {
+    if (file_size < expected_file_size) {
         malformed(path, "truncated payload");
     }
-    if (static_cast<std::uint64_t>(bytes.size()) > expected_file_size) {
+    if (file_size > expected_file_size) {
         malformed(path, "unexpected trailing data");
-    }
-    const auto payload = std::span<const std::uint8_t>(
-        bytes.data() + kWeightFileHeaderSize,
-        static_cast<std::size_t>(metadata.payload_size));
-    if (crc32(payload) != metadata.payload_checksum) {
-        malformed(path, "checksum failure");
     }
     return metadata;
 }
@@ -260,20 +289,22 @@ WeightFileMetadata parse_metadata(std::span<const std::uint8_t> bytes,
 }  // namespace
 
 WeightFileMetadata WeightFile::inspect(const std::filesystem::path& path) {
-    return parse_metadata(read_file(path), path);
+    auto file = open_file(path);
+    const auto metadata = parse_metadata(file.header, file.size, path);
+    read_payload(file, metadata, path);
+    return metadata;
 }
 
 NetworkParameters WeightFile::load(const std::filesystem::path& path) {
-    const auto bytes = read_file(path);
-    const auto metadata = parse_metadata(bytes, path);
+    auto file = open_file(path);
+    const auto metadata = parse_metadata(file.header, file.size, path);
+    const auto bytes = read_payload(file, metadata, path);
     NetworkParameters parameters;
     parameters.feature_count = metadata.feature_count;
     parameters.accumulator_size = metadata.accumulator_size;
     parameters.hidden_size = metadata.hidden_size;
     parameters.output_scale = metadata.output_scale;
-    const auto payload = std::span<const std::uint8_t>(
-        bytes.data() + kWeightFileHeaderSize,
-        static_cast<std::size_t>(metadata.payload_size));
+    const std::span<const std::uint8_t> payload(bytes);
 
     std::size_t offset = 0;
     parameters.white_bias =

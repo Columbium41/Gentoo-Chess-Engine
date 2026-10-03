@@ -2,6 +2,7 @@
 #include <array>
 #include <cassert>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -14,6 +15,7 @@
 #include <memory>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <streambuf>
 #include <string>
 #include <string_view>
@@ -25,6 +27,7 @@
 
 #include "chess/fen.hpp"
 #include "chess/build_info.hpp"
+#include "chess/parity_build_info.hpp"
 #include "chess/movegen.hpp"
 #include "eval/evaluator.hpp"
 #include "nnue/accumulator.hpp"
@@ -63,6 +66,10 @@ struct CommandLine {
     std::filesystem::path network;
     std::uint64_t seed = 0;
     bool has_network = false;
+    std::filesystem::path scenarios;
+    double scenario_float_tolerance = 0.0;
+    double scenario_integer_tolerance = 0.0;
+    bool scenarios_only = false;
 };
 
 chess::Position position_from_fen(const char* fen) {
@@ -524,17 +531,177 @@ void assert_search_incremental_reference(
     assert(incremental.result().best_move.to == reference.result().best_move.to);
 }
 
+std::string uci_square(chess::Square square) {
+    return std::string{static_cast<char>('a' + square % 8),
+                       static_cast<char>('1' + square / 8)};
+}
+
+std::string uci_move(const chess::Move& move) {
+    std::string text = uci_square(move.from) + uci_square(move.to);
+    switch (move.promotion) {
+        case chess::PieceType::Knight: text += 'n'; break;
+        case chess::PieceType::Bishop: text += 'b'; break;
+        case chess::PieceType::Rook: text += 'r'; break;
+        case chess::PieceType::Queen: text += 'q'; break;
+        default: break;
+    }
+    return text;
+}
+
+std::vector<std::string> split(const std::string& text, char separator) {
+    std::vector<std::string> parts;
+    std::istringstream stream(text);
+    std::string part;
+    while (std::getline(stream, part, separator)) {
+        parts.push_back(part);
+    }
+    return parts;
+}
+
+struct ScenarioSummary {
+    std::size_t scenarios = 0;
+    std::size_t plies = 0;
+    std::size_t failures = 0;
+    double max_float_drift = 0.0;
+    double max_integer_drift = 0.0;
+};
+
+// Each scenario line is `FEN<TAB>uci moves<TAB>comma-separated expected scores`
+// (one expected raw score per position from the root through the last ply,
+// computed independently from the exported payload). The helper plays the
+// moves with the production StateInfo accumulator path, requiring the
+// incremental score to equal a full refresh exactly and the independent
+// expectation within tolerance, then unwinds with restore() and checks the
+// accumulator again at every ply and against a rebuild at the root.
+ScenarioSummary run_scenarios(const nnue::NnueNetwork& network,
+                              const std::filesystem::path& path,
+                              double float_tolerance,
+                              double integer_tolerance) {
+    std::ifstream input(path);
+    if (!input) {
+        throw std::runtime_error("unable to open scenarios '" + path.string() + "'");
+    }
+    ScenarioSummary summary;
+    std::string line;
+    std::size_t last_failed = 0;
+    const auto fail = [&](std::size_t number, const std::string& why) {
+        ++summary.failures;
+        if (last_failed == number) {
+            return;  // one record per scenario key
+        }
+        last_failed = number;
+        emit("case", "scenario-" + std::to_string(number), "0", "bool", "fail", why);
+    };
+    while (std::getline(input, line)) {
+        if (line.empty() || line.front() == '#') {
+            continue;
+        }
+        const auto fields = split(line, '\t');
+        if (fields.size() != 3U) {
+            throw std::runtime_error("malformed scenario line");
+        }
+        ++summary.scenarios;
+        const auto number = summary.scenarios;
+        const auto parsed = chess::parse_fen(fields[0]);
+        if (!std::holds_alternative<chess::Position>(parsed)) {
+            throw std::runtime_error("scenario has an invalid FEN");
+        }
+        auto position = std::get<chess::Position>(parsed);
+        const auto moves = split(fields[1], ' ');
+        std::vector<double> expected;
+        for (const auto& item : split(fields[2], ',')) {
+            expected.push_back(std::stod(item));
+        }
+        if (expected.size() != moves.size() + 1U) {
+            throw std::runtime_error("scenario score count does not match its moves");
+        }
+        nnue::Accumulator accumulator(network);
+        accumulator.rebuild(position);
+        std::vector<nnue::Score> scores;
+        std::vector<chess::Move> played;
+        std::vector<chess::StateInfo> states(moves.size());
+        bool ok = true;
+        const auto check_ply = [&](std::size_t ply) {
+            const auto incremental = network.evaluate(accumulator, position.side_to_move());
+            const auto refresh = network.evaluate(position);
+            const auto float_score = static_cast<double>(network.evaluate_float(position));
+            const auto integer_drift = std::abs(static_cast<double>(incremental) - expected[ply]);
+            const auto float_drift = std::abs(float_score - expected[ply]);
+            summary.max_integer_drift = std::max(summary.max_integer_drift, integer_drift);
+            summary.max_float_drift = std::max(summary.max_float_drift, float_drift);
+            ++summary.plies;
+            if (incremental != refresh) {
+                fail(number, "incremental score differs from refresh at ply " + std::to_string(ply));
+                ok = false;
+            }
+            if (integer_drift > integer_tolerance || float_drift > float_tolerance) {
+                fail(number, "score differs from independent expectation at ply " + std::to_string(ply));
+                ok = false;
+            }
+            return incremental;
+        };
+        scores.push_back(check_ply(0));
+        for (std::size_t ply = 0; ply < moves.size() && ok; ++ply) {
+            const auto legal = chess::generate_legal_moves(position);
+            const chess::Move* chosen = nullptr;
+            for (std::uint16_t index = 0; index < legal.size; ++index) {
+                if (uci_move(legal.moves[index]) == moves[ply]) {
+                    chosen = &legal.moves[index];
+                }
+            }
+            if (chosen == nullptr) {
+                fail(number, "illegal scenario move " + moves[ply]);
+                ok = false;
+                break;
+            }
+            played.push_back(*chosen);
+            chess::make_move(position, *chosen, states[ply]);
+            accumulator.update(position, *chosen, states[ply]);
+            scores.push_back(check_ply(ply + 1U));
+            if (!accumulator.equals_rebuild(position)) {
+                fail(number, "accumulator differs from rebuild after " + moves[ply]);
+                ok = false;
+            }
+        }
+        for (std::size_t index = played.size(); ok && index > 0; --index) {
+            chess::unmake_move(position, played[index - 1U], states[index - 1U]);
+            accumulator.restore(position, played[index - 1U], states[index - 1U]);
+            if (network.evaluate(accumulator, position.side_to_move()) != scores[index - 1U] ||
+                !accumulator.equals_rebuild(position)) {
+                fail(number, "restore differs from the earlier ply " + std::to_string(index - 1U));
+                ok = false;
+            }
+        }
+        if (ok) {
+            emit("case", "scenario-" + std::to_string(number), "1", "bool", "pass",
+                 "plies=" + std::to_string(moves.size()));
+        }
+    }
+    return summary;
+}
+
 CommandLine parse_command_line(int argc, char** argv) {
     CommandLine result;
     for (int index = 1; index < argc; ++index) {
         const std::string_view argument(argv[index]);
         if (argument == "--help") {
-            std::cout << "usage: nnue_transition_test [NETWORK] [--seed N]\n";
+            std::cout << "usage: nnue_transition_test [NETWORK] [--seed N] [--scenarios FILE FLOAT_TOL INT_TOL [--scenarios-only]]\n";
             std::exit(0);
         }
         if (argument == "--seed") {
             assert(index + 1 < argc);
             result.seed = std::stoull(argv[++index]);
+            continue;
+        }
+        if (argument == "--scenarios-only") {
+            result.scenarios_only = true;
+            continue;
+        }
+        if (argument == "--scenarios") {
+            assert(index + 3 < argc);
+            result.scenarios = argv[++index];
+            result.scenario_float_tolerance = std::stod(argv[++index]);
+            result.scenario_integer_tolerance = std::stod(argv[++index]);
             continue;
         }
         if (!result.has_network) {
@@ -580,7 +747,13 @@ int main(int argc, char** argv) {
         const auto load_elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
             Clock::now() - load_started);
         const auto sequences = make_sequences(command_line.seed);
-        const auto benchmark_results = benchmark(network, sequences);
+        // --scenarios-only skips the benchmark and acceptance suites so
+        // sensitivity checks on corrupted networks stay cheap.
+        const bool full = !command_line.scenarios_only;
+        BenchmarkResults benchmark_results;
+        if (full) {
+            benchmark_results = benchmark(network, sequences);
+        }
 
         std::cout << "record_type\tkey\tvalue\tunit\tstatus\tdetails\n";
         emit("metadata", "network_path", network_path.string(), "path", "pass");
@@ -604,38 +777,70 @@ int main(int argc, char** argv) {
         emit("metadata", "build_identity",
              std::string(chess::build_info::identity), "sha256", "pass");
         emit("metadata", "compiler", compiler(), "compiler", "pass");
-        emit("benchmark", "full_refresh_median_eval_per_second",
-             format(benchmark_results.full_refresh_evaluations_per_second),
-             "eval/s", "pass",
-             "median of five rounds; rebuilds both accumulators");
-        emit("benchmark", "production_stateinfo_median_eval_per_second",
-             format(benchmark_results.production_stateinfo_evaluations_per_second),
-             "eval/s", "pass",
-             "StateInfo make/update/evaluate/unmake/restore production lifecycle");
-        emit("benchmark", "reference_feature_diff_median_eval_per_second",
-             format(benchmark_results.reference_feature_diff_evaluations_per_second),
-             "eval/s", "pass",
-             "legacy update(before, move, after) reference overload");
-        emit("benchmark", "evaluation_count",
-             std::to_string(benchmark_results.evaluation_count), "evaluations",
+        emit("metadata", "helper", "nnue_transition_test", "id", "pass");
+        emit("metadata", "runtime_sources",
+             chess::parity_build_info::runtime_sources, "path:sha256;",
              "pass");
-        emit("benchmark", "production_stateinfo_speedup",
-             format(benchmark_results.production_stateinfo_evaluations_per_second /
-                    benchmark_results.full_refresh_evaluations_per_second),
-             "ratio", "pass");
+        emit("metadata", "helper_source_sha256",
+             chess::parity_build_info::transition_source_sha256, "sha256",
+             "pass");
+        if (full) {
+            emit("benchmark", "full_refresh_median_eval_per_second",
+                 format(benchmark_results.full_refresh_evaluations_per_second),
+                 "eval/s", "pass",
+                 "median of five rounds; rebuilds both accumulators");
+            emit("benchmark", "production_stateinfo_median_eval_per_second",
+                 format(benchmark_results.production_stateinfo_evaluations_per_second),
+                 "eval/s", "pass",
+                 "StateInfo make/update/evaluate/unmake/restore production lifecycle");
+            emit("benchmark", "reference_feature_diff_median_eval_per_second",
+                 format(benchmark_results.reference_feature_diff_evaluations_per_second),
+                 "eval/s", "pass",
+                 "legacy update(before, move, after) reference overload");
+            emit("benchmark", "evaluation_count",
+                 std::to_string(benchmark_results.evaluation_count), "evaluations",
+                 "pass");
+            emit("benchmark", "production_stateinfo_speedup",
+                 format(benchmark_results.production_stateinfo_evaluations_per_second /
+                        benchmark_results.full_refresh_evaluations_per_second),
+                 "ratio", "pass");
 
-        assert_transition_options(acceptance_network);
-        emit("acceptance", "invalid_candidate_preserves_active", "1", "bool",
-             "pass");
-        emit("acceptance", "empty_nnue_restores_classical", "1", "bool",
-             "pass");
-        assert_book_independence(acceptance_network);
-        emit("acceptance", "book_selection_independent_of_nnue", "1", "bool",
-             "pass");
-        assert_search_incremental_reference(network_path);
-        assert_search_incremental_reference(acceptance_network);
-        emit("acceptance", "search_integrated_incremental", "1", "bool", "pass",
-             "normal search matches set_nnue_rebuild_reference(true)");
+            assert_transition_options(acceptance_network);
+            emit("acceptance", "invalid_candidate_preserves_active", "1", "bool",
+                 "pass");
+            emit("acceptance", "empty_nnue_restores_classical", "1", "bool",
+                 "pass");
+            assert_book_independence(acceptance_network);
+            emit("acceptance", "book_selection_independent_of_nnue", "1", "bool",
+                 "pass");
+            assert_search_incremental_reference(network_path);
+            emit("acceptance", "candidate_search_rebuild_parity", "1", "bool",
+                 "pass", "network=" + network_path.string() +
+                             ";normal search matches set_nnue_rebuild_reference(true)");
+            assert_search_incremental_reference(acceptance_network);
+            emit("acceptance", "search_integrated_incremental", "1", "bool", "pass",
+                 "normal search matches set_nnue_rebuild_reference(true)");
+        }
+        if (!command_line.scenarios.empty()) {
+            const auto summary = run_scenarios(
+                network, command_line.scenarios,
+                command_line.scenario_float_tolerance,
+                command_line.scenario_integer_tolerance);
+            const bool passed = summary.failures == 0U && summary.plies > 0U;
+            emit("measurement", "scenario_count",
+                 std::to_string(summary.scenarios), "scenarios", "pass");
+            emit("measurement", "scenario_ply_count",
+                 std::to_string(summary.plies), "positions", "pass");
+            emit("measurement", "scenario_max_float_drift",
+                 format(summary.max_float_drift), "runtime_units", "pass");
+            emit("measurement", "scenario_max_integer_drift",
+                 format(summary.max_integer_drift), "runtime_units", "pass");
+            emit("acceptance", "scenario_incremental_parity",
+                 passed ? "1" : "0", "bool", passed ? "pass" : "fail");
+            if (!passed) {
+                throw std::runtime_error("scenario incremental parity failed");
+            }
+        }
     } catch (const std::exception& exception) {
         std::cerr << exception.what() << '\n';
         if (remove_network) {

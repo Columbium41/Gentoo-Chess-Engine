@@ -15,7 +15,10 @@ if __package__ in (None, ""):
 
 from training.nnue.sample_positions import (  # noqa: E402
     _phase,
+    PLY_CONVENTION,
+    SAMPLE_POLICY_VERSION,
     _sha256,
+    game_ply_of,
     zobrist_key,
 )
 from training.selfplay import _publish_files, _temporary_path  # noqa: E402
@@ -148,6 +151,7 @@ def augment_records(
             return
         seen.add(key)
         root, _root_board, _root_ply, game_id, root_key = parent
+        game_ply = game_ply_of(board)
         descendants.append(
             {
                 "game_id": game_id,
@@ -160,7 +164,9 @@ def augment_records(
                 "fen": board.fen(en_passant="fen"),
                 "zobrist": key,
                 "ply": ply,
-                "phase": _phase(board, ply),
+                "root_ply_offset": game_ply - ply,
+                "game_ply": game_ply,
+                "phase": _phase(board, game_ply),
                 "source": CONTINUATION_SOURCE,
             }
         )
@@ -264,6 +270,8 @@ def generate_augmentations(
             "sampled_parent_count": min(len(input_records), max_parents),
             "descendant_count": len(descendants),
             "sample_policy": {
+                "version": SAMPLE_POLICY_VERSION,
+                "ply_convention": PLY_CONVENTION,
                 "seed": seed,
                 "max_parents": max_parents,
                 "parent_order": ["game_id", "ply", "zobrist"],

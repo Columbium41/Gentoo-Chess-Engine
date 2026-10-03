@@ -16,7 +16,9 @@ import chess.engine
 
 from ..artifacts import publish_artifacts, validate_artifact_paths
 from ..run_record import build_run_record
-from ..uci_activation import verify_engine_activation
+from ..uci_activation import (
+    EvaluatorFallbackError, check_info_for_fallback, require_no_fallback,
+    verify_engine_activation, verify_no_runtime_fallback)
 from .network_manifest import verify_network_manifest
 
 
@@ -260,6 +262,7 @@ def _static_eval(engine, board: chess.Board, timeout: float, *, teacher=False) -
     except TimeoutError as error:
         future.cancel()
         raise TimeoutError("timed out waiting for public static eval response") from error
+    require_no_fallback(result["lines"])
     if teacher:
         output = {"perspective": "side_to_move"}
         for line in result["lines"]:
@@ -421,6 +424,8 @@ def _completed_analysis(engine, board, depth, timeout, units):
     _reset_engine(engine, timeout)
     info = engine.analyse(board, chess.engine.Limit(depth=depth), info=chess.engine.INFO_ALL,
                           multipv=1)
+    for item in (info if isinstance(info, list) else [info]):
+        check_info_for_fallback(item)
     if isinstance(info, list):
         if len(info) != 1:
             raise ValueError("single-PV search returned an unexpected number of lines")
@@ -528,6 +533,7 @@ def run_diagnostics(candidate: Path, manifest: Path, classical_engine: Path,
                       "manifest_sha256": _sha256(manifest),
                       "checkpoint_sha256": candidate_manifest["checkpoint"]["sha256"]},
         "engines": {}, "positions": [], "status": "failed", "blocking_errors": [],
+        "evaluator_fallback": None,
         "score_contract": {"nnue": "integer_runtime_score; UCI cp token is raw score",
                            "classical": "classical_centipawns",
                            "teacher_static": "stockfish_internal_units",
@@ -622,8 +628,31 @@ def run_diagnostics(candidate: Path, manifest: Path, classical_engine: Path,
                     message = f"{case['id']} {name}: {type(error).__name__}: {error}"
                     report["blocking_errors"].append(message)
                     record["engines"][name] = {"error": message}
+                    if isinstance(error, EvaluatorFallbackError):
+                        report["evaluator_fallback"] = {"case": case["id"], "engine": name,
+                                                        "error": message}
+                        record["engines"][name]["evaluator_fallback"] = True
+                        break
+            if report["evaluator_fallback"] is None:
+                # The runtime counter is cumulative, so this also catches a
+                # fallback whose per-search record was overwritten.
+                try:
+                    verify_no_runtime_fallback(engines["nnue"], timeout=timeout)
+                except Exception as error:
+                    message = f"{case['id']} nnue: {type(error).__name__}: {error}"
+                    report["blocking_errors"].append(message)
+                    if isinstance(error, EvaluatorFallbackError):
+                        report["evaluator_fallback"] = {"case": case["id"], "engine": "nnue",
+                                                        "error": message}
             report["positions"].append(record)
-        report["status"] = "passed" if not report["blocking_errors"] else "failed"
+            if report["evaluator_fallback"] is not None:
+                report["blocking_errors"].append(
+                    "NNUE runtime fallback: diagnostics are contaminated and the run was stopped")
+                break
+        if report["evaluator_fallback"] is not None:
+            report["status"] = "contaminated"
+        else:
+            report["status"] = "passed" if not report["blocking_errors"] else "failed"
     except Exception as error:
         report["blocking_errors"].append(f"{type(error).__name__}: {error}")
     finally:

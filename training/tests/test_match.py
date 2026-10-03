@@ -472,6 +472,62 @@ class MatchHelpersTest(unittest.TestCase):
             result = match.run_game(chess, engine, pgn, Path("a"), Path("b"), 1, True, args)
             self.assertEqual(result["termination"], termination)
 
+    def _nnue_runtime(self, info_for_ply=None):
+        chess, engine, pgn = fake_runtime(["e2e4"], outcomes_after=4)
+        original = engine.SimpleEngine.popen_uci
+
+        def popen_uci(path, timeout):
+            value = original(path, timeout)
+            value.protocol = object()
+            plain = value.play
+            def play(board, limit, info=None):
+                result = plain(board, limit)
+                result.info = (info_for_ply or (lambda ply: {}))(len(board.move_stack))
+                return result
+            value.play = play
+            return value
+        engine.SimpleEngine.popen_uci = staticmethod(popen_uci)
+        return chess, engine, pgn
+
+    def _run_nnue(self, runtime, post_status):
+        from unittest import mock
+        args = match.build_parser().parse_args(
+            ["--engine-a", "a", "--engine-b", "b", "--engine-a-nnue-file", "net"])
+        def activation(engine, network, timeout):
+            return {"status": "confirmed", "evaluator": "nnue" if network else "classical"}
+        with mock.patch.object(match, "_activation", side_effect=activation), \
+             mock.patch.object(match, "verify_no_runtime_fallback", side_effect=post_status):
+            return match.run_game(*runtime[:1], runtime[1], runtime[2], Path("a"), Path("b"), 1, True, args)
+
+    def test_fallback_info_string_mid_game_rejects_game_with_record(self):
+        runtime = self._nnue_runtime(lambda ply: {
+            "string": "evaluator_status backend classical_fallback fallback_evals 1"} if ply == 2 else {})
+        result = self._run_nnue(runtime, lambda engine, timeout: {"backend": "nnue"})
+        self.assertTrue(result["evaluator_fallback"])
+        self.assertEqual(result["evaluator_fallback_engines"], ["engine_a"])
+        self.assertEqual(result["termination"], "evaluator fallback")
+        self.assertFalse(result["crash"])
+        self.assertEqual(result["result"], "0-1")
+        self.assertTrue(result["evaluator_fallback_errors"])
+
+    def test_post_run_reverification_disqualifies_otherwise_finished_game(self):
+        from training.uci_activation import EvaluatorFallbackError
+        def failing(engine, timeout):
+            raise EvaluatorFallbackError("fallback_evals 4")
+        result = self._run_nnue(self._nnue_runtime(), failing)
+        self.assertTrue(result["evaluator_fallback"])
+        self.assertEqual(result["evaluator_fallback_engines"], ["engine_a"])
+        self.assertIn("evaluator fallback", result["termination"])
+
+    def test_healthy_nnue_game_passes_and_classical_engine_is_not_checked(self):
+        calls = []
+        def healthy(engine, timeout):
+            calls.append(engine); return {"backend": "nnue"}
+        result = self._run_nnue(self._nnue_runtime(), healthy)
+        self.assertFalse(result["evaluator_fallback"])
+        self.assertEqual(result["evaluator_fallback_engines"], [])
+        self.assertEqual(len(calls), 1)  # only the NNUE-configured engine
+
     def test_real_python_chess_replays_non_start_pgn_when_available(self):
         try:
             import chess

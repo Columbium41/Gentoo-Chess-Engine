@@ -26,7 +26,10 @@ if __package__ in (None, ""):
 
 from training.nnue.sample_positions import (  # noqa: E402
     MASTER_GAME_SOURCE,
+    PLY_CONVENTION,
+    SAMPLE_POLICY_VERSION,
     _phase,
+    game_ply_of,
     zobrist_key,
 )
 from training.teacher import (  # noqa: E402
@@ -41,6 +44,7 @@ from training.teacher import (  # noqa: E402
 )
 from training.artifacts import publish_artifacts, validate_artifact_paths  # noqa: E402
 from training.run_record import build_run_record  # noqa: E402
+from training.uci_activation import is_fallback_record, parse_evaluator_status  # noqa: E402
 from training.nnue.network_manifest import verify_network_manifest  # noqa: E402
 
 
@@ -51,6 +55,9 @@ DEFAULT_TIMEOUT = 30.0
 DEFAULT_MAX_PLIES = 512
 DEFAULT_SAMPLE_MIN_PLY = 8
 DEFAULT_OPENING_POLICY = "diverse-v1"
+# The engine receives the root (startpos or FEN) plus every played move, including
+# the opening prefix, so its repetition history matches Python adjudication.
+HISTORY_POLICY = "root-plus-full-move-list-v1"
 _STDERR_LIMIT = 64 * 1024
 _OPENING_LINES = (
     ("ruy-lopez", ("e2e4", "e7e5", "g1f3", "b8c6", "f1b5")),
@@ -118,6 +125,14 @@ class SelfPlayProcessError(SelfPlayProtocolError):
     """The self-play engine exited before returning a move."""
 
 
+class SelfPlayEvaluatorFallback(SelfPlayError):
+    """The engine replaced the requested NNUE evaluator with classical fallback.
+
+    Data from such a run mixes evaluator contracts and is never valid
+    candidate evidence; no records are published for it.
+    """
+
+
 class SelfPlayTimeout(SelfPlayError):
     """The self-play engine did not return a move before the deadline."""
 
@@ -182,6 +197,7 @@ class UciEngine:
         self._stderr_lock = threading.Lock()
         self._stderr_thread: threading.Thread | None = None
         self._activation: dict[str, object] = {}
+        self._fallback_lines: list[str] = []
 
     def __enter__(self) -> "UciEngine":
         self._start()
@@ -320,6 +336,12 @@ class UciEngine:
         deadline = time.monotonic() + self.timeout
         while True:
             line = self._readline(deadline - time.monotonic())
+            status = parse_evaluator_status(line)
+            if status is not None:
+                self._activation["backend"] = status["backend"]
+                self._activation["fallback_evals"] = status["fallback_evals"]
+            if is_fallback_record(line):
+                self._fallback_lines.append(line)
             if line.startswith("info string build type "):
                 match = re.fullmatch(
                     r"info string build type (Debug|Release|RelWithDebInfo|MinSizeRel) identity ([0-9a-fA-F]{64})",
@@ -337,7 +359,32 @@ class UciEngine:
                     "info string evaluator nnue file "
                 )
             if line == "readyok":
+                self._raise_if_fallback()
                 return
+
+    def _raise_if_fallback(self) -> None:
+        if self._fallback_lines:
+            raise SelfPlayEvaluatorFallback(
+                "engine reported NNUE runtime fallback to classical evaluation: "
+                + self._fallback_lines[0]
+            )
+
+    def verify_runtime_backend(self) -> dict[str, object]:
+        """Re-verify after a run that the live NNUE session never fell back."""
+        confirmed = dict(self._activation)
+        self._start()
+        self._ready()
+        after = dict(self._activation)
+        self._activation = confirmed
+        if after.get("backend") != "nnue" or after.get("fallback_evals") != 0:
+            raise SelfPlayEvaluatorFallback(
+                "post-run evaluator status is not healthy NNUE: backend "
+                f"{after.get('backend')!r} fallback_evals {after.get('fallback_evals')!r}"
+            )
+        confirmed["post_run_backend"] = after["backend"]
+        confirmed["post_run_fallback_evals"] = after["fallback_evals"]
+        self._activation = confirmed
+        return dict(confirmed)
 
     def confirm_evaluator(self, requested_network: Path | None) -> dict[str, object]:
         """Require the runtime's ready handshake to identify build and evaluator."""
@@ -357,6 +404,10 @@ class UciEngine:
                 )
         elif evaluator != "nnue" or not isinstance(active_path, str) or not Path(active_path).is_absolute():
             raise SelfPlayProtocolError("engine did not confirm an active NNUE file")
+        elif self._activation.get("backend") != "nnue":
+            raise SelfPlayProtocolError(
+                "engine did not report evaluator_status backend nnue for the requested NNUE"
+            )
         elif str(Path(active_path).resolve()) != expected_path:
             raise SelfPlayProtocolError(
                 f"engine activated {active_path}, expected {expected_path}"
@@ -399,10 +450,13 @@ class UciEngine:
                 not fields or fields[0] != "bestmove"
             ):
                 raise SelfPlayProtocolError("malformed bestmove response")
+            if is_fallback_record(line):
+                self._fallback_lines.append(line)
             if not fields or fields[0] != "bestmove":
                 continue
             if len(fields) < 2:
                 raise SelfPlayProtocolError("bestmove has no move")
+            self._raise_if_fallback()
             return fields[1]
 
     def identity(self) -> dict[str, object]:
@@ -487,6 +541,7 @@ def _sample_record(
     opening_cluster_id: str,
     board,
     ply: int,
+    root_ply_offset: int,
     chooser: random.Random,
     min_ply: int,
     sample_every: int,
@@ -508,9 +563,11 @@ def _sample_record(
         "opening_cluster_id": opening_cluster_id,
         "fen": _board_fen(board),
         "ply": ply,
+        "root_ply_offset": root_ply_offset,
+        "game_ply": root_ply_offset + ply,
         "zobrist": key,
         "source": SELFPLAY_SOURCE,
-        "phase": _phase(board, ply),
+        "phase": _phase(board, root_ply_offset + ply),
     }
 
 
@@ -635,6 +692,9 @@ def play_game(
         raise ValueError("game_number must be positive")
 
     board = chess.Board(start_fen) if start_fen else chess.Board()
+    root_ply_offset = game_ply_of(board)
+    root_command = f"fen {_board_fen(board)}" if start_fen else "startpos"
+    played_tokens: list[str] = []
     opening = dict(opening or {"opening_id": "startpos", "moves": []})
     opening_id = str(opening.get("opening_id", "startpos"))
     opening_moves = list(opening.get("moves", []))
@@ -677,6 +737,7 @@ def play_game(
         move = parse_legal_move(board, str(token))
         node = node.add_variation(move)
         board.push(move)
+        played_tokens.append(move.uci())
     opening_fen = _board_fen(board)
     seen: set[int] = set()
     positions: list[dict[str, object]] = []
@@ -686,6 +747,7 @@ def play_game(
         opening_cluster_id,
         board,
         len(board.move_stack),
+        root_ply_offset,
         chooser,
         min_ply,
         sample_every,
@@ -707,10 +769,12 @@ def play_game(
             outcome = board.outcome(claim_draw=True)
             if outcome is not None:
                 break
-            token = engine.search(f"fen {_board_fen(board)}", depth)
+            history = f" moves {' '.join(played_tokens)}" if played_tokens else ""
+            token = engine.search(f"{root_command}{history}", depth)
             move = parse_legal_move(board, token)
             node = node.add_variation(move)
             board.push(move)
+            played_tokens.append(move.uci())
             ply = len(board.move_stack)
             record = _sample_record(
                 game_id,
@@ -718,6 +782,7 @@ def play_game(
                 opening_cluster_id,
                 board,
                 ply,
+                root_ply_offset,
                 chooser,
                 min_ply,
                 sample_every,
@@ -726,6 +791,9 @@ def play_game(
             )
             if record is not None:
                 positions.append(record)
+        if activation.get("evaluator") == "nnue":
+            activation = engine.verify_runtime_backend()
+            identity = engine.identity()
 
     outcome = board.outcome(claim_draw=True)
     if outcome is None:
@@ -765,6 +833,7 @@ def play_game(
         "opening_cluster_prefix": cluster_prefix,
         "opening_cluster_root_zobrist": cluster_root_key,
         "opening_fen": opening_fen,
+        "root_ply_offset": root_ply_offset,
         "trajectory_sha256": trajectory_sha256,
         "root_game_id": game_id,
         "pgn": pgn_text,
@@ -1248,6 +1317,8 @@ def run_selfplay(
                 "deterministic": True,
                 "game_seeds": game_seeds,
                 "engine_search": "uci go depth",
+                "history_policy": HISTORY_POLICY,
+                "sample_policy_version": SAMPLE_POLICY_VERSION,
                 "start_fen": start_fen or "startpos",
                 "configuration": {
                     "depth": depth,
@@ -1278,8 +1349,11 @@ def run_selfplay(
                     "network_manifest": str(candidate_manifest) if candidate_manifest else None,
                     "network_manifest_sha256": _sha256(candidate_manifest) if candidate_manifest else None,
                     "own_book": False,
+                    "history_policy": HISTORY_POLICY,
                 },
                 "sample_policy": {
+                    "version": SAMPLE_POLICY_VERSION,
+                    "ply_convention": PLY_CONVENTION,
                     "min_ply": min_ply,
                     "sample_every": sample_every,
                     "sample_rate": sample_rate,
@@ -1307,7 +1381,8 @@ def run_selfplay(
                     for key in ("game_id", "game", "seed", "result", "termination", "plies",
                                 "root_game_id", "opening_id", "opening_cluster_id",
                                 "opening_prefix", "opening_cluster_prefix",
-                                "opening_cluster_root_zobrist", "trajectory_sha256", "activation")
+                                "opening_cluster_root_zobrist", "root_ply_offset",
+                                "trajectory_sha256", "activation")
                 }
                 for game in generated_games
             ],
@@ -1344,7 +1419,8 @@ def run_selfplay(
                 "games": games, "depth": depth, "timeout_seconds": timeout,
                 "max_plies": max_plies,
                 "max_plies_after_opening_prefix": max_plies,
-                "sample_policy": {"min_ply": min_ply,
+                "history_policy": HISTORY_POLICY,
+                "sample_policy": {"version": SAMPLE_POLICY_VERSION, "min_ply": min_ply,
                 "sample_every": sample_every, "sample_rate": sample_rate},
                 "hash": hash_size, "threads": threads,
                 "opening_policy": "none" if start_fen else opening_policy,
@@ -1446,6 +1522,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             invocation=tuple(sys.argv if argv is None else argv),
             invocation_source="captured",
         )
+    except SelfPlayEvaluatorFallback as error:
+        print(f"self-play REJECTED (NNUE runtime fallback; no data published): {error}",
+              file=sys.stderr)
+        return 3
     except (OSError, SelfPlayError, TeacherError, ValueError) as error:
         print(f"self-play failed: {error}", file=sys.stderr)
         return 1
@@ -1468,6 +1548,7 @@ __all__ = [
     "MANIFEST_VERSION",
     "SELFPLAY_SOURCE",
     "SelfPlayError",
+    "SelfPlayEvaluatorFallback",
     "SelfPlayProcessError",
     "SelfPlayProtocolError",
     "SelfPlayTimeout",

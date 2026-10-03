@@ -260,6 +260,45 @@ class TrainTest(unittest.TestCase):
                 self.assertTrue(torch.equal(value, resumed["model_state_dict"][name]), name)
             self.assertEqual(full["epoch"], resumed["epoch"])
 
+    def test_resume_records_parent_ancestry_and_rejects_incompatible_environment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            train, validation, manifest = fixture(Path(directory))
+            root = Path(directory)
+            kwargs = dict(batch_size=2, learning_rate=0.01, seed=11,
+                          accumulator_size=4, hidden_size=8, allow_fixture=True)
+            checkpoint = root / "anc.pt"
+            train_model(train, validation, manifest, checkpoint, epochs=1, **kwargs)
+            parent_hash = train_module._sha256(root / "anc.latest.pt")
+            train_model(train, validation, manifest, checkpoint, epochs=2,
+                        resume=True, **kwargs)
+            record = torch.load(root / "anc.latest.pt", map_location="cpu",
+                                weights_only=False)["metadata"]["run_record"]
+            resume = record["resume"]
+            self.assertEqual(resume["parent_checkpoint_sha256"], parent_hash)
+            self.assertEqual(resume["start_epoch"], 1)
+            self.assertEqual(resume["continuation"], "same_environment")
+            self.assertEqual(resume["differences"], [])
+            # A changed dependency version is rejected unless declared a new experiment.
+            real = train_module.build_run_record
+
+            def changed(**options):
+                built = real(**options)
+                built["dependencies"] = {**built["dependencies"], "torch": "0.0-other"}
+                return built
+
+            with patch.object(train_module, "build_run_record", changed):
+                with self.assertRaisesRegex(ValueError, "incompatible continuation"):
+                    train_model(train, validation, manifest, checkpoint, epochs=3,
+                                resume=True, **kwargs)
+                train_model(train, validation, manifest, checkpoint, epochs=3,
+                            resume=True, new_experiment=True, **kwargs)
+            record = torch.load(root / "anc.latest.pt", map_location="cpu",
+                                weights_only=False)["metadata"]["run_record"]
+            self.assertEqual(record["resume"]["continuation"], "new_experiment")
+            self.assertEqual(record["resume"]["differences"],
+                             ["dependencies changed: torch"])
+            self.assertEqual(record["resume"]["parent_resume"]["start_epoch"], 1)
+
     def test_bounded_shuffle_resume_matches_uninterrupted_history(self):
         with tempfile.TemporaryDirectory() as directory:
             train, validation, manifest = fixture(Path(directory))

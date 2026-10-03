@@ -15,13 +15,17 @@ from pathlib import Path
 try:
     from training.nnue.network_manifest import verify_network_manifest
     from training.artifacts import publish_artifacts, validate_artifact_paths
-    from training.uci_activation import verify_engine_activation
+    from training.uci_activation import (
+        EvaluatorFallbackError, check_info_for_fallback, verify_engine_activation,
+        verify_no_runtime_fallback)
     from training.run_record import build_run_record
 except ModuleNotFoundError:
     # Support the documented ``python training/match.py`` invocation.
     from nnue.network_manifest import verify_network_manifest
     from artifacts import publish_artifacts, validate_artifact_paths
-    from uci_activation import verify_engine_activation
+    from uci_activation import (
+        EvaluatorFallbackError, check_info_for_fallback, verify_engine_activation,
+        verify_no_runtime_fallback)
     from run_record import build_run_record
 
 
@@ -296,6 +300,9 @@ def run_game(chess, engine_module, pgn_module, engine_a, engine_b,
     identities = {"engine_a": {"name": "unknown", "version": "unknown", "author": "unknown", "path": str(engine_a)},
                   "engine_b": {"name": "unknown", "version": "unknown", "author": "unknown", "path": str(engine_b)}}
     activations = {}
+    live_engines = {}
+    fallback_engines = []
+    fallback_errors = []
     failed_color = None
     failure = None
     active_color = None
@@ -319,6 +326,7 @@ def run_game(chess, engine_module, pgn_module, engine_a, engine_b,
                          or args.nnue_file)
         activations["engine_a" if white_is_a else "engine_b"] = _activation(
             white_engine, white_network, timeout_seconds)
+        live_engines["engine_a" if white_is_a else "engine_b"] = white_engine
         active_color = chess.BLACK
         black_stream = tempfile.TemporaryFile(mode="w+b")
         diagnostic_streams["engine_b" if white_is_a else "engine_a"] = black_stream
@@ -331,13 +339,22 @@ def run_game(chess, engine_module, pgn_module, engine_a, engine_b,
                          or args.nnue_file)
         activations["engine_b" if white_is_a else "engine_a"] = _activation(
             black_engine, black_network, timeout_seconds)
+        live_engines["engine_b" if white_is_a else "engine_a"] = black_engine
         for _ in range(args.max_plies):
             if board.outcome(claim_draw=True) is not None:
                 break
             active_color = board.turn
             active_engine = white_engine if board.turn == chess.WHITE else black_engine
             move_started = time.monotonic()
-            play_result = active_engine.play(board, limit)
+            play_result = _play(engine_module, active_engine, board, limit)
+            side_key = ("engine_a" if white_is_a else "engine_b") if board.turn == chess.WHITE \
+                else ("engine_b" if white_is_a else "engine_a")
+            if activations.get(side_key, {}).get("evaluator") == "nnue":
+                try:
+                    check_info_for_fallback(getattr(play_result, "info", None))
+                except EvaluatorFallbackError:
+                    fallback_engines.append(side_key)
+                    raise
             if time.monotonic() - move_started > timeout_seconds:
                 raise TimeForfeit(
                     f"move exceeded {args.timeout_ms} ms wall-clock limit")
@@ -350,6 +367,18 @@ def run_game(chess, engine_module, pgn_module, engine_a, engine_b,
         failed_color = active_color
         failure = error
 
+    # Post-run re-verification: the isready counter is cumulative, so it also
+    # catches a fallback whose per-search record was overwritten or missed.
+    for side_key, engine in live_engines.items():
+        if (activations.get(side_key, {}).get("evaluator") != "nnue"
+                or not hasattr(engine, "protocol") or side_key in fallback_engines):
+            continue
+        try:
+            verify_no_runtime_fallback(engine, timeout=timeout_seconds)
+        except Exception as error:
+            if failure is None or isinstance(error, EvaluatorFallbackError):
+                fallback_engines.append(side_key)
+                fallback_errors.append(f"{side_key}: {type(error).__name__}: {error}")
     for engine in (black_engine, white_engine):
         if engine is not None:
             try:
@@ -371,6 +400,10 @@ def run_game(chess, engine_module, pgn_module, engine_a, engine_b,
                        "illegal move" if illegal_move else "engine crash")
         error_text = f"{type(failure).__name__}: {failure}"
         crash = not is_time_forfeit and not illegal_move
+        if isinstance(failure, EvaluatorFallbackError):
+            termination = "evaluator fallback"
+            crash = False
+            fallback_errors.append(error_text)
     else:
         outcome = board.outcome(claim_draw=True)
         if outcome is None:
@@ -384,6 +417,11 @@ def run_game(chess, engine_module, pgn_module, engine_a, engine_b,
         error_text = ""
         crash = False
 
+    evaluator_fallback = bool(fallback_engines)
+    if evaluator_fallback and failure is None:
+        # Games that merely finished with a fallback-contaminated engine keep
+        # their played result but are flagged and disqualified from evidence.
+        termination = f"{termination}; evaluator fallback"
     game.headers["Result"] = result
     game.headers["Termination"] = termination
     pgn_text = game.accept(pgn_module.StringExporter(
@@ -397,6 +435,9 @@ def run_game(chess, engine_module, pgn_module, engine_a, engine_b,
         "termination": termination,
         "plies": len(board.move_stack),
         "crash": crash,
+        "evaluator_fallback": evaluator_fallback,
+        "evaluator_fallback_engines": sorted(set(fallback_engines)),
+        "evaluator_fallback_errors": fallback_errors,
         "time_forfeit": is_time_forfeit,
         "illegal_move": illegal_move,
         "error": error_text,
@@ -407,6 +448,14 @@ def run_game(chess, engine_module, pgn_module, engine_a, engine_b,
         "engine_activations": activations,
         "engine_diagnostics_stderr": engine_diagnostics,
     }
+
+
+def _play(engine_module, engine, board, limit):
+    # Request info so per-search ``info string`` fallback records are visible.
+    info = getattr(engine_module, "INFO_ALL", None)
+    if info is None:
+        return engine.play(board, limit)
+    return engine.play(board, limit, info=info)
 
 
 def _activation(engine, network, timeout):
@@ -498,7 +547,9 @@ def run_match(args, *, invocation=None, invocation_source="reconstructed"):
         "crashes": sum(game["crash"] for game in games),
         "time_forfeits": sum(game["time_forfeit"] for game in games),
         "illegal_moves": sum(game["illegal_move"] for game in games),
+        "evaluator_fallbacks": sum(game["evaluator_fallback"] for game in games),
     }
+    summary["evidence_valid"] = summary["evaluator_fallbacks"] == 0
     score = (summary["engine_a_wins"] + 0.5 * summary["draws"]) / args.games
     summary.update({"raw_score": score, "corrected_score":
                     (score * args.games + 0.5) / (args.games + 1)
@@ -631,7 +682,12 @@ def run_match(args, *, invocation=None, invocation_source="reconstructed"):
 def main(argv=None):
     actual_argv = list(sys.argv[1:] if argv is None else argv)
     args = build_parser().parse_args(actual_argv)
-    run_match(args, invocation=actual_argv, invocation_source="captured")
+    payload = run_match(args, invocation=actual_argv, invocation_source="captured")
+    if payload["summary"]["evaluator_fallbacks"]:
+        print(f"REJECTED: {payload['summary']['evaluator_fallbacks']} game(s) hit NNUE runtime "
+              "fallback; results are contaminated and are not valid candidate evidence",
+              file=sys.stderr)
+        raise SystemExit(3)
 
 
 if __name__ == "__main__":

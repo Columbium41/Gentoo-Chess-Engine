@@ -4,6 +4,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+
+from training.nnue.sample_positions import PLY_CONVENTION, SAMPLE_POLICY_VERSION
 from pathlib import Path
 
 from training.import_pgn import PgnImportError, load_games
@@ -124,6 +126,8 @@ class ImportPgnTest(unittest.TestCase):
             "sample_every": 2,
             "sample_rate": 1.0,
             "seed": 23,
+            "version": SAMPLE_POLICY_VERSION,
+            "ply_convention": PLY_CONVENTION,
         })
         self.assertEqual(len(output_records), len(records))
         self.assertEqual(output_records[0]["fen"], records[0].fen)

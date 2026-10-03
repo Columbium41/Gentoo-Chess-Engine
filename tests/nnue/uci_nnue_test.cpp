@@ -1,6 +1,8 @@
 #include <cassert>
 #include <chrono>
+#include <cstddef>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <streambuf>
@@ -10,6 +12,7 @@
 
 #include "eval/evaluator.hpp"
 #include "chess/build_info.hpp"
+#include "nnue/accumulator.hpp"
 #include "nnue/nnue.hpp"
 #include "nnue/weight_file.hpp"
 #include "search/search.hpp"
@@ -90,6 +93,154 @@ std::filesystem::path write_large_score_network() {
     return path;
 }
 
+
+std::filesystem::path write_parameters(const char* stem,
+                                       const nnue::NetworkParameters& parameters) {
+    const auto path = std::filesystem::temp_directory_path() /
+                      (std::string(stem) +
+                       std::to_string(std::chrono::steady_clock::now()
+                                          .time_since_epoch()
+                                          .count()) +
+                       ".nnue");
+    nnue::WeightFile::save(path, parameters);
+    return path;
+}
+
+// Every stored value is a small int16; output_scale is finite, but scaling a
+// network output of 2 overflows float during inference.
+constexpr float kOverflowScale = 3.0e38F;
+
+// Loads and validates, then overflows during inference for every position.
+nnue::NetworkParameters overflow_network() {
+    auto parameters = constant_network();
+    parameters.output_bias = 2.0F;
+    parameters.output_scale = kOverflowScale;
+    return parameters;
+}
+
+// Scores 0 without queens; overflows during inference when a queen exists.
+nnue::NetworkParameters queen_overflow_network() {
+    auto parameters = constant_network();
+    parameters.output_bias = 0.0F;
+    parameters.output_scale = kOverflowScale;
+    const auto width = parameters.accumulator_size;
+    for (chess::Square king = 0; king < 64U; ++king) {
+        for (int relative = 0; relative < 2; ++relative) {
+            for (chess::Square square = 0; square < 64U; ++square) {
+                const auto index = nnue::feature_index(
+                    king, relative, chess::PieceType::Queen, square);
+                parameters.white_transformer[index * width] = 1.0F;
+                parameters.black_transformer[index * width] = 1.0F;
+            }
+        }
+    }
+    parameters.linear1[0] = 1.0F;
+    parameters.linear1[width] = 1.0F;
+    parameters.linear2[0] = 1.0F;
+    parameters.output[0] = 2.0F;
+    return parameters;
+}
+
+std::size_t count(const std::string& text, const std::string& needle) {
+    std::size_t total = 0;
+    for (auto offset = text.find(needle); offset != std::string::npos;
+         offset = text.find(needle, offset + needle.size())) {
+        ++total;
+    }
+    return total;
+}
+
+std::string active(const std::filesystem::path& path) {
+    return std::filesystem::absolute(path).lexically_normal().string();
+}
+
+// S30-07: runtime fallback is never labeled NNUE, is visible to harnesses as
+// an `info string evaluator_status backend classical_fallback` record, and
+// produces one bounded stderr diagnostic per failed session.
+void assert_uci_reports_runtime_fallback(const std::filesystem::path& healthy) {
+    const auto overflow = write_parameters("chess-engine-uci-overflow-",
+                                           overflow_network());
+    uci::UciController controller;
+    std::ostringstream protocol;
+    std::ostringstream diagnostics;
+    DelayedInput buffer(
+        "setoption name NNUEFile value " + overflow.string() + "\n"
+        "isready\neval\neval\nisready\nposition startpos\ngo depth 2\nquit\n");
+    std::istream input(&buffer);
+    assert(controller.run(input, protocol, diagnostics) == 0);
+    const auto output = protocol.str();
+    const auto classical =
+        eval::evaluate_classical(chess::Position::startpos());
+    assert(output.find("info string evaluator_status backend nnue fallback_evals 0\n"
+                       "info string evaluator nnue file " + active(overflow) +
+                       "\nreadyok\n") != std::string::npos);
+    assert(output.find("info string evaluator_status backend classical_fallback "
+                       "fallback_evals 1\ninfo string eval raw_score " +
+                       std::to_string(classical) +
+                       " units classical_centipawns contract "
+                       "classical-fallback-v1\n") != std::string::npos);
+    assert(output.find("contract nnue-v1") == std::string::npos);
+    assert(output.find("units integer_runtime_score") == std::string::npos);
+    assert(output.find("info string evaluator classical_fallback file " +
+                       active(overflow) + "\nreadyok\n") != std::string::npos);
+    const auto go = output.rfind("readyok\n");
+    const auto search_status = output.find(
+        "info string evaluator_status backend classical_fallback", go);
+    assert(search_status != std::string::npos);
+    assert(search_status < output.find("bestmove ", go));
+    assert(count(diagnostics.str(), "nnue failure: ") == 1U);
+    assert(diagnostics.str().find(active(overflow)) != std::string::npos);
+    assert(diagnostics.str().find("non-finite") != std::string::npos);
+
+    // Loading a network starts a new, healthy session.
+    protocol.str("");
+    std::istringstream reload("setoption name NNUEFile value " +
+                              healthy.string() + "\nisready\neval\nquit\n");
+    assert(controller.run(reload, protocol, diagnostics) == 0);
+    assert(protocol.str().find("info string evaluator_status backend nnue "
+                               "fallback_evals 0\ninfo string evaluator nnue "
+                               "file ") != std::string::npos);
+    assert(protocol.str().find("contract nnue-v1\n") != std::string::npos);
+    assert(protocol.str().find("classical_fallback") == std::string::npos);
+    assert(count(diagnostics.str(), "nnue failure: ") == 1U);
+    std::filesystem::remove(overflow);
+}
+
+// Position-specific failure: healthy NNUE eval at the root, then a queen
+// promotion inside search triggers the fallback reported before bestmove.
+void assert_uci_reports_search_specific_fallback() {
+    const auto queen = write_parameters("chess-engine-uci-queen-",
+                                        queen_overflow_network());
+    uci::UciController controller;
+    std::ostringstream protocol;
+    std::ostringstream diagnostics;
+    DelayedInput buffer(
+        "setoption name NNUEFile value " + queen.string() + "\n"
+        "position fen 4k3/P7/8/8/8/8/7p/4K3 w - - 0 1\neval\n"
+        "go depth 3\nquit\n");
+    std::istream input(&buffer);
+    assert(controller.run(input, protocol, diagnostics) == 0);
+    const auto output = protocol.str();
+    assert(output.find("info string eval raw_score 0 units "
+                       "integer_runtime_score contract nnue-v1\n") !=
+           std::string::npos);
+    const auto eval_end = output.find("contract nnue-v1\n");
+    const auto status = output.find(
+        "info string evaluator_status backend classical_fallback fallback_evals ",
+        eval_end);
+    assert(status != std::string::npos);
+    assert(status < output.find("bestmove ", eval_end));
+    assert(count(diagnostics.str(), "nnue failure: ") == 1U);
+
+    protocol.str("");
+    std::istringstream ready("isready\nquit\n");
+    assert(controller.run(ready, protocol, diagnostics) == 0);
+    assert(protocol.str().find("info string evaluator classical_fallback file " +
+                               active(queen) + "\nreadyok\n") !=
+           std::string::npos);
+    assert(count(diagnostics.str(), "nnue failure: ") == 1U);
+    std::filesystem::remove(queen);
+}
 }  // namespace
 
 int main() {
@@ -160,6 +311,9 @@ int main() {
     assert(large_controller.run(large_input, protocol, diagnostics) == 0);
     assert(protocol.str().find("score cp -10000") != std::string::npos);
     assert(protocol.str().find("score mate ") == std::string::npos);
+
+    assert_uci_reports_runtime_fallback(path);
+    assert_uci_reports_search_specific_fallback();
 
     std::filesystem::remove(path);
     std::filesystem::remove(large_path);

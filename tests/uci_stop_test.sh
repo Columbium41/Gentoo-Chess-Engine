@@ -38,6 +38,8 @@ def until(expected):
             bestmoves += 1
         elif line.startswith('info string build type '):
             assert re.fullmatch(r'info string build type \S+ identity [0-9a-f]{64}', line), line
+        elif line == 'info string evaluator_status backend classical fallback_evals 0':
+            pass
         elif line.startswith('info string evaluator '):
             assert line == 'info string evaluator classical' or line.startswith(
                 'info string evaluator nnue file '), line

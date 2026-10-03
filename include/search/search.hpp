@@ -53,8 +53,22 @@ private:
     chess::Position position_;
     SearchResult result_;
     TranspositionTable transposition_table_;
+    // TT scores are valid only for one evaluator contract: the evaluator
+    // object, its generation (setter/assignment), the installed network's
+    // content revision, and whether its NNUE session has failed over to
+    // classical evaluation. Any change clears the table before reuse.
+    struct EvaluatorState {
+        std::uint64_t generation = 0;
+        std::uint64_t network_revision = 0;
+        bool nnue_failed = false;
+
+        bool operator==(const EvaluatorState&) const = default;
+    };
+    static EvaluatorState evaluator_state(
+        const eval::Evaluator* evaluator) noexcept;
+
     const eval::Evaluator* evaluator_ = nullptr;
-    std::uint64_t evaluator_generation_ = 0;
+    EvaluatorState evaluator_state_{};
     bool nnue_rebuild_reference_ = false;
 
     friend void search(SearchStorage& storage, const SearchLimits& limits);

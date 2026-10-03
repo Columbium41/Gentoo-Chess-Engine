@@ -27,7 +27,8 @@ from ..artifacts import publish_artifacts, validate_artifact_paths
 from ..run_record import build_run_record
 
 
-PARITY_REPORT_VERSION = 1
+PARITY_REPORT_VERSION = 2
+PARITY_RUN_TOOL = "nnue-candidate-parity-v2"
 PARITY_REPORT_KIND = "nnue-candidate-parity"
 POSITIONS_VERSION = 1
 POSITION_SET = Path(__file__).with_name("parity-positions-v1.json")
@@ -44,6 +45,24 @@ REQUIRED_COVERAGE = (
     "king_moves",
 )
 MAX_SUBPROCESS_SECONDS = 300
+HELPER_TSV_HEADER = ("record_type", "key", "value", "unit", "status", "details")
+HELPER_RECORD_TYPES = frozenset({"metadata", "benchmark", "acceptance", "measurement", "case"})
+HELPER_STATUSES = frozenset({"pass", "fail"})
+INTEGRATION_HELPER = "nnue_export_integration_test"
+TRANSITION_HELPER = "nnue_transition_test"
+HELPER_SOURCES = {
+    INTEGRATION_HELPER: "tests/nnue/export_integration_test.cpp",
+    TRANSITION_HELPER: "tests/nnue/nnue_transition_test.cpp",
+}
+OPTIMIZED_BUILD_TYPES = frozenset({"release", "relwithdebinfo"})
+# Mirrors CHESS_ENGINE_RUNTIME_FILES in CMakeLists.txt.
+RUNTIME_SOURCE_GLOBS = tuple(
+    (f"{root}/{directory}", pattern)
+    for root, pattern in (("include", "*.hpp"), ("src", "*.cpp"))
+    for directory in ("book", "chess", "eval", "nnue", "search", "uci")
+)
+CPP_BUILD_INPUTS = ("CMakeLists.txt", "src/main.cpp", "tests/nnue/search_test_access.hpp",
+                    *HELPER_SOURCES.values())
 
 
 def _parity_code_paths() -> tuple[Path, ...]:
@@ -57,10 +76,249 @@ def _parity_code_paths() -> tuple[Path, ...]:
     ))
 
 
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def _runtime_source_paths() -> tuple[Path, ...]:
+    root = _repo_root()
+    return tuple(sorted({path for directory, pattern in RUNTIME_SOURCE_GLOBS
+                         for path in (root / directory).rglob(pattern) if path.is_file()}))
+
+
+def _current_runtime_sources() -> dict[str, str]:
+    root = _repo_root()
+    return {path.relative_to(root).as_posix(): _sha256(path) for path in _runtime_source_paths()}
+
+
+def _cpp_source_paths() -> tuple[Path, ...]:
+    root = _repo_root()
+    return (*_runtime_source_paths(), *(root / relative for relative in CPP_BUILD_INPUTS))
+
+
+def _cpp_source_closure() -> dict[str, str]:
+    """Hashes of the C++ runtime, engine entry point, build script, and parity helpers."""
+    root = _repo_root()
+    return {path.relative_to(root).as_posix(): _sha256(path)
+            for path in _cpp_source_paths() if path.is_file()}
+
+
 def _source_closure():
-    return {"code": {str(path.relative_to(Path(__file__).resolve().parents[2])): _sha256(path)
+    return {"code": {str(path.relative_to(_repo_root())): _sha256(path)
                      for path in _parity_code_paths()},
+            "cpp": _cpp_source_closure(),
             "dependencies": build_run_record(tool="nnue-candidate-parity", config={})["dependencies"]}
+
+
+def parse_helper_tsv(text: str) -> dict[tuple[str, str], dict[str, str]]:
+    """Parse the exact parity-helper TSV schema, rejecting ambiguous records."""
+    if not isinstance(text, str) or not text:
+        raise ValueError("helper produced no TSV records")
+    lines = text.split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    if not lines or lines[0] != "\t".join(HELPER_TSV_HEADER):
+        raise ValueError("helper TSV header is missing or malformed")
+    records: dict[tuple[str, str], dict[str, str]] = {}
+    for number, line in enumerate(lines[1:], 2):
+        fields = line.split("\t")
+        if len(fields) != len(HELPER_TSV_HEADER):
+            raise ValueError(f"helper TSV line {number} is malformed")
+        record_type, key, value, unit, status, details = fields
+        if (record_type not in HELPER_RECORD_TYPES or not key or key != key.strip() or
+                status not in HELPER_STATUSES or not unit):
+            raise ValueError(f"helper TSV line {number} is malformed")
+        if record_type == "acceptance" and (value, status) not in {("1", "pass"), ("0", "fail")}:
+            raise ValueError(f"helper acceptance record {key} has conflicting value and status")
+        if (record_type, key) in records:
+            raise ValueError(f"helper TSV has a duplicate {record_type} record {key}")
+        records[(record_type, key)] = {"value": value, "unit": unit, "status": status,
+                                       "details": details}
+    return records
+
+
+def _required_record(records: dict[tuple[str, str], dict[str, str]], record_type: str,
+                     key: str) -> dict[str, str]:
+    record = records.get((record_type, key))
+    if record is None:
+        raise ValueError(f"helper TSV is missing required {record_type} record {key}")
+    return record
+
+
+def _parse_runtime_sources(value: str) -> dict[str, str]:
+    result: dict[str, str] = {}
+    entries = value.split(";")
+    if entries[-1] == "":
+        entries.pop()
+    for entry in entries:
+        path, separator, digest = entry.rpartition(":")
+        if (not separator or not path or path in result or len(digest) != 64 or
+                any(character not in "0123456789abcdef" for character in digest)):
+            raise ValueError("helper runtime source manifest is malformed")
+        result[path] = digest
+    if not result:
+        raise ValueError("helper runtime source manifest is empty")
+    return result
+
+
+def _helper_build(records: dict[tuple[str, str], dict[str, str]], helper: str,
+                  network: Path) -> dict[str, Any]:
+    """Extract and check a helper's self-reported runtime build identity."""
+    metadata = {key: _required_record(records, "metadata", key) for key in (
+        "helper", "build_type", "build_identity", "compiler", "runtime_sources",
+        "helper_source_sha256", "network_path")}
+    if any(record["status"] != "pass" for record in metadata.values()):
+        raise ValueError(f"{helper} metadata record failed")
+    if metadata["helper"]["value"] != helper:
+        raise ValueError(f"helper reports identity {metadata['helper']['value']!r}, expected {helper}")
+    if metadata["network_path"]["value"] != str(network):
+        raise ValueError(f"{helper} tested a different network path")
+    identity = metadata["build_identity"]["value"]
+    if len(identity) != 64 or any(character not in "0123456789abcdef" for character in identity):
+        raise ValueError(f"{helper} build identity is malformed")
+    runtime = _parse_runtime_sources(metadata["runtime_sources"]["value"])
+    source_path = _repo_root() / HELPER_SOURCES[helper]
+    return {
+        "helper": helper,
+        "build_type": metadata["build_type"]["value"],
+        "build_identity": identity,
+        "compiler": metadata["compiler"]["value"],
+        "runtime_sources_sha256": _canonical_hash(runtime),
+        "runtime_sources_current": runtime == _current_runtime_sources(),
+        "helper_source_sha256": metadata["helper_source_sha256"]["value"],
+        "helper_source_current": metadata["helper_source_sha256"]["value"] == _sha256(source_path),
+    }
+
+
+def _details(text: str) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for item in text.split(";"):
+        key, separator, value = item.partition("=")
+        if not separator or not key or key in result:
+            raise ValueError("helper case details are malformed")
+        result[key] = value
+    return result
+
+
+def _finite(value: str, label: str) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"{label} is not numeric") from error
+    if not math.isfinite(number):
+        raise ValueError(f"{label} is not finite")
+    return number
+
+
+def _count(value: str, label: str) -> int:
+    if not value.isdigit():
+        raise ValueError(f"{label} is not a count")
+    return int(value)
+
+
+def _integration_measurements(
+    records: dict[tuple[str, str], dict[str, str]], rows: list[dict[str, Any]],
+    float_tolerance: float, integer_tolerance: float,
+) -> dict[str, Any]:
+    """Recompute and cross-check the helper's per-case and aggregate drift."""
+    for key, expected in (("float_tolerance", float_tolerance),
+                          ("integer_tolerance", integer_tolerance)):
+        echoed = _finite(_required_record(records, "metadata", key)["value"], key)
+        if abs(echoed - expected) > 1.0e-9:
+            raise ValueError(f"helper ran with a different {key}")
+    case_keys = sorted((key for record_type, key in records if record_type == "case"),
+                       key=lambda key: int(key) if key.isdigit() else -1)
+    if case_keys != [str(index) for index in range(1, len(rows) + 1)]:
+        raise ValueError("helper case records do not match the tested position set")
+    max_float = max_integer = 0.0
+    float_failures = integer_failures = 0
+    for index, row in enumerate(rows, 1):
+        record = records[("case", str(index))]
+        details = _details(record["details"])
+        float_score = _finite(record["value"], "case float score")
+        integer_score = _finite(details.get("integer", ""), "case integer score")
+        expected = _finite(details.get("expected", ""), "case expected score")
+        if abs(expected - row["payload_score"]) > 1.0e-6:
+            raise ValueError(f"helper case {index} expected score does not match the payload score")
+        float_drift = abs(float_score - row["payload_score"])
+        integer_drift = abs(integer_score - row["payload_score"])
+        float_ok = float_drift <= float_tolerance + 1.0e-9
+        integer_ok = integer_drift <= integer_tolerance + 1.0e-9
+        if (record["status"] == "pass") != (float_ok and integer_ok):
+            raise ValueError(f"helper case {index} status conflicts with its measured drift")
+        float_failures += not float_ok
+        integer_failures += not integer_ok
+        max_float, max_integer = max(max_float, float_drift), max(max_integer, integer_drift)
+        row.update({"cpp_float_score": float_score, "cpp_integer_score": integer_score,
+                    "float_drift": float_drift, "integer_drift": integer_drift})
+    reported = {
+        "case_count": _count(_required_record(records, "measurement", "case_count")["value"], "case_count"),
+        "float_failure_count": _count(_required_record(records, "measurement", "float_failure_count")["value"], "float_failure_count"),
+        "integer_failure_count": _count(_required_record(records, "measurement", "integer_failure_count")["value"], "integer_failure_count"),
+        "max_float": _finite(_required_record(records, "measurement", "max_float_drift")["value"], "max_float_drift"),
+        "max_integer": _finite(_required_record(records, "measurement", "max_integer_drift")["value"], "max_integer_drift"),
+    }
+    if (reported["case_count"] != len(rows) or
+            reported["float_failure_count"] != float_failures or
+            reported["integer_failure_count"] != integer_failures or
+            abs(reported["max_float"] - max_float) > 1.0e-6 or
+            abs(reported["max_integer"] - max_integer) > 1.0e-6):
+        raise ValueError("helper aggregate measurements conflict with its case records")
+    acceptance = {key: _required_record(records, "acceptance", key)["status"] == "pass"
+                  for key in ("corrupt_payload_rejected", "candidate_float_parity",
+                              "candidate_integer_parity")}
+    if (acceptance["candidate_float_parity"] != (float_failures == 0) or
+            acceptance["candidate_integer_parity"] != (integer_failures == 0)):
+        raise ValueError("helper acceptance records conflict with its case records")
+    return {
+        "case_count": len(rows),
+        "float_failure_count": float_failures,
+        "integer_failure_count": integer_failures,
+        "measured_max_float_drift_runtime_units": max_float,
+        "measured_max_integer_drift_runtime_units": max_integer,
+        "corrupt_payload_rejected": acceptance["corrupt_payload_rejected"],
+        "passed": all(acceptance.values()) and float_failures == 0 and integer_failures == 0,
+    }
+
+
+def _transition_acceptance(records: dict[tuple[str, str], dict[str, str]]) -> dict[str, Any]:
+    row = _required_record(records, "acceptance", "candidate_search_rebuild_parity")
+    failed = sorted(f"{record_type}:{key}" for (record_type, key), record in records.items()
+                    if record["status"] != "pass")
+    return {"candidate_search_rebuild_parity": row["value"] == "1" and row["status"] == "pass",
+            "failed_records": failed}
+
+
+def _build_agreement(helpers: dict[str, dict[str, Any] | None],
+                     engine: dict[str, Any] | None) -> dict[str, Any]:
+    """Require both helpers and the tested engine to come from one current build."""
+    failures = []
+    for name, build in helpers.items():
+        if build is None:
+            failures.append(f"{name} did not report a runtime build identity")
+            continue
+        if not build["runtime_sources_current"]:
+            failures.append(f"{name} was built from stale C++ runtime sources")
+        if not build["helper_source_current"]:
+            failures.append(f"{name} was built from a stale helper source")
+    builds = [build for build in helpers.values() if build is not None]
+    if engine is not None:
+        builds.append({"helper": "engine", "build_type": engine.get("build_type"),
+                       "build_identity": engine.get("build_identity")})
+    if len({(build["build_type"], build["build_identity"]) for build in builds}) > 1:
+        failures.append("engine and parity helpers report different build types or identities")
+    build_type = builds[0]["build_type"] if builds else None
+    return {
+        "integration": helpers.get("integration"),
+        "transition": helpers.get("transition"),
+        "engine": None if engine is None else {"build_type": engine.get("build_type"),
+                                               "build_identity": engine.get("build_identity")},
+        "runtime_sources_sha256": _canonical_hash(_current_runtime_sources()),
+        "build_type": build_type,
+        "optimized": isinstance(build_type, str) and build_type.lower() in OPTIMIZED_BUILD_TYPES,
+        "consistent": not failures,
+        "failures": failures,
+    }
 
 
 def _sha256(path: Path) -> str:
@@ -169,7 +427,7 @@ def _parity_inputs(
 ) -> set[Path]:
     inputs = {Path(path).resolve(strict=False) for path in (
         checkpoint, network, manifest, integration_binary, transition_binary,
-        POSITION_SET, *_parity_code_paths(),
+        POSITION_SET, *_parity_code_paths(), *_cpp_source_paths(),
     )}
     if engine is not None:
         inputs.add(Path(engine).resolve(strict=False))
@@ -202,7 +460,8 @@ def _parity_inputs(
 
 
 def _report_inputs(report: dict[str, Any]) -> set[Path]:
-    inputs = {POSITION_SET.resolve(), *(path.resolve() for path in _parity_code_paths())}
+    inputs = {POSITION_SET.resolve(), *(path.resolve() for path in _parity_code_paths()),
+              *(path.resolve() for path in _cpp_source_paths())}
     for parent, names in (
         (report.get("candidate", {}), ("checkpoint", "network", "manifest")),
         (report.get("binaries", {}), ("integration", "transition")),
@@ -507,6 +766,14 @@ def run_parity(
                 "tolerance_runtime_units": tolerances["quantization_runtime_units"],
                 "status": "passed" if maximum_quantization_delta <= tolerances["quantization_runtime_units"] else "failed",
             }
+            cases_sha256 = _sha256(cases_path)
+            helper_builds: dict[str, dict[str, Any] | None] = {"integration": None, "transition": None}
+            report["integration"] = {
+                "status": "failed", "returncode": None,
+                "network_sha256": network_identity["sha256"], "cases_sha256": cases_sha256,
+                "float_tolerance_runtime_units": tolerances["float_runtime_units"],
+                "integer_tolerance_runtime_units": tolerances["integer_runtime_units"],
+            }
             try:
                 integration_result = subprocess.run(
                     [str(integration_binary), str(network), str(cases_path),
@@ -514,37 +781,55 @@ def run_parity(
                      str(tolerances["integer_runtime_units"])],
                     text=True, capture_output=True, timeout=MAX_SUBPROCESS_SECONDS, check=False,
                 )
-                report["integration"] = {
+                report["integration"].update({
                     "returncode": integration_result.returncode,
                     "stdout": integration_result.stdout.strip(),
                     "stderr": integration_result.stderr.strip(),
-                    "float_tolerance_runtime_units": tolerances["float_runtime_units"],
-                    "integer_tolerance_runtime_units": tolerances["integer_runtime_units"],
-                    "measured_max_drift_runtime_units": None,
-                    "status": "passed" if integration_result.returncode == 0 else "failed",
-                }
+                })
+                try:
+                    records = parse_helper_tsv(integration_result.stdout)
+                    helper_builds["integration"] = _helper_build(records, INTEGRATION_HELPER, network)
+                    measured = _integration_measurements(
+                        records, rows, tolerances["float_runtime_units"],
+                        tolerances["integer_runtime_units"])
+                    passed = measured.pop("passed")
+                    report["integration"].update(measured)
+                    report["integration"]["status"] = (
+                        "passed" if passed and integration_result.returncode == 0 else "failed")
+                except ValueError as error:
+                    report["integration"]["failure"] = str(error)
             except subprocess.TimeoutExpired as error:
-                report["integration"] = {"status": "failed", "returncode": None,
-                                          "failure": f"timed out after {MAX_SUBPROCESS_SECONDS}s",
-                                          "stdout": str(error.stdout or ""), "stderr": str(error.stderr or "")}
+                report["integration"].update({"failure": f"timed out after {MAX_SUBPROCESS_SECONDS}s",
+                                              "stdout": str(error.stdout or ""),
+                                              "stderr": str(error.stderr or "")})
+            report["transition"] = {"status": "failed", "returncode": None,
+                                    "network_sha256": network_identity["sha256"],
+                                    "candidate_search_rebuild_parity": False}
             try:
                 transition_result = subprocess.run(
                     [str(transition_binary), str(network)], text=True, capture_output=True,
                     timeout=MAX_SUBPROCESS_SECONDS, check=False,
                 )
-                combined = transition_result.stdout + "\n" + transition_result.stderr
-                search_parity = "search_integrated_incremental" in combined and "pass" in combined
-                report["transition"] = {
+                report["transition"].update({
                     "returncode": transition_result.returncode,
                     "stdout": transition_result.stdout.strip(),
                     "stderr": transition_result.stderr.strip(),
-                    "candidate_search_rebuild_parity": search_parity,
-                    "status": "passed" if transition_result.returncode == 0 and search_parity else "failed",
-                }
+                })
+                try:
+                    records = parse_helper_tsv(transition_result.stdout)
+                    helper_builds["transition"] = _helper_build(records, TRANSITION_HELPER, network)
+                    acceptance = _transition_acceptance(records)
+                    report["transition"].update(acceptance)
+                    report["transition"]["status"] = (
+                        "passed" if transition_result.returncode == 0 and
+                        acceptance["candidate_search_rebuild_parity"] and
+                        not acceptance["failed_records"] else "failed")
+                except ValueError as error:
+                    report["transition"]["failure"] = str(error)
             except subprocess.TimeoutExpired as error:
-                report["transition"] = {"status": "failed", "returncode": None,
-                                         "failure": f"timed out after {MAX_SUBPROCESS_SECONDS}s",
-                                         "stdout": str(error.stdout or ""), "stderr": str(error.stderr or "")}
+                report["transition"].update({"failure": f"timed out after {MAX_SUBPROCESS_SECONDS}s",
+                                             "stdout": str(error.stdout or ""),
+                                             "stderr": str(error.stderr or "")})
 
         if engine is not None:
             engine = Path(engine).expanduser().resolve()
@@ -563,6 +848,12 @@ def run_parity(
             report["engine"] = {**engine_identity, "activation": activation}
         else:
             report["engine"] = None
+        engine_build = None
+        if report["engine"] is not None:
+            activation = report["engine"]["activation"]
+            engine_build = {"build_type": activation.get("build_type"),
+                            "build_identity": activation.get("build_identity")}
+        report["build"] = _build_agreement(helper_builds, engine_build)
         run_inputs = {"checkpoint": checkpoint, "network": network, "manifest": manifest,
                       "integration_binary": integration_binary, "transition_binary": transition_binary,
                       "position_set": POSITION_SET}
@@ -573,7 +864,7 @@ def run_parity(
         if engine is not None:
             run_inputs["engine"] = Path(engine)
         report["run_record"] = build_run_record(
-            tool="nnue-candidate-parity-v1",
+            tool=PARITY_RUN_TOOL,
             config={"quantization_tolerance": tolerances["quantization_runtime_units"],
                     "float_tolerance": tolerances["float_runtime_units"],
                     "integer_tolerance": tolerances["integer_runtime_units"],
@@ -590,6 +881,7 @@ def run_parity(
             report["quantization"]["status"] == "passed" and
             report.get("integration", {}).get("status") == "passed" and
             report.get("transition", {}).get("status") == "passed" and
+            report["build"]["consistent"] and
             (report.get("engine") is None or report["engine"]["activation"].get("status") == "confirmed")
         ) else "failed"
         if report["status"] == "passed" and not complete:
@@ -625,8 +917,14 @@ def verify_parity_report(
     integration_binary: Path | None = None,
     transition_binary: Path | None = None,
     engine_binary: Path | None = None,
+    require_optimized: bool = True,
 ) -> dict[str, Any]:
-    """Reject stale, failed, fixture, or incomplete parity evidence for a gate."""
+    """Reject stale, failed, fixture, or incomplete parity evidence for a gate.
+
+    Campaign evidence (the default) also requires the engine and both helpers
+    to report one current optimized build; pass ``require_optimized=False``
+    only for diagnostic Debug evidence.
+    """
     report_path, candidate_manifest = Path(report_path).resolve(), Path(candidate_manifest).resolve()
     try:
         report = json.loads(report_path.read_text(encoding="utf-8"))
@@ -711,6 +1009,10 @@ def verify_parity_report(
     if (not math.isfinite(measured) or not math.isfinite(bound) or measured > bound or
             bound != normalized["quantization_runtime_units"]):
         raise ValueError("parity report quantization drift exceeds its tolerance")
+    _verify_integration_measurements(report, normalized)
+    if (not isinstance(report.get("transition"), dict) or
+            report["transition"].get("network_sha256") != candidate["network"]["sha256"]):
+        raise ValueError("parity report transition evidence is not tied to the candidate payload")
     tool = report.get("tool")
     tool_path = Path(__file__).resolve()
     if (not isinstance(tool, dict) or tool.get("path") != str(tool_path) or
@@ -720,10 +1022,12 @@ def verify_parity_report(
     current_closure = _source_closure()
     if not isinstance(closure, dict) or closure.get("code") != current_closure["code"]:
         raise ValueError("parity behavior source closure is stale")
+    if closure.get("cpp") != current_closure["cpp"]:
+        raise ValueError("parity C++ runtime/helper source closure is stale")
     if closure.get("dependencies") != current_closure["dependencies"]:
         raise ValueError("parity dependency versions are stale")
     run = report.get("run_record")
-    if (not isinstance(run, dict) or run.get("tool") != "nnue-candidate-parity-v1" or
+    if (not isinstance(run, dict) or run.get("tool") != PARITY_RUN_TOOL or
             run.get("code") != {str(path.resolve()): current_closure["code"][
                 str(path.relative_to(Path(__file__).resolve().parents[2]))] for path in _parity_code_paths()} or
             run.get("dependencies") != current_closure["dependencies"]):
@@ -751,7 +1055,68 @@ def verify_parity_report(
                 not isinstance(activation.get("build_identity"), str) or
                 len(activation["build_identity"]) != 64):
             raise ValueError("parity report lacks confirmed candidate evaluator build identity")
+    _verify_build(report, require_optimized)
     return report
+
+
+def _verify_integration_measurements(report: dict[str, Any], tolerances: dict[str, float]) -> None:
+    integration = report.get("integration")
+    position_set = report.get("position_set")
+    candidate = report.get("candidate", {})
+    if not isinstance(integration, dict) or not isinstance(position_set, dict):
+        raise ValueError("parity report integration measurements are missing")
+    try:
+        measured = {name: float(integration[f"measured_max_{name}_drift_runtime_units"])
+                    for name in ("float", "integer")}
+        bounds = {name: float(integration[f"{name}_tolerance_runtime_units"])
+                  for name in ("float", "integer")}
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError("parity report has no measured float/integer drift") from error
+    for name in ("float", "integer"):
+        if (not math.isfinite(measured[name]) or measured[name] < 0 or
+                bounds[name] != tolerances[f"{name}_runtime_units"] or measured[name] > bounds[name]):
+            raise ValueError(f"parity report {name} drift is missing or exceeds its tolerance")
+    case_count = integration.get("case_count")
+    if (not isinstance(case_count, int) or isinstance(case_count, bool) or case_count <= 0 or
+            case_count != position_set.get("case_count") or
+            case_count != len(position_set.get("selected_case_ids", [])) or
+            integration.get("float_failure_count") != 0 or
+            integration.get("integer_failure_count") != 0 or
+            integration.get("corrupt_payload_rejected") is not True):
+        raise ValueError("parity report integration coverage counts are incomplete or failing")
+    if integration.get("network_sha256") != candidate.get("network", {}).get("sha256"):
+        raise ValueError("parity report integration evidence is not tied to the candidate payload")
+
+
+def _verify_build(report: dict[str, Any], require_optimized: bool) -> None:
+    build = report.get("build")
+    if not isinstance(build, dict) or build.get("consistent") is not True:
+        raise ValueError("parity report helper/engine runtime builds are missing or inconsistent")
+    current_runtime = _canonical_hash(_current_runtime_sources())
+    identities = set()
+    for name, helper in (("integration", INTEGRATION_HELPER), ("transition", TRANSITION_HELPER)):
+        record = build.get(name)
+        if not isinstance(record, dict) or record.get("helper") != helper:
+            raise ValueError(f"parity report {name} helper build identity is missing")
+        if record.get("runtime_sources_sha256") != current_runtime:
+            raise ValueError(f"parity report {name} helper was built from stale C++ runtime sources")
+        if record.get("helper_source_sha256") != _sha256(_repo_root() / HELPER_SOURCES[helper]):
+            raise ValueError(f"parity report {name} helper source is stale")
+        identities.add((record.get("build_type"), record.get("build_identity")))
+    engine = report.get("engine")
+    if isinstance(engine, dict):
+        activation = engine.get("activation", {})
+        identities.add((activation.get("build_type"), activation.get("build_identity")))
+    elif require_optimized:
+        raise ValueError("optimized campaign parity requires a tested engine build identity")
+    if len(identities) != 1:
+        raise ValueError("parity report mixes engine and helper build types or identities")
+    build_type, identity = next(iter(identities))
+    if (not isinstance(build_type, str) or not isinstance(identity, str) or len(identity) != 64 or
+            build.get("runtime_sources_sha256") != current_runtime):
+        raise ValueError("parity report runtime build identity is invalid or stale")
+    if require_optimized and build_type.lower() not in OPTIMIZED_BUILD_TYPES:
+        raise ValueError(f"campaign parity requires an optimized build, not {build_type}")
 
 
 def _build_parser() -> argparse.ArgumentParser:

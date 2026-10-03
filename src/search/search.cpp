@@ -42,6 +42,7 @@ struct SearchContext {
     std::uint32_t futility_prunes = 0;
     std::uint32_t razor_prunes = 0;
     bool stopped = false;
+    bool nnue_failure_seen = false;
     std::optional<std::chrono::steady_clock::time_point> deadline;
     MoveOrderingState move_ordering{};
     std::array<PrincipalVariation, kMaxPly> pv_table{};
@@ -55,8 +56,10 @@ struct SearchContext {
                   bool nnue_rebuild_reference)
         : limits(search_limits), transposition_table(table),
           evaluator(selected_evaluator) {
-        if (!nnue_rebuild_reference && evaluator != nullptr &&
-            evaluator->uses_nnue()) {
+        if (evaluator != nullptr && evaluator->nnue_failed()) {
+            nnue_failure_seen = true;
+        } else if (!nnue_rebuild_reference && evaluator != nullptr &&
+                   evaluator->uses_nnue()) {
             accumulator.emplace(evaluator->make_accumulator());
         }
         if (limits.move_time) {
@@ -94,13 +97,23 @@ struct SearchContext {
     }
 };
 
-Score evaluate_fast(const chess::Position& position,
-                    const SearchContext& context) {
-    return context.evaluator == nullptr
-               ? eval::evaluate_classical_fast(position)
-               : context.evaluator->evaluate_fast(
-                     position, context.accumulator ? &*context.accumulator
-                                                  : nullptr);
+Score evaluate_fast(const chess::Position& position, SearchContext& context) {
+    if (context.evaluator == nullptr) {
+        return eval::evaluate_classical_fast(position);
+    }
+    const auto score = context.evaluator->evaluate_fast(
+        position, context.accumulator ? &*context.accumulator : nullptr);
+    if (!context.nnue_failure_seen && context.evaluator->nnue_failed()) {
+        // The NNUE session failed mid-search; every later evaluation is
+        // classical. Drop scores cached under the NNUE contract so the rest
+        // of this search (and later searches) cannot reuse them.
+        context.nnue_failure_seen = true;
+        context.accumulator.reset();
+        if (context.transposition_table != nullptr) {
+            context.transposition_table->clear();
+        }
+    }
+    return score;
 }
 
 void make_search_move(chess::Position& position, chess::Move move,
@@ -640,6 +653,13 @@ void run_search(chess::Position& position, const SearchLimits& limits,
         result.nodes = context.nodes;
         return;
     }
+    // Same exact draw as child search and full evaluation, decided before any
+    // limit exit or static evaluation can report a network score.
+    if (eval::is_insufficient_material(position)) {
+        result.score = 0;
+        result.nodes = context.nodes;
+        return;
+    }
     if (context.limit_reached()) {
         result.nodes = context.nodes;
         return;
@@ -748,13 +768,22 @@ void SearchStorage::set_position(const chess::Position& position) {
     position_ = position;
 }
 
+SearchStorage::EvaluatorState SearchStorage::evaluator_state(
+    const eval::Evaluator* evaluator) noexcept {
+    if (evaluator == nullptr) {
+        return {};
+    }
+    return {evaluator->generation(), evaluator->network_revision(),
+            evaluator->nnue_failed()};
+}
+
 void SearchStorage::set_evaluator(const eval::Evaluator* evaluator) noexcept {
-    const auto generation = evaluator == nullptr ? 0U : evaluator->generation();
-    if (evaluator_ != evaluator || evaluator_generation_ != generation) {
+    const auto state = evaluator_state(evaluator);
+    if (evaluator_ != evaluator || evaluator_state_ != state) {
         transposition_table_.clear();
     }
     evaluator_ = evaluator;
-    evaluator_generation_ = generation;
+    evaluator_state_ = state;
 }
 
 void SearchStorage::resize_transposition_table(std::size_t megabytes) {
@@ -780,17 +809,18 @@ SearchResult search(chess::Position position, const SearchLimits& limits) {
 }
 
 void search(SearchStorage& storage, const SearchLimits& limits) {
-    const auto generation = storage.evaluator_ == nullptr
-                                ? 0U
-                                : storage.evaluator_->generation();
-    if (storage.evaluator_generation_ != generation) {
+    const auto state = SearchStorage::evaluator_state(storage.evaluator_);
+    if (storage.evaluator_state_ != state) {
         storage.transposition_table_.clear();
-        storage.evaluator_generation_ = generation;
+        storage.evaluator_state_ = state;
     }
     storage.transposition_table_.new_search();
     run_search(storage.position_, limits, storage.result_,
                &storage.transposition_table_, storage.evaluator_,
                storage.nnue_rebuild_reference_);
+    // A session that failed during this search is recorded so the next
+    // search does not clear again; its NNUE-era entries were already dropped.
+    storage.evaluator_state_ = SearchStorage::evaluator_state(storage.evaluator_);
 }
 
 SearchController::SearchController(

@@ -93,6 +93,20 @@ target_link_libraries(chess_engine PRIVATE chess_core)
 include(CTest)
 
 if(BUILD_TESTING)
+    # Parity helpers report the runtime sources and their own source hash so
+    # parity evidence can reject stale or mismatched helper builds.
+    set(CHESS_ENGINE_PARITY_HELPER_SOURCES
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/nnue/export_integration_test.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/nnue/nnue_transition_test.cpp")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        ${CHESS_ENGINE_PARITY_HELPER_SOURCES})
+    file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/tests/nnue/export_integration_test.cpp"
+        CHESS_ENGINE_EXPORT_HELPER_SHA256)
+    file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/tests/nnue/nnue_transition_test.cpp"
+        CHESS_ENGINE_TRANSITION_HELPER_SHA256)
+    file(CONFIGURE OUTPUT "${CHESS_ENGINE_GENERATED_INCLUDE}/chess/parity_build_info.hpp"
+        CONTENT "#pragma once\n#include <string_view>\nnamespace chess::parity_build_info {\ninline constexpr std::string_view runtime_sources = \"${CHESS_ENGINE_RUNTIME_CONTENTS}\";\ninline constexpr std::string_view export_integration_source_sha256 = \"${CHESS_ENGINE_EXPORT_HELPER_SHA256}\";\ninline constexpr std::string_view transition_source_sha256 = \"${CHESS_ENGINE_TRANSITION_HELPER_SHA256}\";\n}\n")
+
     add_executable(chess_bitboard_test
         tests/chess/bitboard_test.cpp
     )

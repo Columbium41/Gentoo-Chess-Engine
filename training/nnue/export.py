@@ -13,7 +13,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from ..artifacts import publish_artifacts, validate_artifact_paths
+from ..artifacts import publish_artifacts, transitive_provenance_paths, validate_artifact_paths
 
 from .format import (
     FEATURE_LAYOUT_ID,
@@ -358,8 +358,10 @@ def export_checkpoint(
     inputs = [checkpoint]
     for reference_name in ("dataset_manifest", "config_manifest"):
         reference = training.get(reference_name)
-        if isinstance(reference, Mapping) and reference.get("verification") == "verified_local":
+        if isinstance(reference, Mapping) and reference.get("path"):
             inputs.append(Path(str(reference["path"])))
+    inputs.extend(transitive_provenance_paths(
+        [Path(item) for item in inputs[1:]], documents=[(metadata, checkpoint.parent)]))
     validate_artifact_paths(inputs, [output, manifest])
 
     shapes = {key: _shape(state[key]) for key in _STATE_KEYS}

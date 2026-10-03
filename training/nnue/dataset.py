@@ -43,7 +43,8 @@ def _integer(value: object, name: str, minimum: int, maximum: int) -> None:
         raise ValueError(f"{name} must be in [{minimum}, {maximum}]")
 
 
-def _validate_record(record: PositionRecord) -> None:
+def _validate_record(record: PositionRecord):
+    """Validate ``record`` and return the reconstructed python-chess board."""
     if not isinstance(record, PositionRecord):
         raise ValueError("dataset records must be PositionRecord instances")
     if not isinstance(record.board, bytes) or len(record.board) != 64:
@@ -65,6 +66,7 @@ def _validate_record(record: PositionRecord) -> None:
         raise ValueError("board/state is not a valid chess position")
     if zobrist_key(board) != record.zobrist:
         raise ValueError("zobrist key does not match board/state")
+    return board
 
 
 def _board_from_record(record: PositionRecord):
@@ -72,13 +74,27 @@ def _board_from_record(record: PositionRecord):
         import chess
     except ModuleNotFoundError as error:
         raise ValueError("python-chess is required to validate dataset boards") from error
-    board = chess.Board(None)
+    # Codes 1-6 are white pawn..king and 7-12 black. Filling python-chess's
+    # documented piece bitboards directly yields the same board as calling
+    # set_piece_at for each square, without its per-square bookkeeping.
+    masks = [0] * 13
     for square, code in enumerate(record.board):
         if code > 12:
             raise ValueError(f"unsupported piece code: {code}")
         if code:
-            color = code <= 6
-            board.set_piece_at(square, chess.Piece((code - 1) % 6 + 1, color))
+            masks[code] |= chess.BB_SQUARES[square]
+    board = chess.Board(None)
+    board.pawns = masks[1] | masks[7]
+    board.knights = masks[2] | masks[8]
+    board.bishops = masks[3] | masks[9]
+    board.rooks = masks[4] | masks[10]
+    board.queens = masks[5] | masks[11]
+    board.kings = masks[6] | masks[12]
+    white = masks[1] | masks[2] | masks[3] | masks[4] | masks[5] | masks[6]
+    black = masks[7] | masks[8] | masks[9] | masks[10] | masks[11] | masks[12]
+    board.occupied_co[chess.WHITE] = white
+    board.occupied_co[chess.BLACK] = black
+    board.occupied = white | black
     board.turn = bool(record.side_to_move)
     rights = 0
     for enabled, square in zip(
@@ -108,11 +124,14 @@ def _pack_record(record: PositionRecord) -> bytes:
 
 
 def _unpack_record(data: bytes) -> PositionRecord:
+    return _unpack_validated(data)[0]
+
+
+def _unpack_validated(data: bytes):
     if len(data) != DATASET_RECORD_SIZE:
         raise ValueError("truncated dataset record")
     record = PositionRecord(*_RECORD.unpack(data))
-    _validate_record(record)
-    return record
+    return record, _validate_record(record)
 
 
 def write_dataset(path: Path, records: Iterable[PositionRecord]) -> int:
@@ -154,6 +173,16 @@ def write_dataset(path: Path, records: Iterable[PositionRecord]) -> int:
 
 def read_dataset(path: Path) -> Iterator[PositionRecord]:
     """Yield validated records without loading the dataset into memory."""
+    for record, _ in read_validated_boards(path):
+        yield record
+
+
+def read_validated_boards(path: Path):
+    """Yield ``(record, board)`` pairs, reusing the board built for validation.
+
+    Each board is a fresh python-chess object owned by the caller; nothing is
+    cached across records. Validation and errors match ``read_dataset``.
+    """
     path = Path(path)
     with path.open("rb") as source:
         header = source.read(DATASET_HEADER_SIZE)
@@ -175,12 +204,12 @@ def read_dataset(path: Path) -> Iterator[PositionRecord]:
             data = source.read(DATASET_RECORD_SIZE)
             if len(data) != DATASET_RECORD_SIZE:
                 raise ValueError("truncated dataset record")
-            record = _unpack_record(data)
+            record, board = _unpack_validated(data)
             key = operator.index(record.zobrist)
             if key in seen:
                 raise ValueError(f"duplicate zobrist key: {key}")
             seen.add(key)
-            yield record
+            yield record, board
 
         if source.read(1):
             raise ValueError("trailing data after dataset records")
@@ -194,5 +223,6 @@ __all__ = [
     "DATASET_VERSION",
     "PositionRecord",
     "read_dataset",
+    "read_validated_boards",
     "write_dataset",
 ]

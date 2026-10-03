@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 from collections.abc import Iterable
@@ -10,6 +11,74 @@ from pathlib import Path
 
 def _canonical(path: Path) -> Path:
     return Path(path).expanduser().resolve(strict=False)
+
+
+_MAX_PROVENANCE_JSON_BYTES = 64 * 1024 * 1024
+_REFERENCE_KEYS = frozenset({"dataset_manifest", "config_manifest"})
+
+
+def _reference_paths(value: object, base: Path) -> list[Path]:
+    """Collect path references (mappings with path+sha256, or named manifest refs)."""
+    found: list[Path] = []
+    stack = [value]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            raw = node.get("path")
+            if isinstance(raw, str) and raw and "sha256" in node:
+                found.append(_resolve_reference(raw, base))
+            for key, child in node.items():
+                if key in _REFERENCE_KEYS and isinstance(child, str) and child:
+                    found.append(_resolve_reference(child, base))
+                elif isinstance(child, (dict, list)):
+                    stack.append(child)
+        elif isinstance(node, list):
+            stack.extend(child for child in node if isinstance(child, (dict, list)))
+    return found
+
+
+def _resolve_reference(raw: str, base: Path) -> Path:
+    path = Path(raw).expanduser()
+    return path if path.is_absolute() else Path(base) / path
+
+
+def transitive_provenance_paths(
+    roots: Iterable[Path] = (), documents: Iterable[tuple[object, Path]] = (),
+) -> list[Path]:
+    """Return referenced provenance inputs, following JSON manifests transitively.
+
+    ``roots`` are JSON manifests to read; ``documents`` are already-loaded
+    ``(metadata, base_directory)`` pairs such as checkpoint metadata.
+    Referenced paths need not exist: a missing path is still a forbidden
+    output. Non-JSON or oversized references are returned but not followed.
+    """
+    result: dict[Path, Path] = {}
+    pending: list[tuple[object, Path]] = list(documents)
+    visited: set[Path] = set()
+
+    def visit_file(path: Path) -> None:
+        canonical = _canonical(path)
+        if canonical in visited:
+            return
+        visited.add(canonical)
+        try:
+            if (canonical.suffix.lower() != ".json" or not canonical.is_file()
+                    or canonical.stat().st_size > _MAX_PROVENANCE_JSON_BYTES):
+                return
+            pending.append((json.loads(canonical.read_text(encoding="utf-8")), canonical.parent))
+        except (OSError, ValueError):
+            return
+
+    for root in roots:
+        result[_canonical(root)] = Path(root)
+        visit_file(Path(root))
+    while pending:
+        document, base = pending.pop()
+        for path in _reference_paths(document, base):
+            key = _canonical(path)
+            result.setdefault(key, path)
+            visit_file(path)
+    return list(result.values())
 
 
 def validate_artifact_paths(
@@ -90,4 +159,4 @@ def publish_artifacts(
                 backup.unlink(missing_ok=True)
 
 
-__all__ = ["publish_artifacts", "validate_artifact_paths"]
+__all__ = ["publish_artifacts", "transitive_provenance_paths", "validate_artifact_paths"]

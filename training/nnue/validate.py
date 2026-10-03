@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import math
+from array import array
 from collections import defaultdict
 from pathlib import Path
 
-import chess
 import torch
 
-from .dataset import _board_from_record, read_dataset
-from .features import feature_indices
+from .dataset import read_validated_boards
+from .features import board_pieces, feature_indices
 from .model import NnueModel
 from .sample_positions import _phase
 
@@ -25,17 +25,18 @@ EVALUATION_GROUP_DEFINITIONS = {
     "joint": "material|target_magnitude|source|phase|color",
 }
 _SIGNS = ("negative", "zero", "positive")
+_MATERIAL_VALUES = (0, 1, 3, 3, 5, 9, 0)  # indexed by python-chess piece type; king = 0
 
 
 def _examples(path: Path, batch_size: int):
     batch = []
-    for record in read_dataset(path):
-        board = _board_from_record(record)
-        white, black = feature_indices(board)
-        material = sum((1, 3, 3, 5, 9)[piece.piece_type - 1]
-                       * (1 if piece.color else -1)
-                       for piece in board.piece_map().values()
-                       if piece.piece_type != chess.KING)
+    # The board built while validating each record is reused here; at most one
+    # batch of examples is resident.
+    for record, board in read_validated_boards(path):
+        pieces = board_pieces(board)
+        white, black = feature_indices(board, pieces)
+        material = sum(_MATERIAL_VALUES[piece_type] * (1 if color else -1)
+                       for _, piece_type, color in pieces)
         batch.append((white, black, bool(record.side_to_move), record.target,
                       str(record.source), _phase(board, record.ply), material))
         if len(batch) == batch_size:
@@ -144,10 +145,11 @@ class _Metrics:
                 "sign_classes": class_metrics}
 
 
-def _baseline_metrics(path: Path, prediction: float, count: int) -> dict[str, float]:
+def _baseline_metrics(targets, prediction: float, count: int) -> dict[str, float]:
+    """Constant-predictor metrics over the targets collected in record order."""
     squared_error = absolute_error = bias = 0.0
-    for record in read_dataset(path):
-        error = prediction - record.target
+    for target in targets:
+        error = prediction - target
         squared_error += error * error
         absolute_error += abs(error)
         bias += error
@@ -173,8 +175,12 @@ def validate_model(path: Path, model_or_state, config: dict, *, batch_size: int 
     overall = _Metrics()
     groups = {name: defaultdict(_Metrics) for name in
               ("source", "phase", "color", "material", "target_magnitude", "joint")}
+    # Dataset targets are float32, so this column holds them exactly in 4 bytes
+    # each and replaces two further validated passes over the dataset.
+    targets = array("f")
     with torch.no_grad():
         for batch in _examples(path, batch_size):
+            targets.extend(example[3] for example in batch)
             predictions = _predictions(model, batch).tolist()
             for prediction, example in zip(predictions, batch):
                 target, source, phase, material = example[3:]
@@ -193,8 +199,8 @@ def validate_model(path: Path, model_or_state, config: dict, *, batch_size: int 
     result = overall.result()
     mean_target = overall.target_sum / overall.count
     return {"metric_version": METRIC_VERSION, **result,
-            "zero_baseline": _baseline_metrics(path, 0.0, overall.count),
-            "constant_baseline": _baseline_metrics(path, mean_target, overall.count),
+            "zero_baseline": _baseline_metrics(targets, 0.0, overall.count),
+            "constant_baseline": _baseline_metrics(targets, mean_target, overall.count),
             "by_source": {key: value.result() for key, value in sorted(groups["source"].items())},
             "by_phase": {key: value.result() for key, value in sorted(groups["phase"].items())},
             "by_color": {key: value.result() for key, value in sorted(groups["color"].items())},

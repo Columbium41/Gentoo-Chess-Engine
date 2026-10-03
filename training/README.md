@@ -375,3 +375,56 @@ tactics, failed parity/activation, or sub-threshold long results reject the
 candidate. If champion and classical use the same executable/configuration,
 the report identifies duplicate slots as repeated evidence. Exit status zero
 means promotion; implementation or parity completion alone does not.
+
+## October 2 backlog changes (S30)
+
+See `NNUE-improvements-sep-30.md` ("Implementation status") for outcomes.
+
+- **Runtime fallback:** NNUE inference failures fall back to classical for the
+  rest of the session and are reported. The signals are
+  `info string evaluator_status backend classical_fallback fallback_evals N`
+  (on `isready`, and before `bestmove`/`eval`), the evaluator line
+  `info string evaluator classical_fallback file <path>`, and one stderr
+  `nnue failure:` line. Match, self-play, bench, diagnostics, and the gate
+  reject evidence that contains a fallback. An NNUE engine that does not emit
+  `evaluator_status` (any binary built before this change) is rejected. Search
+  clears the TT when the evaluator generation, network revision, or fallback
+  state changes.
+- **Parity v2:** both helpers emit strict TSV rows with build identity and
+  source hashes. The verifier requires the engine and helpers to come from one
+  current Release/RelWithDebInfo build, and records per-case float/integer
+  drift under the unchanged 1/1/2 ceilings. Regenerate parity after any C++
+  change. Tests need `NNUE_EXPORT_INTEGRATION_TEST` and `NNUE_TRANSITION_TEST`
+  pointed at current helpers; the nonzero 256/32 test takes about 2 minutes in
+  Debug.
+- **Weight files:** Python and C++ check the header and exact file size before
+  reading the payload. Python decodes float32 with finite checks, and manifest
+  verification requires a runtime-loadable file.
+- **Output safety:** bench, audit, export, and gate refuse outputs that alias
+  direct or transitive inputs. A blocked gate preflight writes a bounded
+  `gate_preflight_failure` record (exit 2).
+- **Self-play:** the engine receives
+  `position startpos|fen <root> moves <full history>`
+  (`root-plus-full-move-list-v1`). Sampling policy v2 defines `ply` as plies
+  since the root, plus `root_ply_offset` and `game_ply`; phase uses `game_ply`.
+- **Resume:** `--resume` records the parent checkpoint SHA-256 and ancestry,
+  and rejects code, dependency, thread, or determinism changes unless
+  `--new-experiment` is passed.
+- **Terminal mask:**
+  `python -m training.nnue.terminal_mask --dataset-manifest M --source-pgn P... --output O`
+  writes a mask bound to row identities. `train.py --terminal-mask S
+  --material-anchor-coefficient C` applies the optional material-anchor
+  term (rejected at C = 0.05). C = 0 is bit-identical to baseline.
+- **New diagnostics:**
+  - `training.nnue.loss_replay`: gate-loss first-error replay
+  - `training.nnue.error_groups`: coverage and error grouping
+  - `training.nnue.mirror_augment`: mirror probes and training-only
+    augmentation
+  - audit `--teacher-engine/--teacher-depth`: paired capture teacher utility
+  - mirror audit results now report normalized and runtime units and apply
+    the runtime tolerance
+
+  All of these are diagnostics, not strength evidence.
+- **Data path:** each record's board is built once, and validation baselines
+  reuse the main pass. Train+validate runs about 2× faster and the audit
+  about 1.85× faster, with identical outputs.

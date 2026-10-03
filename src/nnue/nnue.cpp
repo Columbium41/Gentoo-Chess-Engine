@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <fstream>
@@ -18,6 +19,11 @@ namespace nnue {
 namespace {
 
 constexpr const char* kMagic = "chess-engine-nnue-f32-v1";
+
+std::uint64_t next_revision() noexcept {
+    static std::atomic<std::uint64_t> counter{0};
+    return counter.fetch_add(1, std::memory_order_relaxed) + 1U;
+}
 
 [[noreturn]] void malformed(const std::filesystem::path& path,
                             const std::string& detail) {
@@ -121,24 +127,29 @@ void validate_parameters(const NetworkParameters& parameters,
 
 NnueNetwork::NnueNetwork(NetworkParameters parameters)
     : parameters_(std::move(parameters)),
-      identity_(std::make_shared<NetworkIdentity>()) {}
+      identity_(std::make_shared<NetworkIdentity>()),
+      revision_(next_revision()) {}
 
 NnueNetwork::NnueNetwork(const NnueNetwork& other)
     : parameters_(other.parameters_),
-      identity_(std::make_shared<NetworkIdentity>()) {}
+      identity_(std::make_shared<NetworkIdentity>()),
+      revision_(next_revision()) {}
 
 NnueNetwork& NnueNetwork::operator=(const NnueNetwork& other) {
     if (this != &other) {
         parameters_ = other.parameters_;
         identity_ = std::make_shared<NetworkIdentity>();
+        revision_ = next_revision();
     }
     return *this;
 }
 
 NnueNetwork::NnueNetwork(NnueNetwork&& other)
     : parameters_(std::move(other.parameters_)),
-      identity_(std::make_shared<NetworkIdentity>()) {
+      identity_(std::make_shared<NetworkIdentity>()),
+      revision_(next_revision()) {
     other.identity_.reset();
+    other.revision_ = next_revision();
 }
 
 NnueNetwork& NnueNetwork::operator=(NnueNetwork&& other) {
@@ -146,7 +157,9 @@ NnueNetwork& NnueNetwork::operator=(NnueNetwork&& other) {
         auto identity = std::make_shared<NetworkIdentity>();
         parameters_ = std::move(other.parameters_);
         identity_ = std::move(identity);
+        revision_ = next_revision();
         other.identity_.reset();
+        other.revision_ = next_revision();
     }
     return *this;
 }

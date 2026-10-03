@@ -7,7 +7,7 @@ import json
 import math
 from pathlib import Path
 
-from .format import read_header
+from .format import validate_runtime_load
 
 
 NETWORK_MANIFEST_VERSION = 1
@@ -68,7 +68,7 @@ def verify_network_manifest(
     if _sha256(network_path) != expected_hash.lower():
         raise ValueError("network checksum does not match manifest")
 
-    header = read_header(network_path)
+    header = validate_runtime_load(network_path)
     weight_format = value.get("format")
     architecture = value.get("architecture")
     scales = value.get("quantization_scales")

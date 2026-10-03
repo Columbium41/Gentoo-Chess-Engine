@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import struct
 import zlib
 from dataclasses import dataclass
@@ -209,12 +210,11 @@ def write_weight_file(
     return header
 
 
-def read_header(path: Path) -> WeightFileHeader:
-    """Read and validate the complete v1 file, returning its header."""
-    data = path.read_bytes()
-    if len(data) < HEADER_SIZE:
+def _parse_header(path: Path, header_bytes: bytes, file_size: int) -> WeightFileHeader:
+    """Validate the fixed header and the actual file size without reading the payload."""
+    if len(header_bytes) < HEADER_SIZE:
         raise ValueError("truncated NNUE header")
-    fields = struct.unpack("<8sHHIIHHBBHfffQIIQ", data[:HEADER_SIZE])
+    fields = struct.unpack("<8sHHIIHHBBHfffQIIQ", header_bytes[:HEADER_SIZE])
     header = WeightFileHeader(
         magic=fields[0],
         version=fields[1],
@@ -250,51 +250,105 @@ def read_header(path: Path) -> WeightFileHeader:
     ):
         if not math.isfinite(value) or value <= 0.0:
             raise ValueError(f"invalid NNUE {name} scale")
-    if header.payload_size != _expected_payload_size(
+    expected = _expected_payload_size(
         header.feature_count, header.accumulator_size, header.hidden_size
-    ):
+    )
+    if header.payload_size != expected:
         raise ValueError("NNUE payload size does not match dimensions")
-    if len(data) != HEADER_SIZE + header.payload_size:
-        raise ValueError("NNUE payload size does not match the file")
-    payload = data[HEADER_SIZE:]
-    if zlib.crc32(payload) & 0xFFFFFFFF != header.payload_crc32:
+    if file_size < HEADER_SIZE + expected:
+        raise ValueError("NNUE payload size does not match the file: truncated payload")
+    if file_size > HEADER_SIZE + expected:
+        raise ValueError("NNUE payload size does not match the file: unexpected trailing data")
+    return header
+
+
+def _open_validated(path: Path):
+    """Open the file, validate header and size, and return (handle, header)."""
+    handle = Path(path).open("rb")
+    try:
+        file_size = os.fstat(handle.fileno()).st_size
+        header = _parse_header(path, handle.read(HEADER_SIZE), file_size)
+    except BaseException:
+        handle.close()
+        raise
+    return handle, header
+
+
+def _checked_crc(handle, header: WeightFileHeader) -> None:
+    crc = 0
+    remaining = header.payload_size
+    while remaining:
+        chunk = handle.read(min(remaining, 1 << 20))
+        if not chunk:
+            raise ValueError("NNUE payload size does not match the file: truncated payload")
+        crc = zlib.crc32(chunk, crc)
+        remaining -= len(chunk)
+    if crc & 0xFFFFFFFF != header.payload_crc32:
         raise ValueError("NNUE payload checksum failure")
+
+
+def read_header(path: Path) -> WeightFileHeader:
+    """Validate the v1 header, exact file size and CRC with bounded memory."""
+    handle, header = _open_validated(path)
+    with handle:
+        _checked_crc(handle, header)
     return header
 
 
 def read_weight_file(
     path: Path,
 ) -> tuple[WeightFileHeader, dict[str, list[float] | float]]:
-    """Read the validated v1 payload in its documented dequantized order."""
-    header = read_header(path)
-    payload = path.read_bytes()[HEADER_SIZE:]
+    """Read the validated v1 payload, dequantized with C++ float32 semantics.
+
+    Raises ValueError when any decoded value is not finite as float32, which is
+    exactly when the C++ loader rejects the file.
+    """
+    import numpy as np
+
+    handle, header = _open_validated(path)
+    with handle:
+        payload = handle.read(header.payload_size + 1)
+    if len(payload) != header.payload_size:
+        raise ValueError("NNUE payload size does not match the file")
+    if zlib.crc32(payload) & 0xFFFFFFFF != header.payload_crc32:
+        raise ValueError("NNUE payload checksum failure")
+    raw = np.frombuffer(payload, dtype="<i2")
     offset = 0
 
-    def read_values(count: int, scale: float) -> list[float]:
+    def read_values(name: str, count: int, scale: float) -> np.ndarray:
         nonlocal offset
-        values = [
-            struct.unpack_from("<h", payload, offset + index * 2)[0] * scale
-            for index in range(count)
-        ]
-        offset += count * 2
-        return values
+        with np.errstate(over="ignore", invalid="ignore"):
+            decoded = raw[offset:offset + count].astype(np.float32) * np.float32(scale)
+        offset += count
+        if not np.isfinite(decoded).all():
+            raise ValueError(
+                f"NNUE decoded {name} is not finite as float32 (scale overflow)"
+            )
+        return decoded
 
     transformer_count = header.feature_count * header.accumulator_size
     dense_input_count = header.hidden_size * header.accumulator_size * 2
-    values: dict[str, list[float] | float] = {
-        "white_bias": read_values(header.accumulator_size, header.transformer_scale),
-        "black_bias": read_values(header.accumulator_size, header.transformer_scale),
-        "white_transformer": read_values(transformer_count, header.transformer_scale),
-        "black_transformer": read_values(transformer_count, header.transformer_scale),
-        "linear1": read_values(dense_input_count, header.dense_scale),
-        "linear1_bias": read_values(header.hidden_size, header.dense_scale),
-        "linear2": read_values(
-            header.hidden_size * header.hidden_size, header.dense_scale
-        ),
-        "linear2_bias": read_values(header.hidden_size, header.dense_scale),
-        "output": read_values(header.hidden_size, header.dense_scale),
-    }
-    values["output_bias"] = read_values(1, header.dense_scale)[0]
-    if offset != len(payload):
+    ts, ds = header.transformer_scale, header.dense_scale
+    values: dict[str, list[float] | float] = {}
+    for name, count, scale in (
+        ("white_bias", header.accumulator_size, ts),
+        ("black_bias", header.accumulator_size, ts),
+        ("white_transformer", transformer_count, ts),
+        ("black_transformer", transformer_count, ts),
+        ("linear1", dense_input_count, ds),
+        ("linear1_bias", header.hidden_size, ds),
+        ("linear2", header.hidden_size * header.hidden_size, ds),
+        ("linear2_bias", header.hidden_size, ds),
+        ("output", header.hidden_size, ds),
+    ):
+        values[name] = read_values(name, count, scale).tolist()
+    values["output_bias"] = float(read_values("output_bias", 1, ds)[0])
+    if offset != len(raw):
         raise ValueError("NNUE payload decoding did not consume all data")
     return header, values
+
+
+def validate_runtime_load(path: Path) -> WeightFileHeader:
+    """Return the header only if the C++ loader would accept the file."""
+    header, _ = read_weight_file(path)
+    return header
