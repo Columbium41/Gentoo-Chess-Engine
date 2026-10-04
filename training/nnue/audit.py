@@ -21,7 +21,7 @@ from .dataset import _board_from_record, read_dataset
 from .features import feature_indices
 from .mirror_augment import (DEFAULT_MIRROR_TOLERANCE_RUNTIME_UNITS, mirror_delta_summary,
                              output_scale_from_config)
-from .model import NnueModel
+from .model import model_from_config
 from .train import _sha256
 from .validate import _examples, _material, _predictions, _sign, validate_model
 
@@ -43,7 +43,7 @@ def _checkpoint(path: Path):
     config = saved.get("config", metadata.get("config"))
     if not isinstance(config, dict):
         raise ValueError("checkpoint is missing its training config")
-    model = NnueModel(config["feature_count"], config["accumulator_size"], config["hidden_size"])
+    model = model_from_config(config)
     model.load_state_dict(saved["model_state_dict"])
     model.eval()
     return model, config, saved
@@ -153,8 +153,7 @@ def _clipping_and_gradients(model, rows, *, decisive_threshold=0.25, decisive_we
 def _initial_model(config):
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(int(config.get("seed", 0)))
-        model = NnueModel(config["feature_count"], config["accumulator_size"],
-                          config["hidden_size"])
+        model = model_from_config(config)
     model.eval()
     return model
 

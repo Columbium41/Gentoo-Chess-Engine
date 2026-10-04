@@ -23,6 +23,9 @@ bool is_insufficient_material(const chess::Position& position);
 std::optional<Score> terminal_evaluation(const chess::Position& position);
 Score evaluate_classical_fast(const chess::Position& position);
 Score evaluate_classical(const chess::Position& position);
+// NNUE outputs teacher-space t = tanh(cp / 800) (training/teacher.py,
+// TARGET_TEMPERATURE_CP = 400); search margins are in centipawns.
+Score nnue_centipawns(float normalized) noexcept;
 
 class Evaluator {
 public:
@@ -58,6 +61,9 @@ public:
     Score evaluate_fast(const chess::Position& position,
                         const nnue::Accumulator* accumulator) const;
     Score evaluate(const chess::Position& position) const;
+    // NNUE runtime units (output * output_scale) for the UCI eval contract;
+    // evaluate/evaluate_fast return centipawns for search.
+    Score evaluate_runtime_units(const chess::Position& position) const;
     nnue::Accumulator make_accumulator() const noexcept;
 
 private:

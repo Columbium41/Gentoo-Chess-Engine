@@ -11,7 +11,7 @@ import torch
 
 from .dataset import read_validated_boards
 from .features import board_pieces, feature_indices
-from .model import NnueModel
+from .model import NnueModel, model_from_config
 from .sample_positions import _phase
 
 
@@ -167,8 +167,7 @@ def validate_model(path: Path, model_or_state, config: dict, *, batch_size: int 
         model = model_or_state
     else:
         with torch.device("cpu"):
-            model = NnueModel(config["feature_count"], config["accumulator_size"],
-                              config["hidden_size"])
+            model = model_from_config(config)
         model.load_state_dict(model_or_state)
     model = model.to(device="cpu", dtype=torch.float32)
     model.eval()

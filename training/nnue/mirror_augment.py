@@ -377,7 +377,7 @@ def compare_checkpoints(checkpoints: dict[str, Path], heldouts: dict[str, Path],
                         invocation_source: str = "reconstructed"):
     """Same-heldout metrics (overall and by side to move) plus frozen-probe mirror deltas."""
     import torch
-    from .model import NnueModel
+    from .model import model_from_config
     from .validate import validate_model
     probes = json.loads(Path(probes_path).read_text(encoding="utf-8"))
     keep = ("count", "mse", "mae", "bias", "sign_accuracy")
@@ -389,7 +389,7 @@ def compare_checkpoints(checkpoints: dict[str, Path], heldouts: dict[str, Path],
     for label, path in checkpoints.items():
         saved = torch.load(path, map_location="cpu", weights_only=False)
         config = saved["config"]
-        model = NnueModel(config["feature_count"], config["accumulator_size"], config["hidden_size"])
+        model = model_from_config(config)
         model.load_state_dict(saved["model_state_dict"]); model.eval()
         entry = {"path": str(Path(path).resolve()), "sha256": _sha256(path), "epoch": saved.get("epoch"),
                  "config": config, "dataset_manifest_sha256": saved.get("dataset_manifest_sha256"),

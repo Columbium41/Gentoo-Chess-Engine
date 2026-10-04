@@ -101,7 +101,7 @@ nnue::NetworkParameters constant_parameters() {
     nnue::NetworkParameters parameters;
     parameters.accumulator_size = 4;
     parameters.hidden_size = 2;
-    parameters.output_scale = 1.0F;
+    parameters.output_scale = 100.0F;
     parameters.white_bias.assign(parameters.accumulator_size, 0.0F);
     parameters.black_bias.assign(parameters.accumulator_size, 0.0F);
     const auto transformer_size =
@@ -115,14 +115,15 @@ nnue::NetworkParameters constant_parameters() {
         parameters.hidden_size * parameters.hidden_size, 0.0F);
     parameters.linear2_bias.assign(parameters.hidden_size, 0.0F);
     parameters.output.assign(parameters.hidden_size, 0.0F);
-    parameters.output_bias = 37.0F;
+    // 37 runtime units; search sees 800 * atanh(0.37) = 311 centipawns.
+    parameters.output_bias = 0.37F;
     return parameters;
 }
 
 std::filesystem::path write_constant_network() {
     const auto path = temporary_path(".nnue");
     nnue::WeightFile::save(path, constant_parameters(),
-                           nnue::QuantizationScales{0.25F, 0.25F});
+                           nnue::QuantizationScales{0.25F, 0.01F});
     return path;
 }
 
@@ -425,7 +426,7 @@ void assert_transition_options(const std::filesystem::path& network) {
         controller,
         "setoption name NNUEFile value " + network.string() +
             "\nposition startpos\ngo depth 1\nquit\n");
-    assert(last_cp_score(active.protocol) == -37);
+    assert(last_cp_score(active.protocol) == -311);
 
     const auto rejected = run_uci(
         controller,
@@ -433,14 +434,14 @@ void assert_transition_options(const std::filesystem::path& network) {
             "\nposition startpos\ngo depth 1\nquit\n");
     assert(controller.options().nnue_file == network.string());
     assert(rejected.diagnostics.find("invalid option") != std::string::npos);
-    assert(last_cp_score(rejected.protocol) == -37);
+    assert(last_cp_score(rejected.protocol) == -311);
 
     const auto classical = run_uci(
         controller,
         "setoption name NNUEFile value\nposition startpos\ngo depth 1\nquit\n");
     assert(controller.options().nnue_file.empty());
     assert(last_cp_score(classical.protocol).has_value());
-    assert(*last_cp_score(classical.protocol) != -37);
+    assert(*last_cp_score(classical.protocol) != -311);
 }
 
 void assert_book_independence(const std::filesystem::path& network) {

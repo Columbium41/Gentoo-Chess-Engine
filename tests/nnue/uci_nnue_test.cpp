@@ -51,7 +51,7 @@ nnue::NetworkParameters constant_network() {
     parameters.feature_count = nnue::kFeatureCount;
     parameters.accumulator_size = 4;
     parameters.hidden_size = 2;
-    parameters.output_scale = 1.0F;
+    parameters.output_scale = 100.0F;
     parameters.white_bias.assign(parameters.accumulator_size, 0.0F);
     parameters.black_bias.assign(parameters.accumulator_size, 0.0F);
     const auto transformer_size =
@@ -65,7 +65,8 @@ nnue::NetworkParameters constant_network() {
         parameters.hidden_size * parameters.hidden_size, 0.0F);
     parameters.linear2_bias.assign(parameters.hidden_size, 0.0F);
     parameters.output.assign(parameters.hidden_size, 0.0F);
-    parameters.output_bias = 37.0F;
+    // 37 runtime units; search sees 800 * atanh(0.37) = 311 centipawns.
+    parameters.output_bias = 0.37F;
     return parameters;
 }
 
@@ -76,20 +77,24 @@ std::filesystem::path write_network() {
                                           .time_since_epoch()
                                           .count()) +
                        ".nnue");
-    nnue::WeightFile::save(path, constant_network());
+    // A 0.01 dense scale stores the 0.37 output bias exactly.
+    nnue::WeightFile::save(path, constant_network(),
+                           nnue::QuantizationScales{1.0F, 0.01F});
     return path;
 }
 
 std::filesystem::path write_large_score_network() {
     auto parameters = constant_network();
     parameters.output_scale = 1000.0F;
+    parameters.output_bias = 37.0F;  // teacher-space t = 37 saturates search
     const auto path = std::filesystem::temp_directory_path() /
                       ("chess-engine-uci-nnue-large-" +
                        std::to_string(std::chrono::steady_clock::now()
                                           .time_since_epoch()
                                           .count()) +
                        ".nnue");
-    nnue::WeightFile::save(path, parameters);
+    nnue::WeightFile::save(path, parameters,
+                           nnue::QuantizationScales{1.0F, 0.01F});
     return path;
 }
 
@@ -250,7 +255,8 @@ int main() {
         nnue::WeightFile::load_network(path));
     eval::Evaluator evaluator(network);
     assert(evaluator.uses_nnue());
-    assert(evaluator.evaluate(chess::Position::startpos()) == 37);
+    assert(evaluator.evaluate(chess::Position::startpos()) == 311);
+    assert(evaluator.evaluate_runtime_units(chess::Position::startpos()) == 37);
 
     search::SearchStorage storage;
     storage.set_position(chess::Position::startpos());
@@ -259,11 +265,11 @@ int main() {
     limits.depth = 1;
     search::search(storage, limits);
     assert(storage.result().depth == 1);
-    assert(storage.result().score == -37);
+    assert(storage.result().score == -311);
 
     evaluator.clear_nnue();
     assert(!evaluator.uses_nnue());
-    assert(evaluator.evaluate(chess::Position::startpos()) != 37);
+    assert(evaluator.evaluate(chess::Position::startpos()) != 311);
 
     uci::UciController controller;
     std::ostringstream protocol;

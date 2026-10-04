@@ -378,13 +378,17 @@ Score NnueNetwork::evaluate(const chess::Position& position) const {
     return rounded_score(evaluate_float(position));
 }
 
-Score NnueNetwork::evaluate(const Accumulator& accumulator,
-                            chess::Color side_to_move) const {
+float NnueNetwork::evaluate_float(const Accumulator& accumulator,
+                                  chess::Color side_to_move) const {
     if (!accumulator.is_compatible(*this)) {
         throw std::invalid_argument("NNUE accumulator belongs to another network");
     }
-    return rounded_score(evaluate_accumulator(parameters_, accumulator,
-                                             side_to_move));
+    return evaluate_accumulator(parameters_, accumulator, side_to_move);
+}
+
+Score NnueNetwork::evaluate(const Accumulator& accumulator,
+                            chess::Color side_to_move) const {
+    return rounded_score(evaluate_float(accumulator, side_to_move));
 }
 
 }  // namespace nnue

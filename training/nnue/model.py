@@ -9,7 +9,7 @@ except ModuleNotFoundError:  # pragma: no cover - exercised by dependency checks
     torch = None
     nn = None
 
-from .spec import ACCUMULATOR_SIZE, FEATURE_COUNT, HIDDEN_SIZE
+from .spec import ACCUMULATOR_SIZE, FEATURE_COUNT, FEATURES_PER_KING, HIDDEN_SIZE
 
 
 _ModuleBase = nn.Module if nn is not None else object
@@ -51,22 +51,40 @@ class NnueModel(_ModuleBase):
         feature_count: int = FEATURE_COUNT,
         accumulator_size: int = ACCUMULATOR_SIZE,
         hidden_size: int = HIDDEN_SIZE,
+        *,
+        tied_perspectives: bool = False,
+        factorizer: bool = False,
     ) -> None:
         if torch is None or nn is None:
             raise RuntimeError("NnueModel requires PyTorch")
         if feature_count < 1 or accumulator_size < 1 or hidden_size < 1:
             raise ValueError("model dimensions must be positive")
         super().__init__()
+        # The untied path keeps the original construction order so default
+        # RNG consumption and initial weights are unchanged.
         self.white_transformer = nn.Embedding(feature_count, accumulator_size)
-        self.black_transformer = nn.Embedding(feature_count, accumulator_size)
+        if tied_perspectives:
+            # HalfKP indices are already perspective-relative, so one table
+            # serves both sides and cannot encode the side-to-move color.
+            self.black_transformer = self.white_transformer
+        else:
+            self.black_transformer = nn.Embedding(feature_count, accumulator_size)
         self.white_bias = nn.Parameter(torch.full((accumulator_size,), 0.5))
-        self.black_bias = nn.Parameter(torch.full((accumulator_size,), 0.5))
+        self.black_bias = (self.white_bias if tied_perspectives
+                           else nn.Parameter(torch.full((accumulator_size,), 0.5)))
         self.linear1 = nn.Linear(accumulator_size * 2, hidden_size)
         self.linear2 = nn.Linear(hidden_size, hidden_size)
         self.output = nn.Linear(hidden_size, 1)
         # About 30 active piece features must sum inside the clipped range.
         nn.init.uniform_(self.white_transformer.weight, -0.01, 0.01)
-        nn.init.uniform_(self.black_transformer.weight, -0.01, 0.01)
+        if not tied_perspectives:
+            nn.init.uniform_(self.black_transformer.weight, -0.01, 0.01)
+        self.factor_transformer = None
+        if factorizer:
+            # Training-only shared piece-square rows; fold_factorizer adds them
+            # into every king bucket at export, so the v1 format is unchanged.
+            self.factor_transformer = nn.Embedding(FEATURES_PER_KING, accumulator_size)
+            nn.init.zeros_(self.factor_transformer.weight)
 
     @staticmethod
     def _feature_batch(features: object) -> list[list[int]]:
@@ -113,6 +131,10 @@ class NnueModel(_ModuleBase):
         accumulated = torch.nn.functional.embedding_bag(
             indices, transformer.weight, offsets, mode="sum", include_last_offset=False
         )
+        if self.factor_transformer is not None:
+            accumulated = accumulated + torch.nn.functional.embedding_bag(
+                indices % FEATURES_PER_KING, self.factor_transformer.weight, offsets,
+                mode="sum", include_last_offset=False)
         return self._clipped_relu(accumulated + bias)
 
     def forward(
@@ -132,3 +154,27 @@ class NnueModel(_ModuleBase):
         values = self._clipped_relu(self.linear1(values))
         values = self._clipped_relu(self.linear2(values))
         return self.output(values)
+
+
+def model_from_config(config) -> "NnueModel":
+    """Build the model a training config describes; absent options mean off."""
+    return NnueModel(
+        int(config["feature_count"]), int(config["accumulator_size"]),
+        int(config["hidden_size"]),
+        tied_perspectives=bool(config.get("tied_perspectives", False)),
+        factorizer=bool(config.get("factorizer", False)),
+    )
+
+
+def fold_factorizer(state):
+    """Return a plain HalfKP state with factorizer rows added to every king bucket."""
+    folded = dict(state)
+    factor = folded.pop("factor_transformer.weight", None)
+    if factor is None:
+        return folded
+    factor = torch.as_tensor(factor, dtype=torch.float32)
+    for key in ("white_transformer.weight", "black_transformer.weight"):
+        weight = torch.as_tensor(folded[key], dtype=torch.float32)
+        rows = torch.arange(weight.shape[0]) % FEATURES_PER_KING
+        folded[key] = weight + factor[rows]
+    return folded

@@ -428,3 +428,29 @@ See `NNUE-improvements-sep-30.md` ("Implementation status") for outcomes.
 - **Data path:** each record's board is built once, and validation baselines
   reuse the main pass. Train+validate runs about 2× faster and the audit
   about 1.85× faster, with identical outputs.
+
+## October 3 training fix
+
+See `plans/2026-10-03-nnue-training-fix.md` and the "Training-fix ablation"
+section of `NNUE-improvements-sep-30.md`.
+
+- **Score units:** NNUE output is teacher-space `t = tanh(cp / 800)` times
+  `output_scale`. `Evaluator` now converts it to centipawns
+  (`800·atanh(t)`, saturating at ±10000) before search, so NNUE and classical
+  share search margins. UCI `eval` still reports `integer_runtime_score`, and
+  network-level parity is unchanged.
+- **Trainer options** (all off by default; configs and checkpoints are
+  unchanged when off):
+  - `--track-train-metrics`: training-split metrics in every history entry
+  - `--tied-perspectives`: one transformer shared by both perspectives
+  - `--factorizer`: training-only piece-square rows, folded into HalfKP at
+    export and parity (v1 format unchanged)
+  - `--weight-decay`: AdamW decoupled weight decay
+- **Ablation:** every arm on prepared-balanced-v2 still selects epoch 1. The
+  factorizer improves MSE and sign beyond seed noise; tying removes the
+  side-to-move color shortcut. Neither fixes overfitting at 66,587 rows, so no
+  candidate was exported. Diagnostic only; not strength evidence.
+- **Score-units A/B:** frozen balanced-v2 on both sides, 40 paired games at
+  500 ms/move: with conversion 8 W / 23 D / 9 L (score 0.4875; 6 unique
+  openings, Elo interval ±445). Null result: that network's output barely
+  moves, so the conversion has little to act on. Diagnostic only.

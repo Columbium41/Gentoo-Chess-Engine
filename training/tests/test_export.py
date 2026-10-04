@@ -5,7 +5,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from training.nnue.export import _training_metadata, export_checkpoint
+from training.nnue.export import _load_checkpoint, _training_metadata, export_checkpoint
+
+try:
+    import torch
+except ModuleNotFoundError:
+    torch = None
 from training.nnue.format import (
     FEATURE_LAYOUT_ID,
     HEADER_SIZE,
@@ -47,6 +52,25 @@ def fixture_state_dict():
 
 
 class ExportTest(unittest.TestCase):
+    @unittest.skipUnless(torch is not None, "PyTorch is not installed")
+    def test_load_checkpoint_folds_factorizer_into_v1_state(self):
+        from training.nnue.model import NnueModel
+
+        with tempfile.TemporaryDirectory() as directory:
+            model = NnueModel(40960, 4, 2, factorizer=True)
+            with torch.no_grad():
+                model.factor_transformer.weight.fill_(0.25)
+            path = Path(directory) / "factored.pt"
+            torch.save({"model_state_dict": model.state_dict(),
+                        "config": {"feature_count": 40960, "accumulator_size": 4,
+                                   "hidden_size": 2, "factorizer": True}}, path)
+            state, _ = _load_checkpoint(path)
+            self.assertNotIn("factor_transformer.weight", state)
+            for key in ("white_transformer.weight", "black_transformer.weight"):
+                expected = model.state_dict()[key] + 0.25
+                self.assertTrue(torch.allclose(torch.as_tensor(state[key]), expected,
+                                               rtol=0.0, atol=1e-7), key)
+
     def test_historical_dataset_reference_is_hash_anchored_to_repo_root(self):
         checkpoint = Path(__file__).resolve().parents[2] / "checkpoints/nnue-generalization-small/epoch-001.pt"
         import torch

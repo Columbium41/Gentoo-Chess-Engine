@@ -107,7 +107,12 @@ def _normalise_state_dict(state: Mapping[str, Any]) -> dict[str, Any]:
     missing = [key for key in _STATE_KEYS if key not in normalised]
     if missing:
         raise ValueError("checkpoint is missing: " + ", ".join(missing))
-    return normalised
+    if "factor_transformer.weight" not in normalised:
+        return normalised
+    # Training-only factorizer rows become ordinary HalfKP weights, so export
+    # and parity see exactly the network the engine will run.
+    from .model import fold_factorizer
+    return fold_factorizer(normalised)
 
 
 def _load_checkpoint(path: Path) -> tuple[dict[str, Any], Mapping[str, Any]]:

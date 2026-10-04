@@ -88,6 +88,87 @@ class TrainTest(unittest.TestCase):
         self.assertAlmostEqual(uniform_loss.item(), 0.11, places=6)
         self.assertAlmostEqual(decisive_weighted_loss.item(), 0.21666667, places=6)
 
+    def test_train_metrics_are_recorded_per_epoch_when_requested(self):
+        with tempfile.TemporaryDirectory() as directory:
+            train, validation, manifest = fixture(Path(directory))
+            report = train_model(
+                train, validation, manifest, Path(directory) / "model.pt",
+                epochs=2, batch_size=3, seed=5, accumulator_size=4, hidden_size=8,
+                allow_fixture=True, track_train_metrics=True,
+            )
+            self.assertEqual([entry["epoch"] for entry in report["history"]], [1, 2])
+            for entry in report["history"]:
+                self.assertIn("mse", entry["train"])
+                self.assertIn("sign_accuracy", entry["train"])
+
+    def test_train_metrics_are_absent_by_default_and_config_is_unchanged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            train, validation, manifest = fixture(Path(directory))
+            checkpoint = Path(directory) / "model.pt"
+            report = train_model(
+                train, validation, manifest, checkpoint,
+                epochs=1, batch_size=3, seed=5, accumulator_size=4, hidden_size=8,
+                allow_fixture=True,
+            )
+            self.assertNotIn("train", report["history"][0])
+            saved = torch.load(checkpoint, map_location="cpu", weights_only=False)
+            for key in ("track_train_metrics", "tied_perspectives", "factorizer",
+                        "weight_decay"):
+                self.assertNotIn(key, saved["config"])
+
+    def test_tied_perspectives_are_recorded_and_validated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            train, validation, manifest = fixture(Path(directory))
+            checkpoint = Path(directory) / "model.pt"
+            report = train_model(
+                train, validation, manifest, checkpoint,
+                epochs=1, batch_size=3, seed=5, accumulator_size=4, hidden_size=8,
+                allow_fixture=True, tied_perspectives=True,
+            )
+            saved = torch.load(checkpoint, map_location="cpu", weights_only=False)
+            self.assertTrue(saved["config"]["tied_perspectives"])
+            state = saved["model_state_dict"]
+            self.assertTrue(torch.equal(state["white_transformer.weight"],
+                                        state["black_transformer.weight"]))
+            self.assertIn("mse", report["validation"])
+
+    def test_factorizer_is_recorded_and_validated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            train, validation, manifest = fixture(Path(directory))
+            checkpoint = Path(directory) / "model.pt"
+            report = train_model(
+                train, validation, manifest, checkpoint,
+                epochs=1, batch_size=3, seed=5, accumulator_size=4, hidden_size=8,
+                allow_fixture=True, factorizer=True,
+            )
+            saved = torch.load(checkpoint, map_location="cpu", weights_only=False)
+            self.assertTrue(saved["config"]["factorizer"])
+            self.assertIn("factor_transformer.weight", saved["model_state_dict"])
+            self.assertIn("mse", report["validation"])
+
+    def test_weight_decay_uses_adamw_and_is_recorded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            train, validation, manifest = fixture(Path(directory))
+            checkpoint = Path(directory) / "model.pt"
+            train_model(train, validation, manifest, checkpoint, epochs=1,
+                        batch_size=3, seed=5, accumulator_size=4, hidden_size=8,
+                        allow_fixture=True, weight_decay=0.01)
+            saved = torch.load(checkpoint, map_location="cpu", weights_only=False)
+            self.assertEqual(saved["config"]["weight_decay"], 0.01)
+            groups = saved["optimizer_state_dict"]["param_groups"]
+            self.assertEqual(groups[0]["weight_decay"], 0.01)
+
+    def test_weight_decay_rejects_negative_and_non_finite_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            train, validation, manifest = fixture(Path(directory))
+            for value in (-0.1, float("nan"), float("inf")):
+                with self.subTest(value=value):
+                    with self.assertRaisesRegex(ValueError, "weight_decay"):
+                        train_model(train, validation, manifest,
+                                    Path(directory) / "model.pt", epochs=1,
+                                    batch_size=3, accumulator_size=4, hidden_size=8,
+                                    allow_fixture=True, weight_decay=value)
+
     def test_decisive_objective_is_recorded_in_checkpoint_configuration(self):
         with tempfile.TemporaryDirectory() as directory:
             train, validation, manifest = fixture(Path(directory))

@@ -1,11 +1,34 @@
 #include "eval/evaluator.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <exception>
 #include <utility>
 
 namespace eval {
+
+namespace {
+
+Score search_score(const nnue::NnueNetwork& network, float raw) {
+    return nnue_centipawns(raw / network.parameters().output_scale);
+}
+
+}  // namespace
+
+Score nnue_centipawns(float normalized) noexcept {
+    constexpr double kTeacherTemperatureCp = 400.0;
+    if (!(normalized < 1.0F)) {
+        return kNormalEvaluationLimit;
+    }
+    if (!(normalized > -1.0F)) {
+        return -kNormalEvaluationLimit;
+    }
+    const double centipawns =
+        2.0 * kTeacherTemperatureCp * std::atanh(static_cast<double>(normalized));
+    const double limit = static_cast<double>(kNormalEvaluationLimit);
+    return static_cast<Score>(std::lround(std::clamp(centipawns, -limit, limit)));
+}
 
 Evaluator::Evaluator(
     std::shared_ptr<const nnue::NnueNetwork> network) noexcept
@@ -125,7 +148,7 @@ Score Evaluator::evaluate_fast(const chess::Position& position) const {
         return fallback(position, "");
     }
     try {
-        return network_->evaluate(position);
+        return search_score(*network_, network_->evaluate_float(position));
     } catch (const std::exception& exception) {
         return fallback(position, exception.what());
     }
@@ -137,7 +160,8 @@ Score Evaluator::evaluate_fast(const chess::Position& position,
         !failed_.load(std::memory_order_acquire) &&
         accumulator->is_compatible(*network_)) {
         try {
-            return network_->evaluate(*accumulator, position.side_to_move());
+            return search_score(*network_, network_->evaluate_float(
+                                               *accumulator, position.side_to_move()));
         } catch (const std::exception& exception) {
             return fallback(position, exception.what());
         }
@@ -150,6 +174,20 @@ Score Evaluator::evaluate(const chess::Position& position) const {
         return *terminal;
     }
     return evaluate_fast(position);
+}
+
+Score Evaluator::evaluate_runtime_units(const chess::Position& position) const {
+    if (const auto terminal = terminal_evaluation(position)) {
+        return *terminal;
+    }
+    if (network_ == nullptr || failed_.load(std::memory_order_acquire)) {
+        return evaluate_fast(position);
+    }
+    try {
+        return network_->evaluate(position);
+    } catch (const std::exception& exception) {
+        return fallback(position, exception.what());
+    }
 }
 
 nnue::Accumulator Evaluator::make_accumulator() const noexcept {

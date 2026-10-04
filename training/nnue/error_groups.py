@@ -28,7 +28,7 @@ from ..artifacts import publish_artifacts, validate_artifact_paths
 from ..run_record import build_run_record
 from .dataset import read_validated_boards
 from .features import board_pieces, feature_indices
-from .model import NnueModel
+from .model import model_from_config
 from .sample_positions import _phase
 from .spec import FEATURE_COUNT
 
@@ -56,7 +56,7 @@ def load_checkpoint(path: Path):
     config = saved.get("config", saved.get("metadata", {}).get("config"))
     if not isinstance(config, dict):
         raise ValueError("checkpoint is missing its training config")
-    model = NnueModel(config["feature_count"], config["accumulator_size"], config["hidden_size"])
+    model = model_from_config(config)
     model.load_state_dict(saved["model_state_dict"])
     model.eval()
     return model, config

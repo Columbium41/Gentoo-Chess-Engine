@@ -21,7 +21,7 @@ from .dataset import (DATASET_FEATURE_LAYOUT_ID, DATASET_HEADER_SIZE, DATASET_MA
                       read_validated_boards)
 from .features import board_pieces, feature_indices
 from .manifest import MANIFEST_VERSION, _resolve_manifest_path, verify_split_membership
-from .model import NnueModel, validate_training_architecture
+from .model import model_from_config, validate_training_architecture
 from .sample_positions import _phase
 from .spec import ACCUMULATOR_SIZE, FEATURE_COUNT, HIDDEN_SIZE
 from .terminal_mask import MASK_KIND, MASK_VERSION, load_terminal_mask
@@ -316,7 +316,9 @@ def train_model(train: Path, validation: Path, manifest: Path, checkpoint: Path,
                 patience: int | None = None, invocation: list[str] | None = None,
                 new_experiment: bool = False, terminal_mask: Path | None = None,
                 material_anchor_coefficient: float = DEFAULT_MATERIAL_ANCHOR_COEFFICIENT,
-                material_anchor_denominator_cp: float = DEFAULT_MATERIAL_ANCHOR_DENOMINATOR_CP):
+                material_anchor_denominator_cp: float = DEFAULT_MATERIAL_ANCHOR_DENOMINATOR_CP,
+                tied_perspectives: bool = False, factorizer: bool = False,
+                weight_decay: float = 0.0, track_train_metrics: bool = False):
     """Train through ``epochs`` total epochs, selecting the lowest validation metric."""
     if not isinstance(epochs, int) or isinstance(epochs, bool) or epochs < 1:
         raise ValueError("epochs and batch_size must be positive integers")
@@ -329,6 +331,8 @@ def train_model(train: Path, validation: Path, manifest: Path, checkpoint: Path,
     )
     if not math.isfinite(learning_rate) or learning_rate <= 0:
         raise ValueError("learning_rate must be finite and positive")
+    if not math.isfinite(weight_decay) or weight_decay < 0:
+        raise ValueError("weight_decay must be finite and non-negative")
     if (not math.isfinite(decisive_threshold)
             or not 0.0 < decisive_threshold <= 1.0):
         raise ValueError("decisive_threshold must be finite and in (0, 1]")
@@ -383,6 +387,14 @@ def train_model(train: Path, validation: Path, manifest: Path, checkpoint: Path,
               "shuffle_buffer_size": shuffle_buffer_size, "patience": patience}
     if fixture_only:
         config["fixture_only"] = True
+    # Optional model/optimizer choices are present only when enabled, so
+    # baseline configs (and their resume checks) are unchanged.
+    if tied_perspectives:
+        config["tied_perspectives"] = True
+    if factorizer:
+        config["factorizer"] = True
+    if weight_decay:
+        config["weight_decay"] = weight_decay
     anchor_mask = None
     if terminal_mask is not None:
         # Present only when the anchor is configured, so baseline configs (and
@@ -406,9 +418,13 @@ def train_model(train: Path, validation: Path, manifest: Path, checkpoint: Path,
         torch.use_deterministic_algorithms(True)
         torch.manual_seed(seed)
         with torch.device("cpu"):
-            model = NnueModel(FEATURE_COUNT, accumulator_size, hidden_size)
+            model = model_from_config(config)
         model = model.to(device="cpu", dtype=torch.float32)
-        optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
+        if weight_decay:
+            optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate,
+                                          weight_decay=weight_decay)
+        else:
+            optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
         py_rng = random.Random(seed)
         start_epoch = 0
         history = []
@@ -552,6 +568,8 @@ def train_model(train: Path, validation: Path, manifest: Path, checkpoint: Path,
                 raise ValueError("validation selection metric must be finite")
             improved = metric < best_score
             entry = {"epoch": epoch, "validation": validation_metrics}
+            if track_train_metrics:
+                entry["train"] = validate_model(train, model, config)
             if anchor_mask is not None and totals["batches"]:
                 entry["training_objective"] = {
                     "batches": totals["batches"], "rows": totals["rows"],
@@ -636,6 +654,14 @@ def main(argv=None) -> int:
                         default=DEFAULT_MATERIAL_ANCHOR_COEFFICIENT)
     parser.add_argument("--material-anchor-denominator-cp", type=float,
                         default=DEFAULT_MATERIAL_ANCHOR_DENOMINATOR_CP)
+    parser.add_argument("--tied-perspectives", action="store_true",
+                        help="share one transformer between both perspectives")
+    parser.add_argument("--factorizer", action="store_true",
+                        help="train shared piece-square rows folded into HalfKP at export")
+    parser.add_argument("--weight-decay", type=float, default=0.0,
+                        help="AdamW decoupled weight decay; 0 keeps plain Adam")
+    parser.add_argument("--track-train-metrics", action="store_true",
+                        help="record training-split metrics in every history entry")
     args = parser.parse_args(argv)
     if (args.accumulator_size, args.hidden_size) not in {(64, 16), (256, 32)}:
         print("training failed: supported dimensions are 64/16 and 256/32", file=sys.stderr)
@@ -656,6 +682,10 @@ def main(argv=None) -> int:
                              terminal_mask=args.terminal_mask,
                              material_anchor_coefficient=args.material_anchor_coefficient,
                              material_anchor_denominator_cp=args.material_anchor_denominator_cp,
+                             tied_perspectives=args.tied_perspectives,
+                             factorizer=args.factorizer,
+                             weight_decay=args.weight_decay,
+                             track_train_metrics=args.track_train_metrics,
                              invocation=list(sys.argv if argv is None else [sys.argv[0], *argv]))
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(f"training failed: {error}", file=sys.stderr)

@@ -4,7 +4,9 @@
 #include <cstddef>
 #include <cassert>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -32,6 +34,13 @@ chess::Position position_from_fen(const char* fen) {
     const auto parsed = chess::parse_fen(fen);
     assert(std::holds_alternative<chess::Position>(parsed));
     return std::get<chess::Position>(parsed);
+}
+
+// The evaluator's search score for a network: centipawns, not runtime units.
+eval::Score search_centipawns(const nnue::NnueNetwork& network,
+                              const chess::Position& position) {
+    return eval::nnue_centipawns(network.evaluate_float(position) /
+                                 network.parameters().output_scale);
 }
 
 nnue::NetworkParameters fixed_parameters() {
@@ -227,6 +236,34 @@ void assert_search_matches_rebuild(const eval::Evaluator& evaluator,
     if (require_null_move_cutoff) {
         assert(incremental.result().null_move_cutoffs != 0U);
     }
+}
+
+void assert_nnue_scores_reach_search_in_centipawns() {
+    // Teacher targets are tanh(cp / 800); the evaluator must invert that.
+    assert(eval::nnue_centipawns(0.0F) == 0);
+    assert(std::abs(eval::nnue_centipawns(
+               static_cast<float>(std::tanh(900.0 / 800.0))) - 900) <= 1);
+    assert(std::abs(eval::nnue_centipawns(
+               static_cast<float>(-std::tanh(100.0 / 800.0))) + 100) <= 1);
+    assert(eval::nnue_centipawns(1.0F) == eval::kNormalEvaluationLimit);
+    assert(eval::nnue_centipawns(-1.0F) == -eval::kNormalEvaluationLimit);
+    assert(eval::nnue_centipawns(0.9999999F) <= eval::kNormalEvaluationLimit);
+
+    const auto network = std::make_shared<const nnue::NnueNetwork>(
+        nnue::NnueNetwork::from_parameters(fixed_parameters()));
+    const eval::Evaluator evaluator(network);
+    const auto position = position_from_fen("4k3/8/8/8/8/8/8/3QK3 w - - 0 1");
+    const float normalized =
+        network->evaluate_float(position) / network->parameters().output_scale;
+    assert(normalized != 0.0F);
+    assert(evaluator.evaluate(position) == eval::nnue_centipawns(normalized));
+    assert(evaluator.evaluate_runtime_units(position) ==
+           network->evaluate(position));
+
+    auto accumulator = evaluator.make_accumulator();
+    accumulator.rebuild(position);
+    assert(evaluator.evaluate_fast(position, &accumulator) ==
+           evaluator.evaluate(position));
 }
 
 void assert_runtime_draws_and_score_bounds() {
@@ -459,7 +496,7 @@ void assert_network_compatibility(
     accumulator.rebuild(position);
 
     assert(evaluator.evaluate_fast(position, &accumulator) ==
-           network->evaluate(position));
+           search_centipawns(*network, position));
 
     bool rejected = false;
     try {
@@ -480,7 +517,7 @@ void assert_network_compatibility(
 
     evaluator.set_nnue(alternate);
     assert(evaluator.evaluate_fast(position, &accumulator) ==
-           alternate->evaluate(position));
+           search_centipawns(*alternate, position));
 
     evaluator.clear_nnue();
     assert(evaluator.evaluate_fast(position, &accumulator) ==
@@ -488,7 +525,7 @@ void assert_network_compatibility(
 
     evaluator.set_nnue(network);
     assert(evaluator.evaluate_fast(position, &accumulator) ==
-           network->evaluate(position));
+           search_centipawns(*network, position));
 }
 
 void assert_expired_accumulator_rejects_update() {
@@ -783,7 +820,8 @@ void assert_runtime_fallback_is_reported_and_sticky() {
     eval::Evaluator queen(network);
     const auto quiet = position_from_fen("4k3/p7/8/8/8/8/P7/4K3 w - - 0 1");
     const auto with_queen = position_from_fen("4k3/p7/8/8/8/8/P7/3QK3 w - - 0 1");
-    const auto nnue_quiet = network->evaluate(quiet);
+    const auto nnue_quiet = eval::nnue_centipawns(
+        network->evaluate_float(quiet) / network->parameters().output_scale);
     assert(queen.evaluate(quiet) == nnue_quiet);
     assert(nnue_quiet != eval::evaluate_classical(quiet));
     assert(!queen.nnue_failed());
@@ -840,6 +878,7 @@ void assert_runtime_fallback_is_reported_and_sticky() {
 }  // namespace
 
 int main() {
+    assert_nnue_scores_reach_search_in_centipawns();
     assert_runtime_draws_and_score_bounds();
     assert_parameter_validation();
     assert_search_storage_invalidates_replaced_network();

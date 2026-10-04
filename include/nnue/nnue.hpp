@@ -56,6 +56,8 @@ public:
     float evaluate_float(const chess::Position& position) const;
     Score evaluate(const Accumulator& accumulator,
                    chess::Color side_to_move) const;
+    float evaluate_float(const Accumulator& accumulator,
+                         chess::Color side_to_move) const;
 
     NnueNetwork(const NnueNetwork& other);
     NnueNetwork& operator=(const NnueNetwork& other);

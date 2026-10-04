@@ -527,7 +527,7 @@ int UciController::run(std::istream& input, std::ostream& protocol,
             protocol << "readyok\n" << std::flush;
         } else if (tokens[0] == "eval" && tokens.size() == 1) {
             stop_search();
-            const auto score = evaluator_.evaluate(position);
+            const auto score = evaluator_.evaluate_runtime_units(position);
             const std::lock_guard lock(protocol_mutex);
             const bool nnue_score =
                 evaluator_.uses_nnue() && !evaluator_.nnue_failed();

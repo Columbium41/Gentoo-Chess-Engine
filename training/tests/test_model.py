@@ -7,7 +7,11 @@ except ModuleNotFoundError:
 
 
 if torch is not None:
-    from training.nnue.model import NnueModel, validate_training_architecture
+    import chess
+
+    from training.nnue.features import feature_indices
+    from training.nnue.model import (NnueModel, fold_factorizer, model_from_config,
+                                     validate_training_architecture)
     from training.nnue.spec import ACCUMULATOR_SIZE, FEATURE_COUNT, HIDDEN_SIZE
 
 
@@ -115,6 +119,85 @@ class ModelTest(unittest.TestCase):
         self.assertAlmostEqual(white_to_move.item(), 1.0, places=6)
         self.assertAlmostEqual(black_to_move.item(), 2.0, places=6)
 
+
+    def test_tied_perspectives_give_identical_scores_for_mirrored_positions(self):
+        board = chess.Board(
+            "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3")
+        mirrored = board.mirror()
+        torch.manual_seed(3)
+        model = NnueModel(FEATURE_COUNT, 8, 4, tied_perspectives=True)
+        white, black = feature_indices(board)
+        mirrored_white, mirrored_black = feature_indices(mirrored)
+        with torch.no_grad():
+            original = model([white], [black], board.turn)
+            flipped = model([mirrored_white], [mirrored_black], mirrored.turn)
+        self.assertTrue(torch.equal(original, flipped))
+
+    def test_tied_perspectives_share_parameters_but_keep_export_keys(self):
+        model = NnueModel(32, 4, 3, tied_perspectives=True)
+        self.assertIs(model.white_transformer, model.black_transformer)
+        self.assertIs(model.white_bias, model.black_bias)
+        state = model.state_dict()
+        self.assertIn("black_transformer.weight", state)
+        self.assertTrue(torch.equal(state["white_transformer.weight"],
+                                    state["black_transformer.weight"]))
+        untied = NnueModel(32, 4, 3)
+        self.assertEqual(sum(p.numel() for p in model.parameters()),
+                         sum(p.numel() for p in untied.parameters()) - 32 * 4 - 4)
+
+    def test_untied_default_initialisation_is_unchanged(self):
+        torch.manual_seed(11)
+        default = NnueModel(32, 4, 3)
+        torch.manual_seed(11)
+        explicit = NnueModel(32, 4, 3, tied_perspectives=False)
+        for (name, left), (_, right) in zip(default.state_dict().items(),
+                                            explicit.state_dict().items()):
+            self.assertTrue(torch.equal(left, right), name)
+
+    def test_model_from_config_reads_optional_flags(self):
+        base = {"feature_count": 32, "accumulator_size": 4, "hidden_size": 3}
+        plain = model_from_config(base)
+        self.assertIsNot(plain.white_transformer, plain.black_transformer)
+        self.assertIsNone(plain.factor_transformer)
+        tied = model_from_config({**base, "tied_perspectives": True})
+        self.assertIs(tied.white_transformer, tied.black_transformer)
+        self.assertIsNotNone(model_from_config({**base, "factorizer": True})
+                             .factor_transformer)
+
+    def test_folded_factorizer_matches_factorized_model_output(self):
+        board = chess.Board(
+            "r2q1rk1/pp2bppp/2n1pn2/3p4/3P4/2NBPN2/PP3PPP/R2Q1RK1 b - - 3 10")
+        white, black = feature_indices(board)
+        for tied in (False, True):
+            with self.subTest(tied=tied):
+                torch.manual_seed(5)
+                model = NnueModel(FEATURE_COUNT, 8, 4, tied_perspectives=tied,
+                                  factorizer=True)
+                with torch.no_grad():
+                    model.factor_transformer.weight.uniform_(-0.01, 0.01)
+                plain = NnueModel(FEATURE_COUNT, 8, 4)
+                plain.load_state_dict(fold_factorizer(model.state_dict()))
+                with torch.no_grad():
+                    expected = model([white], [black], board.turn)
+                    observed = plain([white], [black], board.turn)
+                self.assertTrue(torch.allclose(expected, observed, rtol=0.0, atol=1e-6))
+
+    def test_factorizer_starts_at_zero_and_leaves_default_rng_untouched(self):
+        torch.manual_seed(13)
+        plain = NnueModel(32, 4, 3)
+        torch.manual_seed(13)
+        factored = NnueModel(32, 4, 3, factorizer=True)
+        self.assertTrue(torch.equal(factored.factor_transformer.weight,
+                                    torch.zeros_like(factored.factor_transformer.weight)))
+        for name, value in plain.state_dict().items():
+            self.assertTrue(torch.equal(value, factored.state_dict()[name]), name)
+
+    def test_fold_factorizer_is_identity_without_factor_weights(self):
+        state = NnueModel(32, 4, 3).state_dict()
+        folded = fold_factorizer(state)
+        self.assertEqual(set(folded), set(state))
+        for name, value in state.items():
+            self.assertTrue(torch.equal(folded[name], value), name)
 
 if __name__ == "__main__":
     unittest.main()
