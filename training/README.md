@@ -454,3 +454,59 @@ section of `NNUE-improvements-sep-30.md`.
   500 ms/move: with conversion 8 W / 23 D / 9 L (score 0.4875; 6 unique
   openings, Elo interval ±445). Null result: that network's output barely
   moves, so the conversion has little to act on. Diagnostic only.
+
+## Large-scale position data (October 3, step 2)
+
+Two tools produce tens of millions of labeled positions as gzip labeled-JSONL
+shards. Each shard has its own manifest, and every shard passes the strict
+`training.nnue.manifest` handoff unchanged (the handoff now reads `.gz`
+input). Records keep the existing schema and add fields for later filtering
+and blending: `in_check`, `teacher_best_move`, and, for self-play only,
+`engine_move`, `game_result`, and `result_stm` (+1/0/-1 for the side to move,
+or null when the game hit the ply cap). Positions are deduplicated within a
+run, not across sources.
+
+**Lichess evaluation database** (CC0, about 416M positions, a 22.4 GB
+archive). The importer streams the URL through `curl | zstd -dc`, so the
+archive never touches disk. It keeps a seeded hash sample of FENs and uses
+the deepest analysis's first PV. Lichess scores are from White's point of
+view: a 120-position Stockfish check agreed 120/120 in White's POV. They are
+converted to side-to-move. Mates map to ±30000 cp (target ±1) and make up
+about 20% of the database. FENs have no clocks, so `ply` is 0
+(`ply_known: false`) and `phase` is material-only. Source is `4`, and each
+position is its own `game_id`. The manifest declares
+`label_source: lichess_eval_db` with `depth_policy:
+variable_at_least_min_depth`, and the handoff checks each label's depth
+against `min_depth`. `lichess-summary.json` is written only when the whole
+input stream ended successfully; if it is missing, the run is incomplete.
+
+```sh
+training/.venv/bin/python -m training.import_lichess_evals \
+  --output-dir data/positions-20261003/lichess --sample-rate 0.06 --seed 0 --workers 5
+```
+
+**Engine self-play with Stockfish labels.** Each game opens with 4–8
+seeded random plies. Our engine (classical, verified at startup) then plays
+both sides at 5,000 nodes per move. Every reached position is labeled at
+Stockfish depth 9 under the `label_with_teacher` contract. Teacher scores
+adjudicate games: a win needs ≥1000 cp for 4 consecutive plies; a draw needs
+≤10 cp for 12 plies after ply 80; the ply cap is 400. Shard `i` is seeded
+from `(seed, i)` and is byte-reproducible. Completed shards are skipped, so
+rerunning the same command resumes. Measured throughput is about 28
+positions/s per worker, about 53 bytes per position compressed.
+
+```sh
+training/.venv/bin/python -m training.generate_positions \
+  --engine build-release/chess_engine \
+  --teacher data/tools/stockfish/stockfish-macos-universal \
+  --output-dir data/positions-20261003/selfplay \
+  --shards 1000 --games-per-shard 100 --workers 6 --seed 0
+```
+
+`UciEngine.search` now accepts `nodes=` as an alternative to depth, and
+`TeacherScore` records the teacher's `best_move`. A single shard (about 10k
+self-play positions, or up to `--shard-size` Lichess positions) fits the
+current handoff. Feeding tens of millions of rows to training needs step 5:
+binary precomputed features, per-shard provenance, and cross-source
+deduplication. The data is not strength evidence, and classical remains the
+default.

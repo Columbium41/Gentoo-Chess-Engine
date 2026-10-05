@@ -432,15 +432,19 @@ class UciEngine:
         self._send("ucinewgame")
         self._ready()
 
-    def search(self, position: str, depth: int) -> str:
+    def search(self, position: str, depth: int | None = None, *,
+               nodes: int | None = None) -> str:
         if not isinstance(position, str) or not position.strip():
             raise ValueError("position must be non-empty")
-        depth = _validate_depth(depth)
+        if (depth is None) == (nodes is None):
+            raise ValueError("exactly one of depth or nodes is required")
+        limit = (f"depth {_validate_depth(depth)}" if nodes is None
+                 else f"nodes {_validate_depth(nodes)}")
         self._start()
         if "\n" in position or "\r" in position:
             raise ValueError("position must not contain newlines")
         self._send(f"position {position.strip()}")
-        self._send(f"go depth {depth}")
+        self._send(f"go {limit}")
 
         deadline = time.monotonic() + self.timeout
         while True:

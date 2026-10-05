@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import json
 import math
@@ -40,6 +41,11 @@ def _sha256(path: Path) -> str:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _open_records(path: Path):
+    """Open labeled JSONL, transparently decompressing ``.gz`` shards."""
+    return gzip.open(path, "rb") if Path(path).suffix == ".gz" else Path(path).open("rb")
 
 
 def _canonical_json(value: object) -> bytes:
@@ -268,18 +274,26 @@ def _validated_record(
             if not math.isclose(target, expected_target, rel_tol=1.0e-7, abs_tol=1.0e-9):
                 raise ValueError(f"line {line_number}: target contradicts teacher score")
             observed_depth = _integer(value["teacher_depth"], "teacher_depth", 0, _UINT32_MAX)
-            requested_depth = _integer(config.get("depth"), "teacher depth", 1, _UINT32_MAX)
-            if observed_depth != requested_depth and not board.is_game_over(claim_draw=True):
-                raise ValueError(f"line {line_number}: teacher depth does not match label contract")
-            teacher = provenance.get("teacher")
-            options = teacher.get("effective_options") if isinstance(teacher, dict) else None
-            if (config.get("threads") != 1 or config.get("multipv") != 1
-                    or config.get("cache_reset") != "ucinewgame_and_isready_before_each_position"
-                    or config.get("position_order") != "input_jsonl_order"
-                    or not isinstance(options, dict)
-                    or options.get("Threads") != 1 or options.get("MultiPV") != 1
-                    or options.get("Hash") != config.get("hash_mb")):
-                raise ValueError(f"line {line_number}: teacher options contradict label contract")
+            if config.get("label_source") == "lichess_eval_db":
+                # External analyses have variable depth and no teacher process to check.
+                if config.get("depth_policy") != "variable_at_least_min_depth":
+                    raise ValueError(f"line {line_number}: unknown external depth policy")
+                min_depth = _integer(config.get("min_depth"), "min_depth", 1, _UINT32_MAX)
+                if observed_depth < min_depth:
+                    raise ValueError(f"line {line_number}: teacher depth is below label contract")
+            else:
+                requested_depth = _integer(config.get("depth"), "teacher depth", 1, _UINT32_MAX)
+                if observed_depth != requested_depth and not board.is_game_over(claim_draw=True):
+                    raise ValueError(f"line {line_number}: teacher depth does not match label contract")
+                teacher = provenance.get("teacher")
+                options = teacher.get("effective_options") if isinstance(teacher, dict) else None
+                if (config.get("threads") != 1 or config.get("multipv") != 1
+                        or config.get("cache_reset") != "ucinewgame_and_isready_before_each_position"
+                        or config.get("position_order") != "input_jsonl_order"
+                        or not isinstance(options, dict)
+                        or options.get("Threads") != 1 or options.get("MultiPV") != 1
+                        or options.get("Hash") != config.get("hash_mb")):
+                    raise ValueError(f"line {line_number}: teacher options contradict label contract")
             verified_label = True
 
     position = PositionRecord(
@@ -308,7 +322,7 @@ def _iter_records(
     path: Path, target_scale: float, provenance: dict[str, object] | None = None
 ) -> Iterator[tuple[dict[str, object], PositionRecord]]:
     try:
-        handle = path.open("rb")
+        handle = _open_records(path)
     except OSError:
         raise
     with handle:
@@ -693,7 +707,7 @@ def verify_split_membership(
         import chess
     except ModuleNotFoundError as error:
         raise ValueError("python-chess is required to verify split membership") from error
-    with source_path.open("rb") as source:
+    with _open_records(source_path) as source:
         for line_number, line in enumerate(source, 1):
             if not line.strip():
                 continue

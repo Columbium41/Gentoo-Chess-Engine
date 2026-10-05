@@ -10,7 +10,7 @@ import selectors
 import shutil
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 
@@ -60,6 +60,7 @@ class TeacherScore:
     depth: int
     kind: str
     value: int
+    best_move: str | None = None
 
 
 def normalise_score(score_cp: int) -> float:
@@ -303,6 +304,9 @@ class UciTeacher:
                     raise TeacherProtocolError(
                         f"teacher did not return an exact primary-PV score at depth {depth}"
                     )
+                fields = line.split()
+                if len(fields) >= 2 and fields[1] != "(none)":
+                    return replace(candidate, best_move=fields[1])
                 return candidate
 
     def identity(self) -> dict[str, object]:
