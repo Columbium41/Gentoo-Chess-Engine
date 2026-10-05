@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import gzip
 import hashlib
 import json
@@ -315,6 +316,11 @@ def _validated_record(
     }
     if opening_cluster_id is not None:
         metadata["opening_cluster_id"] = opening_cluster_id
+    result_stm = value.get("result_stm")
+    if result_stm is not None:
+        if isinstance(result_stm, bool) or result_stm not in (-1, 0, 1):
+            raise ValueError(f"line {line_number}: result_stm must be -1, 0, 1, or null")
+        metadata["result_stm"] = result_stm
     return metadata, position
 
 
@@ -386,8 +392,14 @@ def prepare_dataset(
     validation_fraction: float = DEFAULT_VALIDATION_FRACTION,
     seed: int = 0,
     legacy_policy: str = "classify",
+    result_weight: float = 0.0,
 ) -> dict[str, object]:
-    """Publish deterministic binary train/validation datasets and metadata."""
+    """Publish deterministic binary train/validation datasets and metadata.
+
+    With ``result_weight`` w > 0, each train record with a known game result
+    gets the target ``(1 - w) * teacher_target + w * result_stm``. Validation
+    targets stay pure teacher scores so validation metrics remain comparable.
+    """
     labeled_positions = Path(labeled_positions)
     provenance = Path(provenance)
     train_output = Path(train_output)
@@ -400,6 +412,9 @@ def prepare_dataset(
         raise ValueError("legacy_policy must be 'classify' or 'reject'")
     if not isinstance(seed, int) or isinstance(seed, bool):
         raise ValueError("seed must be an integer")
+    result_weight = float(result_weight)
+    if not 0.0 <= result_weight <= 1.0:
+        raise ValueError("result_weight must be in [0, 1]")
 
     provenance_payload = _load_json(provenance)
     if membership_output is None:
@@ -507,6 +522,10 @@ def prepare_dataset(
     if has_opening_clusters:
         config["opening_cluster_key"] = "opening_cluster_id"
         config["split_isolation_key"] = "connected_components(root_game_id,opening_cluster_id)"
+    if result_weight > 0.0:
+        config["result_blend"] = {"weight": result_weight, "applies_to": "train",
+                                  "formula": "(1 - weight) * target + weight * result_stm"}
+    blended = Counter()
 
     for path in (train_output, validation_output, manifest_output, membership_output):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -519,16 +538,25 @@ def prepare_dataset(
         temporary_paths.extend((temporary_train, temporary_validation, temporary_manifest,
                                 temporary_membership))
 
-        def records_for(wanted: set[str]) -> Iterator[PositionRecord]:
+        def records_for(wanted: set[str], blend: bool) -> Iterator[PositionRecord]:
             for metadata, position in _iter_records(
                 labeled_positions, target_scale, provenance_payload
             ):
-                if metadata["root_game_id"] in wanted:
-                    yield position
+                if metadata["root_game_id"] not in wanted:
+                    continue
+                if blend:
+                    result = metadata.get("result_stm")
+                    blended["blended" if result is not None else "teacher_only"] += 1
+                    if result is not None:
+                        mixed = (1.0 - result_weight) * position.target + result_weight * result
+                        position = dataclasses.replace(position, target=max(-1.0, min(1.0, mixed)))
+                yield position
 
-        train_count = write_dataset(temporary_train, records_for(train_roots))
+        train_count = write_dataset(
+            temporary_train, records_for(train_roots, result_weight > 0.0)
+        )
         validation_count = write_dataset(
-            temporary_validation, records_for(validation_roots)
+            temporary_validation, records_for(validation_roots, False)
         )
         if _sha256(labeled_positions) != input_digest:
             raise ValueError("labeled positions changed during handoff")
@@ -620,6 +648,10 @@ def prepare_dataset(
                 "record_count": record_count,
                 "source_jsonl_sha256": input_digest,
             },
+            **({"result_blend": {**config["result_blend"],
+                                 "train_blended": blended["blended"],
+                                 "train_teacher_only": blended["teacher_only"]}}
+               if result_weight > 0.0 else {}),
             "config": config,
             "config_sha256": _sha256_json(config),
             "outputs": {
@@ -841,6 +873,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--legacy-policy", choices=("classify", "reject"), default="classify")
+    parser.add_argument(
+        "--result-weight", type=float, default=0.0,
+        help="blend train targets toward the game result (result_stm) by this weight",
+    )
     return parser
 
 
@@ -856,6 +892,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             validation_fraction=args.validation_fraction,
             seed=args.seed,
             legacy_policy=args.legacy_policy,
+            result_weight=args.result_weight,
         )
     except (OSError, ValueError) as error:
         print(f"dataset handoff failed: {error}", file=sys.stderr)

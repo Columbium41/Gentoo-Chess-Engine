@@ -510,3 +510,51 @@ current handoff. Feeding tens of millions of rows to training needs step 5:
 binary precomputed features, per-shard provenance, and cross-source
 deduplication. The data is not strength evidence, and classical remains the
 default.
+
+## Quiet filter and result blend (October 5, step 3)
+
+A static evaluator cannot score tactics, so step 3 keeps only quiet positions
+and blends the teacher score with the game result.
+
+**Quiet filter.** `training.filter_quiet` copies each shard in a directory,
+dropping records where the side to move is in check (computed from the FEN),
+the teacher's best move is a capture (en passant included), or there is no
+teacher best move. An illegal or missing `teacher_best_move` field is an
+error. Output shards keep the record schema and their input manifest's
+provenance, so they pass the handoff unchanged. Each output manifest adds a
+`quiet_filter` block: the policy, the filter source hash, the parent shard
+and manifest hashes, the kept count, and per-reason drop counts. Completed
+outputs are skipped, so rerunning resumes; the per-run totals print to
+stdout as JSON.
+
+On the October 3 data this kept 10,549,595 of 15,155,075 Lichess positions
+(69.6%; 3,313,016 capture best moves, 1,292,464 in check) and 924,362 of
+1,255,246 self-play positions from 125 completed shards (73.6%; 218,575
+captures, 112,309 in check). No record lacked a best move. Outputs are under
+`data/positions-20261003/quiet/` (untracked); rerun the command to pick up
+new self-play shards.
+
+```sh
+training/.venv/bin/python -m training.filter_quiet \
+  data/positions-20261003/selfplay data/positions-20261003/quiet/selfplay --workers 3
+```
+
+**Result blend.** The handoff takes `--result-weight w` (default 0, which
+leaves the dataset and manifest byte-identical to before). Each train record
+with a known `result_stm` gets the target
+`(1 - w) · teacher_target + w · result_stm`; records without a result
+(Lichess positions, ply-capped self-play games) keep the teacher target.
+Validation targets are never blended, so validation MSE still measures
+agreement with the teacher and stays comparable across weights. The weight is
+part of the dataset configuration hash, and the manifest's `result_blend`
+block records how many train rows were blended.
+
+```sh
+training/.venv/bin/python -m training.nnue.manifest \
+  data/positions-20261003/quiet/selfplay/selfplay-00000.jsonl.gz \
+  data/positions-20261003/quiet/selfplay/selfplay-00000.manifest.json \
+  train.nnd validation.nnd dataset.manifest.json --result-weight 0.3
+```
+
+No weight has been tuned yet; choosing one needs training at a scale that
+step 5 enables. This is data preparation, not strength evidence.
