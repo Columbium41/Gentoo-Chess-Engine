@@ -117,6 +117,34 @@ class LichessImportTest(unittest.TestCase):
                 Path(directory) / "dataset.json", validation_fraction=0.4, seed=0)
             self.assertEqual(handoff["teacher_labels"]["verified"], 5)
 
+    def test_resume_continues_after_last_complete_shard(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = self.write_source(directory)
+            output = Path(directory) / "out"
+            options = dict(sample_rate=1.0, seed=0, shard_size=3, min_depth=16, workers=2,
+                           progress=io.StringIO())
+            import_evals(str(source), output, **options)
+            original = {path.name: path.read_bytes() for path in output.glob("lichess-0000*")}
+            for path in output.glob("lichess-00002*"):
+                path.unlink()
+
+            summary = import_evals(str(source), output, resume=True, **options)
+            self.assertEqual(summary["resumed_from_shards"], 2)
+            self.assertEqual(summary["record_count"], 8)
+            self.assertEqual([shard["record_count"] for shard in summary["shards"]], [3, 3, 2])
+            self.assertGreater(summary["counts"]["resume_skipped_lines"], 0)
+            self.assertEqual({path.name: path.read_bytes()
+                              for path in output.glob("lichess-0000*")}, original)
+
+            (output / "lichess-00003.jsonl.gz").write_bytes(b"partial")
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                import_evals(str(source), output, resume=True, **options)
+            (output / "lichess-00003.jsonl.gz").unlink()
+            with self.assertRaisesRegex(ValueError, "import configuration"):
+                import_evals(str(source), output, resume=True, **dict(options, min_depth=20))
+            with self.assertRaisesRegex(ValueError, "nothing to resume"):
+                import_evals(str(source), Path(directory) / "empty", resume=True, **options)
+
     def test_handoff_rejects_depth_below_external_minimum(self):
         with tempfile.TemporaryDirectory() as directory:
             source = self.write_source(directory)

@@ -503,6 +503,19 @@ training/.venv/bin/python -m training.generate_positions \
   --shards 1000 --games-per-shard 100 --workers 6 --seed 0
 ```
 
+`--resume` continues an interrupted import. It verifies the complete shards
+already in `--output-dir` (checksums, record counts, and the same input
+identity and import configuration), loads their positions for
+deduplication, and streams the input again from the start. Lines are skipped
+without conversion until the line that produced the last kept record,
+matched by placement and side to move and then by Zobrist key; numbering
+continues after the existing shards. The October 3 import failed after
+259,183,093 lines (curl exit 56) with 16 shards. The October 8 resume
+against the unchanged file (same etag and size) found the resume point at
+line 259,183,065 and read all 416,442,401 lines, adding 9,365,807 positions
+in shards 16–25 for 24,520,882 in total. That took 36 minutes, and
+`lichess-summary.json` records `complete_input_read: true`.
+
 `UciEngine.search` now accepts `nodes=` as an alternative to depth, and
 `TeacherScore` records the teacher's `best_move`. A single shard (about 10k
 self-play positions, or up to `--shard-size` Lichess positions) fits the
@@ -527,12 +540,11 @@ and manifest hashes, the kept count, and per-reason drop counts. Completed
 outputs are skipped, so rerunning resumes; the per-run totals print to
 stdout as JSON.
 
-On the October 3 data this kept 10,549,595 of 15,155,075 Lichess positions
-(69.6%; 3,313,016 capture best moves, 1,292,464 in check) and 924,362 of
-1,255,246 self-play positions from 125 completed shards (73.6%; 218,575
-captures, 112,309 in check). No record lacked a best move. Outputs are under
-`data/positions-20261003/quiet/` (untracked); rerun the command to pick up
-new self-play shards.
+On the October 3 data this kept 17,178,788 of 24,520,882 Lichess positions
+(70.1%; 5,252,239 capture best moves, 2,089,855 in check) and 7,413,437 of
+10,067,465 self-play positions from all 1,000 shards (73.6%; 1,754,243
+captures, 899,785 in check). No record lacked a best move. Outputs are under
+`data/positions-20261003/quiet/` (untracked).
 
 ```sh
 training/.venv/bin/python -m training.filter_quiet \
@@ -558,3 +570,196 @@ training/.venv/bin/python -m training.nnue.manifest \
 
 No weight has been tuned yet; choosing one needs training at a scale that
 step 5 enables. This is data preparation, not strength evidence.
+
+## Packed training data (October 7, step 5)
+
+The single-file handoff rebuilds every row with python-chess during each
+epoch and proves split membership per row; that does not scale to millions
+of rows. Step 5 adds a packed path for large data. The `.nnd` handoff and
+`training.nnue.train` are unchanged.
+
+**Packing.** `training.nnue.packed` validates every record once, with the
+same checks as the handoff (FEN, Zobrist, phase, teacher contract, shard
+checksum and count). It writes fixed-width NumPy columns that training
+memory-maps: `board.npy` (N×64 piece codes), `side_to_move`, `target`
+(teacher), `result` (side-to-move game result, −128 when unknown), `source`,
+`phase`, `zobrist`, plus `train_index.npy` and `validation_index.npy`.
+
+- **Deduplication:** across all shards by Zobrist key. The first occurrence
+  wins, in `--shards` directory order, then file order, then line order.
+- **Split:** by `root_game_id` (`game_id` when absent). A group goes to
+  validation when `blake2b(seed, group)` falls below the fraction, so a game
+  never spans both splits. Records with `opening_cluster_id` are rejected.
+- **Provenance:** recorded per shard, not per row. `packed.manifest.json`
+  lists each shard's data and manifest hashes, input and kept counts,
+  duplicates dropped, teacher-identity hash, label source, and quiet-filter
+  policy. It also hashes every column file, and the loader verifies those
+  hashes and that the two index files partition the rows. All shards must
+  share one score contract. The build is staged and published by renaming
+  the finished directory.
+
+```sh
+training/.venv/bin/python -m training.nnue.packed data/packed-20261007 \
+  --shards data/positions-20261003/quiet/selfplay data/positions-20261003/quiet/lichess \
+  --validation-fraction 0.02 --seed 0 --workers 7
+```
+
+**Training.** `training.nnue.train_packed` reads batches by index and builds
+HalfKP `embedding_bag` inputs with NumPy (`packed.halfkp_bags`, tested equal
+to `features.feature_indices`). `NnueModel.forward_bags` evaluates mixed
+sides to move in one call. Each epoch visits a seeded permutation of the
+train split; `--epoch-rows` caps it. `--result-weight w` blends train targets
+with known results toward `result_stm`. Validation and a fixed train sample
+(`--train-sample-rows`, default 200,000) are measured every epoch on teacher
+targets, which is the step 1 fit check at scale. Checkpoints, `.latest`
+resume state, and the `.metrics.json` sidecar keep the `training.nnue.train`
+structure, so export, parity binding, and the gate accept them. The default
+batch is 4096.
+
+```sh
+training/.venv/bin/python -m training.nnue.train_packed data/packed-20261007 \
+  checkpoints/packed-20261007/factorizer-w0.pt --epochs 10 --patience 2 \
+  --accumulator-size 64 --hidden-size 16 --factorizer --result-weight 0 --seed 0
+```
+
+Measured on an M1 MacBook Air with the factorizer: 64/16 trains at about
+156k rows/s with batch 4096 (206k at 16384), and 256/32 at about 64k rows/s
+(99k at 16384). The previous path peaked around 15k rows/s.
+
+**First packed run (October 7).** `data/packed-20261007` holds 17,611,703
+unique quiet positions (7,064,195 self-play, 10,547,508 Lichess; 351,329
+duplicates dropped): 17,253,333 train and 358,370 validation rows. Packing
+took 6.5 minutes on 7 workers. A 64/16 factorizer run with no result blend
+(`checkpoints/packed-20261007/factorizer-w0.pt`) took about 114 s per epoch:
+
+| Epoch | Validation MSE | Train-sample MSE | Validation sign accuracy |
+| ---: | ---: | ---: | ---: |
+| 1 | 0.05089 | 0.04641 | 80.14% |
+| 2 | 0.04838 | 0.04030 | 80.51% |
+| 3 (selected) | 0.04827 | 0.03696 | 80.09% |
+| 4 | 0.04830 | 0.03435 | 80.54% |
+
+The predict-zero validation baseline is 0.22952, so the fit check from step 1
+passes at this scale, and validation improves past epoch 1, unlike every
+66,587-row run. Validation then plateaus while train-sample MSE keeps falling.
+Self-play validation rows score 0.0336 MSE and Lichess rows 0.0585 (Lichess
+includes saturated mate targets). This validation set differs from the
+earlier holdouts, so the numbers are not comparable with them. It has not
+been exported, parity-checked, or gated: diagnostic only, not strength
+evidence.
+
+A 256/32 factorizer run on the same data
+(`checkpoints/packed-20261007/factorizer-256-w0.pt`, about 260 s per epoch)
+selected epoch 2 with validation MSE 0.04607 and sign accuracy 81.25%,
+against 0.04827 and 80.09% for 64/16. Epochs 1–4 scored 0.04890, 0.04607,
+0.04652, and 0.04619 while train-sample MSE fell from 0.04331 to 0.02730, so
+patience 2 stopped it after epoch 4. It improves both sources (self-play
+0.0312, Lichess 0.0565) and all phases. Diagnostic only, not strength
+evidence.
+
+**Learning-rate decay (October 7).** `train_packed --lr-decay g` multiplies
+the learning rate by `g` each epoch (`lr · g^(epoch−1)`, derived from the
+epoch so resume is exact). On 256/32 with the factorizer:
+
+| Run | Validation MSE by epoch | Selected | Train-sample MSE at selection |
+| --- | --- | ---: | ---: |
+| no decay | 0.04890, 0.04607, 0.04652, 0.04619 | 0.04607 (2) | 0.03545 |
+| `--lr-decay 0.3` | 0.04890, 0.04531, 0.04433, 0.04464, 0.04468 | 0.04433 (3) | 0.03277 |
+| `--lr-decay 0.5` | 0.04890, 0.04538, 0.04440, 0.04469 | 0.04440 (3) | 0.03048 |
+
+Decay lowers the best validation MSE by about 4%. 0.3 and 0.5 tie, and 0.3
+reaches it with less training-set fit. Both still overfit after epoch 3, even
+at a learning rate of 2.7e-5. The decay-0.5 run was stopped during epoch 5
+before writing its metrics sidecar; `--resume` finishes it. The selected
+decay-0.3 checkpoint is
+`checkpoints/packed-20261007/factorizer-256-w0-decay0.3.pt`. Diagnostic only.
+
+**Weight decay (October 8).** On top of 256/32, factorizer, and
+`--lr-decay 0.3`. AdamW shrinks weights by learning rate × decay per step;
+with about 4,200 steps per epoch this is far stronger than in the October 3
+ablation (about 260 steps per epoch), where 0.01 and 0.1 had no effect.
+
+| `--weight-decay` | Validation MSE by epoch | Selected | Sign accuracy | Self-play / Lichess MSE |
+| --- | --- | ---: | ---: | --- |
+| 0 | 0.04890, 0.04531, 0.04433, 0.04464, 0.04468 | 0.04433 (3) | 81.93% | 0.0296 / 0.0546 |
+| 0.1 | 0.04964, 0.04482, 0.04379, 0.04405, 0.04408 | 0.04379 (3) | 82.05% | 0.0293 / 0.0539 |
+| 0.5 | 0.05319, 0.04612, 0.04328, 0.04316, 0.04311, 0.04320 | 0.04311 (5) | 82.04% | 0.0293 / 0.0528 |
+
+Weight decay 0.5 is the best run so far, 2.8% below the no-decay 0.04433, and
+the first run to keep improving past epoch 3. Its train-sample MSE (0.02693
+at selection) is lower, not higher, so it is improving optimization, not just
+restricting fit. The gain is mostly on Lichess rows. The run used all 6
+epochs; the selected checkpoint is
+`checkpoints/packed-20261007/factorizer-256-w0-decay0.3-wd0.5.pt`.
+Diagnostic only, not strength evidence.
+
+**Expanded packed dataset (October 8).** After the completed Lichess import,
+`data/packed-20261008` packs 24,592,225 quiet rows into 24,240,278 unique
+positions (7,064,195 self-play, 17,176,083 Lichess; 351,947 duplicates
+dropped): 23,749,390 train and 490,888 validation rows, 2.0 GB. The split
+uses the same seed and hashed per-game rule, so every `packed-20261007`
+validation position is still in validation here; the new set adds Lichess
+rows. Validation MSE on the two datasets is therefore not directly
+comparable, but models can be compared on the shared rows.
+
+The best setup (256/32, factorizer, `--lr-decay 0.3 --weight-decay 0.5`) on
+`data/packed-20261008` selected epoch 5 with validation MSE 0.04304 on its
+larger validation set (about 390 s per epoch). On the 358,370 validation rows
+shared with `packed-20261007`, which are validation rows in both datasets
+and in neither training split, it scores:
+
+| Trained on | Shared-row MSE | Sign accuracy | Self-play / Lichess MSE |
+| --- | ---: | ---: | --- |
+| `packed-20261007` (17.25M train) | 0.04311 | 82.04% | 0.02930 / 0.05278 |
+| `packed-20261008` (23.75M train) | 0.04096 | 82.54% | 0.02882 / 0.04945 |
+
+The extra Lichess data lowers shared-row MSE by 5.0%, mostly on Lichess rows
+(6.3%), with a small self-play gain (1.6%). The selected checkpoint is
+`checkpoints/packed-20261008/factorizer-256-w0-decay0.3-wd0.5.pt`.
+Diagnostic only, not strength evidence.
+
+**Parity for packed candidates (October 8).** The held-out proof in
+`training.nnue.parity` previously required each challenge parent to be in the
+candidate's `.nnd` validation split. A packed candidate's data comes from
+other sources, so for a `nnue-packed-dataset` manifest the proof
+(`proof_method: packed-train-key-disjoint`) instead requires that neither a
+selected continuation nor its parent is a packed training key. Challenge rows
+that overlap training are excluded before the usual sha256-ordered selection
+of 16, and the proof records the eligible and excluded counts and the packed
+`zobrist.npy` and `train_index.npy` hashes. `verify_parity_report` checks
+those inputs for packed proofs; `.nnd` proofs are verified exactly as before.
+The other challenge checks (exclusion and label manifests, legal replay,
+FEN and Zobrist agreement) are unchanged.
+
+The Lichess evaluation database contains some challenge positions: for
+`packed-20261008`, 17 continuations and 217 parents of the 7,781 challenge
+rows are training positions, leaving 7,547 eligible. Any held-out challenge
+metric for a model trained on Lichess data should exclude those rows.
+
+The selected expanded-data checkpoint is exported to
+`networks/packed-20261008/selected.nnue` (transformer and dense scale 0.0001,
+output scale 100; the largest weight uses 27% of the int16 range). Release
+CTest passed 22/22. `selected-parity.json` passes with all required coverage:
+maximum quantization drift 0.061 runtime units (tolerance 1), integration and
+transition checks passed, and the held-out proof verified.
+
+**Gate result (October 9): rejected.** The unchanged four-stage gate
+(`networks/packed-20261008/selected-gate.json`; 4 short games at depth 3,
+20 long games at 500 ms/move, seed 0, 512-ply cap) rejected the candidate
+because both long matches scored below 0.5:
+
+| Slot | W / D / L | Score | Relative Elo (95% interval) |
+| --- | --- | ---: | --- |
+| short vs champion | 0 / 3 / 1 | 0.375 | −58 |
+| short vs classical | 0 / 3 / 1 | 0.375 | −58 |
+| long vs champion | 3 / 9 / 8 | 0.375 | −76 (−446 to +327) |
+| long vs classical | 3 / 7 / 10 | 0.325 | −144 (−446 to +219) |
+
+The candidate solved all 4 fixed probes, including the hanging-rook probe
+that every earlier candidate missed. There were no crashes, illegal moves,
+time forfeits, or evaluator fallbacks. Champion and classical are the same
+classical engine and configuration, so the two long slots are repeated
+evidence (6 unique opening clusters each), not 40 independent games. For
+comparison, the previous candidate (`balanced-v2`, 66,587 training rows)
+scored 0/4 in both short slots and 0 / 1 / 19 in both long slots. No
+candidate is promoted; classical remains the default.

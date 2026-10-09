@@ -21,6 +21,7 @@ database has no game identity.
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import itertools
 import json
@@ -41,6 +42,7 @@ from training.position_shards import (  # noqa: E402
     label_transform,
     score_contract,
     sha256_file,
+    shard_complete,
     shard_paths,
     write_shard,
 )
@@ -221,11 +223,67 @@ def _identity(source: str) -> dict[str, object]:
     return {"path": str(Path(source).resolve()), "sha256": sha256_file(Path(source))}
 
 
+def _existing_shards(output_dir: Path, input_identity, import_config, seen: set[int]):
+    """Verify complete shards ``0..k-1`` and return them with the last record's key."""
+    shards: list[dict[str, object]] = []
+    last = None
+    for index in itertools.count():
+        data_path, manifest_path = shard_paths(output_dir, SHARD_PREFIX, index)
+        if not shard_complete(data_path, manifest_path):
+            break
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if manifest.get("input") != input_identity:
+            raise ValueError(f"{manifest_path.name}: input differs from the current source")
+        if manifest.get("import_config") != import_config:
+            raise ValueError(f"{manifest_path.name}: import configuration differs")
+        if sha256_file(data_path) != manifest.get("output_sha256"):
+            raise ValueError(f"{data_path.name}: checksum does not match its manifest")
+        count = 0
+        with gzip.open(data_path, "rb") as handle:
+            for line in handle:
+                record = json.loads(line)
+                if record["zobrist"] in seen:
+                    raise ValueError(f"{data_path.name}: duplicate position across shards")
+                seen.add(record["zobrist"])
+                last = record
+                count += 1
+        if count != manifest.get("record_count"):
+            raise ValueError(f"{data_path.name}: record count does not match its manifest")
+        shards.append({"index": index, "path": data_path.name,
+                       "manifest": manifest_path.name, "record_count": count})
+    if not shards:
+        raise ValueError(f"nothing to resume: no complete shards in {output_dir}")
+    if any(output_dir.glob(f"{SHARD_PREFIX}-{len(shards):05d}*")):
+        raise ValueError(f"shard {len(shards)} is incomplete; remove it before resuming")
+    return shards, (" ".join(last["fen"].split()[:2]), last["zobrist"])
+
+
+def _is_resume_line(fen: bytes, target: tuple[str, int]) -> bool:
+    """Match the last kept record cheaply by placement and side, then by Zobrist key."""
+    placement, key = target
+    if " ".join(fen.decode(errors="replace").split()[:2]) != placement:
+        return False
+    import chess
+
+    try:
+        return zobrist_key(chess.Board(f"{fen.decode()} 0 1")) == key
+    except ValueError:
+        return False
+
+
 def import_evals(source: str, output_dir: Path, *, sample_rate: float, seed: int,
                  shard_size: int, min_depth: int, workers: int,
                  max_records: int | None = None, output_scale: float = 100.0,
-                 progress=sys.stderr) -> dict[str, object]:
-    """Stream ``source`` into shards and write ``lichess-summary.json``."""
+                 resume: bool = False, progress=sys.stderr) -> dict[str, object]:
+    """Stream ``source`` into shards and write ``lichess-summary.json``.
+
+    With ``resume``, the complete shards already in ``output_dir`` are
+    verified and kept: their input identity and import configuration must
+    match this run, and their positions seed deduplication. The input is read
+    again from the start, but lines are skipped without conversion up to and
+    including the line that produced the last kept record; new shards
+    continue the numbering.
+    """
     if shard_size < 1 or min_depth < 1 or workers < 1:
         raise ValueError("shard_size, min_depth, and workers must be positive")
     if max_records is not None and max_records < 1:
@@ -284,13 +342,32 @@ def import_evals(source: str, output_dir: Path, *, sample_rate: float, seed: int
 
     counters: Counter[str] = Counter()
     seen: set[int] = set()
+    shards: list[dict[str, object]] = []
+    resume_target = None
+    if resume:
+        shards, resume_target = _existing_shards(output_dir, input_identity, import_config,
+                                                 seen)
+        if max_records is not None and len(seen) >= max_records:
+            raise ValueError("existing shards already reach max_records")
+        print(f"resuming after {len(shards)} shards ({len(seen)} positions)",
+              file=progress, flush=True)
     started = time.monotonic()
     stream = _Input(source)
 
     def batches() -> Iterator[tuple[list[bytes], int, float]]:
         batch: list[bytes] = []
+        skipping = resume_target is not None
         for line in stream.stream:
             counters["lines"] += 1
+            if skipping:
+                counters["resume_skipped_lines"] += 1
+                fen = _line_fen(line)
+                if (fen is not None and fen_selected(fen, seed, threshold)
+                        and _is_resume_line(fen, resume_target)):
+                    skipping = False
+                    print(f"resume point found after {counters['lines']} lines",
+                          file=progress, flush=True)
+                continue
             fen = _line_fen(line)
             if fen is None:
                 counters["unparsed_lines"] += 1
@@ -303,6 +380,9 @@ def import_evals(source: str, output_dir: Path, *, sample_rate: float, seed: int
                 batch = []
         if batch:
             yield batch, min_depth, target_scale
+        if skipping:
+            raise ValueError("resume point not found: the input does not contain the "
+                             "last kept record")
 
     def converted_batches(pool) -> Iterator[tuple[list[dict[str, object]], Counter[str]]]:
         # Bounded, ordered window: Pool.imap would read the whole input eagerly.
@@ -315,7 +395,7 @@ def import_evals(source: str, output_dir: Path, *, sample_rate: float, seed: int
             yield pending.popleft().get()
 
     def records(pool) -> Iterator[dict[str, object]]:
-        written = 0
+        written = len(seen)
         for converted, reasons in converted_batches(pool):
             counters.update(reasons)
             for record in converted:
@@ -328,12 +408,12 @@ def import_evals(source: str, output_dir: Path, *, sample_rate: float, seed: int
                 if max_records is not None and written >= max_records:
                     return
 
-    shards: list[dict[str, object]] = []
+    shards_before_run = list(shards)
     truncated = False
     try:
         with multiprocessing.get_context("spawn").Pool(workers) as pool:
             iterator = records(pool)
-            for index in itertools.count():
+            for index in itertools.count(len(shards)):
                 first = next(iterator, None)
                 if first is None:
                     break
@@ -363,6 +443,7 @@ def import_evals(source: str, output_dir: Path, *, sample_rate: float, seed: int
         "import_config": import_config,
         "complete_input_read": not truncated,
         "counts": dict(sorted(counters.items())),
+        "resumed_from_shards": len(shards_before_run) if resume else None,
         "record_count": sum(shard["record_count"] for shard in shards),
         "shards": shards,
         "elapsed_seconds": round(time.monotonic() - started, 3),
@@ -385,6 +466,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--workers", type=int, default=max(1, (multiprocessing.cpu_count() or 2) - 2))
     parser.add_argument("--max-records", type=int)
     parser.add_argument("--output-scale", type=float, default=100.0)
+    parser.add_argument("--resume", action="store_true",
+                        help="keep complete shards in --output-dir and continue after them")
     return parser
 
 
@@ -395,6 +478,7 @@ def main(argv: list[str] | None = None) -> int:
             args.source, args.output_dir, sample_rate=args.sample_rate, seed=args.seed,
             shard_size=args.shard_size, min_depth=args.min_depth, workers=args.workers,
             max_records=args.max_records, output_scale=args.output_scale,
+            resume=args.resume,
         )
     except (OSError, RuntimeError, ValueError) as error:
         print(f"lichess import failed: {error}", file=sys.stderr)

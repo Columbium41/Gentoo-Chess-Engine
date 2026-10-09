@@ -128,6 +128,9 @@ class NnueModel(_ModuleBase):
             offset += len(active)
         indices = torch.tensor(flat, dtype=torch.long, device=transformer.weight.device)
         offsets = torch.tensor(offsets, dtype=torch.long, device=transformer.weight.device)
+        return self._accumulate_bags(transformer, bias, indices, offsets)
+
+    def _accumulate_bags(self, transformer, bias, indices, offsets):
         accumulated = torch.nn.functional.embedding_bag(
             indices, transformer.weight, offsets, mode="sum", include_last_offset=False
         )
@@ -150,10 +153,28 @@ class NnueModel(_ModuleBase):
             self.black_transformer, self.black_bias, black_features
         )
         first, second = (white, black) if side_to_move else (black, white)
+        return self._dense(first, second)
+
+    def _dense(self, first, second):
         values = torch.cat((first, second), dim=1)
         values = self._clipped_relu(self.linear1(values))
         values = self._clipped_relu(self.linear2(values))
         return self.output(values)
+
+    def forward_bags(self, white_indices, black_indices, offsets, side_to_move):
+        """Batched forward over precomputed ``embedding_bag`` inputs.
+
+        Both perspectives share ``offsets`` because they see the same pieces.
+        ``side_to_move`` is a boolean tensor (True = white), so one call can
+        mix sides; the result matches ``forward`` row for row.
+        """
+        white = self._accumulate_bags(self.white_transformer, self.white_bias,
+                                      white_indices, offsets)
+        black = self._accumulate_bags(self.black_transformer, self.black_bias,
+                                      black_indices, offsets)
+        white_first = side_to_move.reshape(-1, 1)
+        return self._dense(torch.where(white_first, white, black),
+                           torch.where(white_first, black, white))
 
 
 def model_from_config(config) -> "NnueModel":

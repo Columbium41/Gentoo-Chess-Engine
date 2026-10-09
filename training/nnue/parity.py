@@ -482,6 +482,105 @@ def _report_inputs(report: dict[str, Any]) -> set[Path]:
     return inputs
 
 
+def _replayed_heldout_rows(labels_path: Path):
+    """Yield ``(row, board, key, parent_key)`` for legally replayed held-out continuations."""
+    with labels_path.open("r", encoding="utf-8") as stream:
+        for line_number, line in enumerate(stream, 1):
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            board = chess.Board(row["fen"])
+            key = _zobrist(board)
+            if not board.is_valid() or key != int(row["zobrist"]):
+                raise ValueError(f"invalid held-out board or key at line {line_number}")
+            parent = chess.Board(row["parent_fen"])
+            parent_key = _zobrist(parent)
+            if not parent.is_valid() or parent_key != int(row["parent_zobrist"]):
+                raise ValueError(f"invalid held-out parent board or key at line {line_number}")
+            replay = parent.copy()
+            moves = row.get("moves")
+            if not isinstance(moves, list) or not moves:
+                raise ValueError(f"held-out continuation has no moves at line {line_number}")
+            for uci in moves:
+                move = chess.Move.from_uci(uci)
+                if move not in replay.legal_moves:
+                    raise ValueError(f"illegal held-out continuation at line {line_number}")
+                replay.push(move)
+            if replay.fen() != board.fen():
+                raise ValueError(f"held-out continuation FEN mismatch at line {line_number}")
+            yield row, board, key, parent_key
+
+
+def _packed_heldout_cases(labels_path: Path, source_hash: str, challenge_manifest_path: Path,
+                          label_manifest_path: Path, dataset_path: Path):
+    """Held-out proof for a packed candidate: no selected key or parent key is a train key.
+
+    Packed datasets come from different sources than the challenge's parents,
+    so the parents cannot be shown to sit in the candidate's validation split;
+    the proof is instead that neither the continuation nor its parent appears
+    among the packed training positions. Challenge rows that do overlap (the
+    Lichess evaluation database contains some of the same real-game
+    positions) are excluded before selection and counted in the proof.
+    """
+    import numpy as np
+
+    from .packed import PackedDataset
+
+    data = PackedDataset(dataset_path.parent)
+    if data.manifest_path.resolve() != dataset_path.resolve():
+        raise ValueError("packed candidate dataset manifest is not a packed.manifest.json")
+    train_keys = np.sort(np.asarray(data.arrays["zobrist"][data.train_index]))
+
+    def in_train(key: int) -> bool:
+        index = int(np.searchsorted(train_keys, np.uint64(key)))
+        return index < len(train_keys) and int(train_keys[index]) == key
+
+    ranked: list[tuple[str, dict[str, Any]]] = []
+    excluded = {"continuation_in_train": 0, "parent_in_train": 0}
+    for row, board, key, parent_key in _replayed_heldout_rows(labels_path):
+        if in_train(key) or in_train(parent_key):
+            excluded["continuation_in_train" if in_train(key) else "parent_in_train"] += 1
+            continue
+        digest = hashlib.sha256(str(key).encode("ascii")).hexdigest()
+        ranked.append((digest, {
+            "fen": board.fen(),
+            "zobrist": key,
+            "zobrist_sha256": digest,
+            "game_id": row["game_id"],
+            "root_game_id": row.get("root_game_id"),
+            "parent_zobrist": parent_key,
+            "parent_zobrist_sha256": hashlib.sha256(str(parent_key).encode("ascii")).hexdigest(),
+            "parent_split_role": "absent-from-candidate-train",
+            "selected_by": "sha256(zobrist_decimal), ascending",
+        }))
+    if len(ranked) < 16:
+        raise ValueError("held-out source has fewer than 16 continuations outside training")
+    selected = [row for _, row in sorted(ranked)[:16]]
+    for row in selected:
+        row["id"] = "heldout-" + row["zobrist_sha256"][:16]
+    files = data.manifest["files"]
+    return selected, {
+        "proof_status": "verified",
+        "proof_method": "packed-train-key-disjoint",
+        "labels": {"path": str(labels_path.resolve()), "sha256": source_hash},
+        "challenge_manifest": {"path": str(challenge_manifest_path.resolve()),
+                               "sha256": _sha256(challenge_manifest_path)},
+        "label_manifest": {"path": str(label_manifest_path.resolve()),
+                           "sha256": _sha256(label_manifest_path)},
+        "candidate_dataset_manifest": {"path": str(dataset_path), "sha256": _sha256(dataset_path)},
+        "candidate_packed_zobrist": {"path": str((data.directory / files["zobrist"]["path"]).resolve()),
+                                     "sha256": files["zobrist"]["sha256"]},
+        "candidate_packed_train_index": {
+            "path": str((data.directory / files["train_index"]["path"]).resolve()),
+            "sha256": files["train_index"]["sha256"]},
+        "candidate_train_records": int(len(train_keys)),
+        "eligible_rows": len(ranked),
+        "excluded_train_overlap_rows": excluded,
+        "validated_parent_count": len(selected),
+        "selected": selected,
+    }
+
+
 def _heldout_cases(labels_path: Path, candidate_manifest: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     from .dataset import read_dataset
     from .manifest import verify_split_membership
@@ -505,6 +604,9 @@ def _heldout_cases(labels_path: Path, candidate_manifest: dict[str, Any]) -> tup
     if not dataset_path.is_file() or _sha256(dataset_path) != dataset_ref.get("sha256"):
         raise ValueError("candidate dataset manifest is unavailable or stale")
     dataset = json.loads(dataset_path.read_text(encoding="utf-8"))
+    if dataset.get("kind") == "nnue-packed-dataset":
+        return _packed_heldout_cases(labels_path, source_hash, challenge_manifest_path,
+                                     label_manifest_path, dataset_path)
     outputs = dataset.get("outputs")
     if not isinstance(outputs, dict):
         raise ValueError("candidate dataset manifest has no train/validation outputs")
@@ -530,58 +632,35 @@ def _heldout_cases(labels_path: Path, candidate_manifest: dict[str, Any]) -> tup
     }
 
     ranked: list[tuple[str, dict[str, Any]]] = []
-    with labels_path.open("r", encoding="utf-8") as stream:
-        for line_number, line in enumerate(stream, 1):
-            if not line.strip():
-                continue
-            row = json.loads(line)
-            board = chess.Board(row["fen"])
-            key = _zobrist(board)
-            if not board.is_valid() or key != int(row["zobrist"]):
-                raise ValueError(f"invalid held-out board or key at line {line_number}")
-            parent = chess.Board(row["parent_fen"])
-            parent_key = _zobrist(parent)
-            if not parent.is_valid() or parent_key != int(row["parent_zobrist"]):
-                raise ValueError(f"invalid held-out parent board or key at line {line_number}")
-            replay = parent.copy()
-            moves = row.get("moves")
-            if not isinstance(moves, list) or not moves:
-                raise ValueError(f"held-out continuation has no moves at line {line_number}")
-            for uci in moves:
-                move = chess.Move.from_uci(uci)
-                if move not in replay.legal_moves:
-                    raise ValueError(f"illegal held-out continuation at line {line_number}")
-                replay.push(move)
-            if replay.fen() != board.fen():
-                raise ValueError(f"held-out continuation FEN mismatch at line {line_number}")
-            parent_row = source_rows.get(parent_key)
-            if (parent_key not in validation_keys or parent_row is None or
-                    parent_key in train_keys):
-                raise ValueError("held-out parent is not proven to belong to validation")
-            parent_game = parent_row["game_id"]
-            parent_root = parent_row.get("root_game_id", parent_game)
-            challenge_root = row.get("root_game_id")
-            if row["game_id"] != parent_game:
-                raise ValueError("held-out game identity does not match its validation parent")
-            if challenge_root is not None and challenge_root != parent_root:
-                raise ValueError("held-out root-game identity contradicts its validation parent")
-            if (key in train_keys or parent_root in train_roots or
-                    (challenge_root is not None and challenge_root in train_roots)):
-                raise ValueError("held-out continuation has training-key or training-root ancestry")
-            ranked.append((hashlib.sha256(str(key).encode("ascii")).hexdigest(), {
-                "fen": board.fen(),
-                "zobrist": key,
-                "zobrist_sha256": hashlib.sha256(str(key).encode("ascii")).hexdigest(),
-                "game_id": row["game_id"],
-                "root_game_id": challenge_root,
-                "root_game_id_source": "challenge-label" if challenge_root is not None else "absent-from-challenge-label",
-                "parent_zobrist": parent_key,
-                "parent_zobrist_sha256": hashlib.sha256(str(parent_key).encode("ascii")).hexdigest(),
-                "parent_game_id": parent_row["game_id"],
-                "parent_root_game_id": parent_row.get("root_game_id", parent_row["game_id"]),
-                "parent_split_role": "validation",
-                "selected_by": "sha256(zobrist_decimal), ascending",
-            }))
+    for row, board, key, parent_key in _replayed_heldout_rows(labels_path):
+        parent_row = source_rows.get(parent_key)
+        if (parent_key not in validation_keys or parent_row is None or
+                parent_key in train_keys):
+            raise ValueError("held-out parent is not proven to belong to validation")
+        parent_game = parent_row["game_id"]
+        parent_root = parent_row.get("root_game_id", parent_game)
+        challenge_root = row.get("root_game_id")
+        if row["game_id"] != parent_game:
+            raise ValueError("held-out game identity does not match its validation parent")
+        if challenge_root is not None and challenge_root != parent_root:
+            raise ValueError("held-out root-game identity contradicts its validation parent")
+        if (key in train_keys or parent_root in train_roots or
+                (challenge_root is not None and challenge_root in train_roots)):
+            raise ValueError("held-out continuation has training-key or training-root ancestry")
+        ranked.append((hashlib.sha256(str(key).encode("ascii")).hexdigest(), {
+            "fen": board.fen(),
+            "zobrist": key,
+            "zobrist_sha256": hashlib.sha256(str(key).encode("ascii")).hexdigest(),
+            "game_id": row["game_id"],
+            "root_game_id": challenge_root,
+            "root_game_id_source": "challenge-label" if challenge_root is not None else "absent-from-challenge-label",
+            "parent_zobrist": parent_key,
+            "parent_zobrist_sha256": hashlib.sha256(str(parent_key).encode("ascii")).hexdigest(),
+            "parent_game_id": parent_row["game_id"],
+            "parent_root_game_id": parent_row.get("root_game_id", parent_row["game_id"]),
+            "parent_split_role": "validation",
+            "selected_by": "sha256(zobrist_decimal), ascending",
+        }))
     if len(ranked) < 16:
         raise ValueError("held-out source has fewer than 16 valid continuations")
     selected = [row for _, row in sorted(ranked)[:16]]
@@ -980,8 +1059,13 @@ def verify_parity_report(
     heldout = report.get("heldout")
     if not isinstance(heldout, dict) or heldout.get("proof_status") != "verified" or len(heldout.get("selected", [])) != 16:
         raise ValueError("parity report held-out lineage proof is incomplete")
-    for name in ("labels", "challenge_manifest", "label_manifest", "candidate_dataset_manifest",
-                 "candidate_split_source", "candidate_train_nnd", "candidate_validation_nnd"):
+    heldout_inputs = (
+        ("labels", "challenge_manifest", "label_manifest", "candidate_dataset_manifest",
+         "candidate_packed_zobrist", "candidate_packed_train_index")
+        if heldout.get("proof_method") == "packed-train-key-disjoint" else
+        ("labels", "challenge_manifest", "label_manifest", "candidate_dataset_manifest",
+         "candidate_split_source", "candidate_train_nnd", "candidate_validation_nnd"))
+    for name in heldout_inputs:
         identity = heldout.get(name)
         if (not isinstance(identity, dict) or not isinstance(identity.get("path"), str) or
                 not Path(identity["path"]).is_file() or

@@ -171,30 +171,44 @@ def validate_model(path: Path, model_or_state, config: dict, *, batch_size: int 
         model.load_state_dict(model_or_state)
     model = model.to(device="cpu", dtype=torch.float32)
     model.eval()
+
+    def rows():
+        with torch.no_grad():
+            for batch in _examples(path, batch_size):
+                predictions = _predictions(model, batch).tolist()
+                for prediction, example in zip(predictions, batch):
+                    target, source, phase, material = example[3:]
+                    yield prediction, target, source, phase, example[2], material
+
+    return metrics_report(rows())
+
+
+def metrics_report(rows):
+    """Build the versioned metric report from evaluated rows.
+
+    Each row is ``(prediction, target, source, phase, white_to_move,
+    white_material)``; ``source`` and ``phase`` are the group labels.
+    """
     overall = _Metrics()
     groups = {name: defaultdict(_Metrics) for name in
               ("source", "phase", "color", "material", "target_magnitude", "joint")}
     # Dataset targets are float32, so this column holds them exactly in 4 bytes
     # each and replaces two further validated passes over the dataset.
     targets = array("f")
-    with torch.no_grad():
-        for batch in _examples(path, batch_size):
-            targets.extend(example[3] for example in batch)
-            predictions = _predictions(model, batch).tolist()
-            for prediction, example in zip(predictions, batch):
-                target, source, phase, material = example[3:]
-                if not math.isfinite(float(prediction)) or not math.isfinite(float(target)):
-                    raise ValueError("validation predictions and targets must be finite")
-                overall.add(prediction, target)
-                keys = {"source": source, "phase": phase,
-                        "color": "white" if example[2] else "black",
-                        "material": _material(material, example[2]),
-                        "target_magnitude": _magnitude(target)}
-                keys["joint"] = "|".join(str(keys[name]) for name in
-                                          ("material", "target_magnitude", "source",
-                                           "phase", "color"))
-                for name, key in keys.items():
-                    groups[name][key].add(prediction, target)
+    for prediction, target, source, phase, white_to_move, material in rows:
+        targets.append(target)
+        if not math.isfinite(float(prediction)) or not math.isfinite(float(target)):
+            raise ValueError("validation predictions and targets must be finite")
+        overall.add(prediction, target)
+        keys = {"source": source, "phase": phase,
+                "color": "white" if white_to_move else "black",
+                "material": _material(material, white_to_move),
+                "target_magnitude": _magnitude(target)}
+        keys["joint"] = "|".join(str(keys[name]) for name in
+                                  ("material", "target_magnitude", "source",
+                                   "phase", "color"))
+        for name, key in keys.items():
+            groups[name][key].add(prediction, target)
     result = overall.result()
     mean_target = overall.target_sum / overall.count
     return {"metric_version": METRIC_VERSION, **result,
@@ -210,4 +224,4 @@ def validate_model(path: Path, model_or_state, config: dict, *, batch_size: int 
                          in sorted(groups["joint"].items())}}
 
 
-__all__ = ["METRIC_VERSION", "validate_model"]
+__all__ = ["METRIC_VERSION", "metrics_report", "validate_model"]

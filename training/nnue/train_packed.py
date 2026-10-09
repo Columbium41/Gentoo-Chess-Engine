@@ -1,0 +1,414 @@
+"""Train the reference NNUE from a packed dataset (``training.nnue.packed``).
+
+Batches are read by index from the memory-mapped columns and turned into
+HalfKP ``embedding_bag`` inputs with NumPy, so no python-chess work happens
+during training. Each epoch visits a seeded permutation of the train split
+(optionally only its first ``--epoch-rows`` rows). With ``--result-weight w``,
+train targets with a known game result become
+``(1 - w) * teacher_target + w * result_stm``. Validation, and the fixed
+train sample measured every epoch, always use the teacher target, so the two
+are comparable and show whether the model can fit its own training data.
+
+Checkpoints, the ``.latest`` resume state, and the ``.metrics.json`` sidecar
+have the same structure as ``training.nnue.train``, so export, parity, and
+the strength gate accept them unchanged.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from ..artifacts import validate_artifact_paths
+from ..run_record import build_run_record, continuation_differences
+from .model import model_from_config, validate_training_architecture
+from .packed import NO_RESULT, PHASES, PackedDataset, halfkp_bags, white_material
+from .spec import ACCUMULATOR_SIZE, FEATURE_COUNT, HIDDEN_SIZE
+from .train import (DEFAULT_DECISIVE_THRESHOLD, DEFAULT_DECISIVE_WEIGHT, _latest_path,
+                    _metrics_path, _publish_torch_and_json, _publish_torch_payloads,
+                    _training_loss)
+from .validate import EVALUATION_GROUP_DEFINITIONS, METRIC_VERSION, metrics_report
+
+
+DEFAULT_BATCH_SIZE = 4096
+DEFAULT_TRAIN_SAMPLE_ROWS = 200_000
+LOG_EVERY_BATCHES = 500
+
+
+def _canonical_sha256(value: object) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                     ensure_ascii=False, allow_nan=False).encode()).hexdigest()
+
+
+def _predict(model, columns):
+    white, black, offsets = halfkp_bags(columns["board"])
+    return model.forward_bags(
+        torch.from_numpy(white), torch.from_numpy(black), torch.from_numpy(offsets),
+        torch.from_numpy(columns["side_to_move"].astype(bool))).flatten()
+
+
+def blended_targets(targets, results, weight: float):
+    """Blend teacher targets toward known game results; unknown results keep the target."""
+    targets = np.asarray(targets, dtype=np.float32)
+    if not weight:
+        return targets
+    results = np.asarray(results)
+    known = results != NO_RESULT
+    mixed = (1.0 - weight) * targets + weight * results.astype(np.float32)
+    return np.clip(np.where(known, mixed, targets), -1.0, 1.0).astype(np.float32)
+
+
+def evaluate_packed(model, data: PackedDataset, index, batch_size: int) -> dict:
+    """Metric-v2 report (the ``validate_model`` schema) on teacher targets."""
+    model.eval()
+
+    def rows():
+        with torch.no_grad():
+            for start in range(0, len(index), batch_size):
+                columns = data.rows(index[start:start + batch_size])
+                predictions = _predict(model, columns).tolist()
+                yield from zip(predictions, columns["target"].tolist(),
+                               map(str, columns["source"].tolist()),
+                               (PHASES[value] for value in columns["phase"].tolist()),
+                               map(bool, columns["side_to_move"].tolist()),
+                               white_material(columns["board"]).tolist())
+
+    return metrics_report(rows())
+
+
+def train_packed(dataset: Path, checkpoint: Path, *, epochs: int,
+                 batch_size: int = DEFAULT_BATCH_SIZE, learning_rate: float = 0.001,
+                 seed: int = 0, accumulator_size: int = ACCUMULATOR_SIZE,
+                 hidden_size: int = HIDDEN_SIZE, result_weight: float = 0.0,
+                 decisive_threshold: float = DEFAULT_DECISIVE_THRESHOLD,
+                 decisive_weight: float = DEFAULT_DECISIVE_WEIGHT,
+                 selection_metric: str = "mse", epoch_rows: int | None = None,
+                 train_sample_rows: int = DEFAULT_TRAIN_SAMPLE_ROWS,
+                 patience: int | None = None, tied_perspectives: bool = False,
+                 factorizer: bool = False, weight_decay: float = 0.0,
+                 lr_decay: float = 1.0, resume: bool = False, new_experiment: bool = False,
+                 allow_fixture: bool = False, invocation: list[str] | None = None,
+                 log=None):
+    """Train through ``epochs`` epochs, keeping the lowest validation metric."""
+    for name, value in (("epochs", epochs), ("batch_size", batch_size),
+                        ("train_sample_rows", train_sample_rows)):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError(f"{name} must be a positive integer")
+    if epoch_rows is not None and (isinstance(epoch_rows, bool) or not isinstance(epoch_rows, int)
+                                   or epoch_rows < 1):
+        raise ValueError("epoch_rows must be a positive integer")
+    if patience is not None and (isinstance(patience, bool) or not isinstance(patience, int)
+                                 or patience < 1):
+        raise ValueError("patience must be a positive integer")
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise ValueError("seed must be an integer")
+    fixture_only = validate_training_architecture(accumulator_size, hidden_size,
+                                                  allow_fixture=allow_fixture)
+    if not math.isfinite(learning_rate) or learning_rate <= 0:
+        raise ValueError("learning_rate must be finite and positive")
+    if not math.isfinite(weight_decay) or weight_decay < 0:
+        raise ValueError("weight_decay must be finite and non-negative")
+    if not math.isfinite(lr_decay) or not 0.0 < lr_decay <= 1.0:
+        raise ValueError("lr_decay must be in (0, 1]")
+    if not math.isfinite(result_weight) or not 0.0 <= result_weight <= 1.0:
+        raise ValueError("result_weight must be in [0, 1]")
+    if not math.isfinite(decisive_threshold) or not 0.0 < decisive_threshold <= 1.0:
+        raise ValueError("decisive_threshold must be finite and in (0, 1]")
+    if not math.isfinite(decisive_weight) or decisive_weight < 1.0:
+        raise ValueError("decisive_weight must be finite and at least 1")
+    if selection_metric not in {"mse", "mae"}:
+        raise ValueError("selection_metric must be mse or mae")
+    log = log or (lambda line: None)
+
+    dataset = Path(dataset).expanduser().resolve(strict=False)
+    checkpoint = Path(checkpoint).expanduser().resolve(strict=False)
+    latest, metrics_path = _latest_path(checkpoint), _metrics_path(checkpoint)
+    data = PackedDataset(dataset)
+    validate_artifact_paths(
+        (data.manifest_path, *(data.directory / entry["path"]
+                               for entry in data.manifest["files"].values())),
+        (checkpoint, latest, metrics_path))
+    manifest_hash = data.manifest_sha256
+    target_scale = float(data.score_contract["target_scale"])
+    split_proof = {"proof_method": "packed-manifest", "manifest_sha256": manifest_hash,
+                   "score_contract": data.score_contract, "target_scale": target_scale,
+                   "train_records": int(len(data.train_index)),
+                   "validation_records": int(len(data.validation_index))}
+
+    config = {"seed": seed, "batch_size": batch_size, "learning_rate": learning_rate,
+              "feature_count": FEATURE_COUNT, "accumulator_size": accumulator_size,
+              "hidden_size": hidden_size, "decisive_threshold": decisive_threshold,
+              "decisive_weight": decisive_weight, "dataset_target_scale": target_scale,
+              "selection_metric": selection_metric, "ordering": "seeded_permutation",
+              "patience": patience, "dataset_format": "packed-v1",
+              "result_weight": result_weight, "epoch_rows": epoch_rows,
+              "train_sample_rows": train_sample_rows}
+    if fixture_only:
+        config["fixture_only"] = True
+    if tied_perspectives:
+        config["tied_perspectives"] = True
+    if factorizer:
+        config["factorizer"] = True
+    if weight_decay:
+        config["weight_decay"] = weight_decay
+    if lr_decay != 1.0:
+        config["lr_decay"] = lr_decay
+    config_hash = _canonical_sha256(config)
+    validation_hash = data.file_sha256("validation_index")
+    evaluation_config = {"batch_size": batch_size, "metric_version": METRIC_VERSION,
+                         "group_definitions": EVALUATION_GROUP_DEFINITIONS}
+    evaluation_hash = _canonical_sha256(evaluation_config)
+    # A fixed train sample, drawn independently of the epoch order, measures fit.
+    sample = np.sort(np.random.default_rng([seed, 1]).choice(
+        data.train_index, size=min(train_sample_rows, len(data.train_index)), replace=False))
+
+    previous_rng = torch.get_rng_state()
+    previous_deterministic = torch.are_deterministic_algorithms_enabled()
+    try:
+        torch.use_deterministic_algorithms(True)
+        torch.manual_seed(seed)
+        with torch.device("cpu"):
+            model = model_from_config(config)
+        model = model.to(device="cpu", dtype=torch.float32)
+        optimizer = (torch.optim.AdamW(model.parameters(), lr=learning_rate,
+                                       weight_decay=weight_decay) if weight_decay
+                     else torch.optim.Adam(model.parameters(), lr=learning_rate))
+        order_rng = np.random.default_rng([seed, 0])
+        start_epoch, history = 0, []
+        best_epoch, best_score, stale_epochs = 0, math.inf, 0
+        resume_info = saved = None
+        if resume:
+            resume_path = latest if latest.exists() else checkpoint
+            parent_hash = _sha256_file(resume_path)
+            saved = torch.load(resume_path, map_location="cpu", weights_only=False)
+            if saved["config"] != config or saved["dataset_manifest_sha256"] != manifest_hash:
+                raise ValueError("checkpoint configuration or dataset manifest mismatch")
+            start_epoch = saved["epoch"]
+            if start_epoch > epochs:
+                raise ValueError("checkpoint epoch exceeds requested epochs")
+            model.load_state_dict(saved["model_state_dict"])
+            optimizer.load_state_dict(saved["optimizer_state_dict"])
+            torch.set_rng_state(saved["torch_rng_state"])
+            order_rng.bit_generator.state = saved["shuffle_rng_state"]
+            history = saved.get("history", [])
+            best_epoch = saved.get("best_epoch", 0)
+            best_score = saved.get("best_score", math.inf)
+            stale_epochs = saved.get("stale_epochs", 0)
+            resume_info = {"parent_checkpoint_path": str(resume_path),
+                           "parent_checkpoint_sha256": parent_hash,
+                           "start_epoch": start_epoch}
+
+        code_dir = Path(__file__).parent
+        run_record = build_run_record(
+            tool="training.nnue.train_packed", config=config, seed=seed,
+            invocation=invocation if invocation is not None else [],
+            invocation_source="captured" if invocation is not None else "reconstructed",
+            input_paths={"dataset_manifest": data.manifest_path},
+            code_paths=(Path(__file__), *(code_dir / name for name in (
+                "packed.py", "model.py", "validate.py", "train.py", "manifest.py",
+                "features.py", "spec.py", "dataset.py")),
+                code_dir.parent / "run_record.py", code_dir.parent / "artifacts.py"),
+            resume=resume_info)
+        if resume_info is not None:
+            parent_record = saved.get("metadata", {}).get("run_record")
+            differences = continuation_differences(parent_record, run_record)
+            if differences and not new_experiment:
+                raise ValueError("incompatible continuation (pass --new-experiment to "
+                                 "declare a new experiment): " + "; ".join(differences))
+            resume_info.update({
+                "continuation": "new_experiment" if differences else "same_environment",
+                "differences": differences,
+                "parent_resume": (parent_record.get("resume")
+                                  if isinstance(parent_record, dict) else None)})
+            run_record["resume"] = resume_info
+
+        def identity(epoch: int) -> dict:
+            return {"config_sha256": config_hash,
+                    "validation_dataset_sha256": validation_hash,
+                    "count": split_proof["validation_records"],
+                    "metric_version": METRIC_VERSION,
+                    "evaluation_config": evaluation_config,
+                    "evaluation_config_sha256": evaluation_hash, "epoch": epoch}
+
+        def payload(epoch: int, *, is_selected: bool) -> dict:
+            metadata = {"dataset_manifest": {"path": str(data.manifest_path),
+                                             "sha256": manifest_hash,
+                                             "verification": "verified_local"},
+                        "dataset_target_scale": target_scale,
+                        "dataset_score_contract": data.score_contract,
+                        "validation_identity": identity(best_epoch if is_selected else epoch),
+                        "run_record": run_record}
+            if is_selected:
+                metadata["selection"] = {
+                    "epoch": best_epoch, "criterion": selection_metric,
+                    "ordering": config["ordering"], "stopping": {"patience": patience},
+                    "history": history}
+            return {"epoch": epoch, "config": config,
+                    "dataset_manifest_sha256": manifest_hash,
+                    "model_state_dict": model.state_dict(),
+                    "optimizer_state_dict": optimizer.state_dict(),
+                    "torch_rng_state": torch.get_rng_state(),
+                    "shuffle_rng_state": order_rng.bit_generator.state,
+                    "history": history, "best_epoch": best_epoch, "best_score": best_score,
+                    "stale_epochs": stale_epochs, "split_proof": split_proof,
+                    "metadata": metadata}
+
+        remaining = (range(start_epoch + 1, epochs + 1)
+                     if patience is None or stale_epochs < patience else ())
+        for epoch in remaining:
+            model.train()
+            # Derived from the epoch alone, so a resumed run uses the same rate.
+            epoch_lr = learning_rate * lr_decay ** (epoch - 1)
+            for group in optimizer.param_groups:
+                group["lr"] = epoch_lr
+            order = order_rng.permutation(data.train_index)
+            if epoch_rows is not None:
+                order = order[:epoch_rows]
+            loss_sum, batches, started = 0.0, 0, time.monotonic()
+            for start in range(0, len(order), batch_size):
+                columns = data.rows(order[start:start + batch_size])
+                targets = torch.from_numpy(blended_targets(
+                    columns["target"], columns["result"], result_weight))
+                optimizer.zero_grad()
+                loss = _training_loss(_predict(model, columns), targets,
+                                      decisive_threshold=decisive_threshold,
+                                      decisive_weight=decisive_weight)
+                loss.backward()
+                optimizer.step()
+                loss_sum += loss.item()
+                batches += 1
+                if batches % LOG_EVERY_BATCHES == 0:
+                    rows = min(start + batch_size, len(order))
+                    log(f"epoch {epoch}: {rows}/{len(order)} rows, "
+                        f"mean loss {loss_sum / batches:.5f}, "
+                        f"{rows / (time.monotonic() - started):.0f} rows/s")
+            validation_metrics = evaluate_packed(model, data, data.validation_index, batch_size)
+            sample_metrics = evaluate_packed(model, data, sample, batch_size)
+            metric = float(validation_metrics[selection_metric])
+            if not math.isfinite(metric):
+                raise ValueError("validation selection metric must be finite")
+            history.append({
+                "epoch": epoch, "validation": validation_metrics, "train_sample": sample_metrics,
+                "training_objective": {"rows": int(len(order)), "batches": batches,
+                                       "learning_rate": epoch_lr,
+                                       "mean_batch_loss": loss_sum / batches,
+                                       "seconds": time.monotonic() - started}})
+            log(f"epoch {epoch}: validation mse {validation_metrics['mse']:.5f} "
+                f"(zero baseline {validation_metrics['zero_baseline']['mse']:.5f}), "
+                f"train-sample mse {sample_metrics['mse']:.5f} "
+                f"(zero baseline {sample_metrics['zero_baseline']['mse']:.5f})")
+            improved = metric < best_score
+            if improved:
+                best_score, best_epoch, stale_epochs = metric, epoch, 0
+            else:
+                stale_epochs += 1
+            saves = {latest: payload(epoch, is_selected=False)}
+            if improved:
+                saves[checkpoint] = payload(epoch, is_selected=True)
+            _publish_torch_payloads(saves)
+            if patience is not None and stale_epochs >= patience:
+                break
+
+        if best_epoch == 0:
+            raise ValueError("training completed without a selected checkpoint")
+        best = torch.load(checkpoint, map_location="cpu", weights_only=False)
+        best["metadata"]["selection"] = {
+            "epoch": best_epoch, "criterion": selection_metric,
+            "ordering": config["ordering"],
+            "stopping": {"patience": patience, "epochs_run": len(history),
+                         "stopped_by_patience": (patience is not None
+                                                 and stale_epochs >= patience)},
+            "history": history}
+        selected = next(entry for entry in history if entry["epoch"] == best_epoch)
+        external_metrics = {"checkpoint_sha256": "", "config_sha256": config_hash,
+                            "dataset_manifest_sha256": manifest_hash,
+                            "validation_dataset_sha256": validation_hash,
+                            "count": split_proof["validation_records"],
+                            "metric_version": METRIC_VERSION,
+                            "evaluation_config": evaluation_config,
+                            "evaluation_config_sha256": evaluation_hash,
+                            "epoch": best_epoch, "selection_metric": selection_metric,
+                            "metrics": selected["validation"]}
+        checkpoint_hash = _publish_torch_and_json(best, external_metrics,
+                                                 checkpoint, metrics_path)
+        return {"metric_version": METRIC_VERSION, "epoch": best_epoch, "seed": seed,
+                "dataset_manifest_sha256": manifest_hash, "split_proof": split_proof,
+                "selection_metric": selection_metric, "history": history,
+                "train_sample": selected["train_sample"],
+                "validation": selected["validation"],
+                "checkpoint_sha256": checkpoint_hash, "metrics_path": str(metrics_path)}
+    finally:
+        torch.set_rng_state(previous_rng)
+        torch.use_deterministic_algorithms(previous_deterministic)
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("dataset", type=Path, help="packed dataset directory")
+    parser.add_argument("checkpoint", type=Path)
+    parser.add_argument("--epochs", type=int, required=True)
+    parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
+    parser.add_argument("--learning-rate", type=float, default=0.001)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--accumulator-size", type=int, choices=(64, 256), default=256)
+    parser.add_argument("--hidden-size", type=int, choices=(16, 32), default=32)
+    parser.add_argument("--result-weight", type=float, default=0.0,
+                        help="blend train targets toward the game result by this weight")
+    parser.add_argument("--epoch-rows", type=int,
+                        help="train on only this many permuted rows per epoch")
+    parser.add_argument("--train-sample-rows", type=int, default=DEFAULT_TRAIN_SAMPLE_ROWS)
+    parser.add_argument("--selection-metric", choices=("mse", "mae"), default="mse")
+    parser.add_argument("--patience", type=int)
+    parser.add_argument("--decisive-threshold", type=float, default=DEFAULT_DECISIVE_THRESHOLD)
+    parser.add_argument("--decisive-weight", type=float, default=DEFAULT_DECISIVE_WEIGHT)
+    parser.add_argument("--tied-perspectives", action="store_true")
+    parser.add_argument("--factorizer", action="store_true")
+    parser.add_argument("--weight-decay", type=float, default=0.0)
+    parser.add_argument("--lr-decay", type=float, default=1.0,
+                        help="multiply the learning rate by this factor after every epoch")
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--new-experiment", action="store_true")
+    args = parser.parse_args(argv)
+    if (args.accumulator_size, args.hidden_size) not in {(64, 16), (256, 32)}:
+        print("training failed: supported dimensions are 64/16 and 256/32", file=sys.stderr)
+        return 2
+    try:
+        report = train_packed(
+            args.dataset, args.checkpoint, epochs=args.epochs, batch_size=args.batch_size,
+            learning_rate=args.learning_rate, seed=args.seed,
+            accumulator_size=args.accumulator_size, hidden_size=args.hidden_size,
+            result_weight=args.result_weight, epoch_rows=args.epoch_rows,
+            train_sample_rows=args.train_sample_rows,
+            selection_metric=args.selection_metric, patience=args.patience,
+            decisive_threshold=args.decisive_threshold,
+            decisive_weight=args.decisive_weight,
+            tied_perspectives=args.tied_perspectives, factorizer=args.factorizer,
+            weight_decay=args.weight_decay, lr_decay=args.lr_decay, resume=args.resume,
+            new_experiment=args.new_experiment,
+            invocation=list(sys.argv if argv is None else [sys.argv[0], *argv]),
+            log=lambda line: print(line, file=sys.stderr, flush=True))
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(f"training failed: {error}", file=sys.stderr)
+        return 2
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
