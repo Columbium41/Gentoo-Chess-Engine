@@ -3,12 +3,14 @@
 #include <cstdint>
 #include <cstddef>
 #include <functional>
+#include <optional>
 #include <thread>
 #include <vector>
 
 #include "chess/move.hpp"
 #include "chess/position.hpp"
 #include "eval/evaluator.hpp"
+#include "nnue/accumulator.hpp"
 #include "search/search_limits.hpp"
 #include "search/transposition_table.hpp"
 
@@ -70,6 +72,12 @@ private:
     const eval::Evaluator* evaluator_ = nullptr;
     EvaluatorState evaluator_state_{};
     bool nnue_rebuild_reference_ = false;
+    // Reused across searches so the accumulator's snapshot stack is
+    // allocated once per network (when the evaluator is set or its network
+    // changes), never inside a search.
+    std::optional<nnue::Accumulator> accumulator_;
+    std::uint64_t accumulator_revision_ = 0;
+    void prepare_accumulator() noexcept;
 
     friend void search(SearchStorage& storage, const SearchLimits& limits);
 #ifdef CHESS_ENGINE_NNUE_TEST_ACCESS

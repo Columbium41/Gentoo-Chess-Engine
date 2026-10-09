@@ -300,7 +300,7 @@ NnueNetwork NnueNetwork::load(const std::filesystem::path& weights) {
 
 namespace {
 
-float evaluate_accumulator(const NetworkParameters& parameters,
+float reference_evaluate_accumulator(const NetworkParameters& parameters,
                            const Accumulator& accumulator,
                            chess::Color side_to_move) {
     std::array<float, kAccumulatorSize * 2U> input{};
@@ -356,6 +356,141 @@ float evaluate_accumulator(const NetworkParameters& parameters,
     return score;
 }
 
+// Each dense row is accumulated in kLanes independent partial sums so the
+// compiler can vectorize it without reassociation flags (-ffast-math).
+// 16 lanes (four 4-wide vectors) measured ~20% faster than 8 or 32 on
+// Apple M1: enough independent multiply-add chains to hide their latency.
+constexpr std::size_t kLanes = 16;
+
+using Lanes = std::array<float, kLanes>;
+
+// bias + tail columns (serial) + lane partial sums (in lane order).
+float finish_row(float bias, const float* weights, const float* input,
+                 std::size_t column, std::size_t size,
+                 const Lanes& lanes) noexcept {
+    float value = bias;
+    for (; column < size; ++column) {
+        value += weights[column] * input[column];
+    }
+    for (const float lane : lanes) {
+        value += lane;
+    }
+    return value;
+}
+
+float dot_row(const float* weights, const float* input, std::size_t size,
+              float bias) noexcept {
+    Lanes lanes{};
+    std::size_t column = 0;
+    for (; column + kLanes <= size; column += kLanes) {
+        for (std::size_t lane = 0; lane < kLanes; ++lane) {
+            lanes[lane] += weights[column + lane] * input[column + lane];
+        }
+    }
+    return finish_row(bias, weights, input, column, size, lanes);
+}
+
+// Computes four consecutive rows at once. Each row performs exactly the
+// arithmetic of dot_row (same lanes, same order), so results are identical;
+// interleaving rows gives the CPU independent multiply-add chains (~1.5x
+// faster on Apple M1). Separate named lane arrays keep the compiler's SLP
+// vectorizer working; a 2-D lane array measured ~2x slower.
+constexpr std::size_t kRows = 4;
+
+void dot_rows(const float* weights, const float* input, std::size_t size,
+              const float* bias, float* out) noexcept {
+    const float* weights0 = weights;
+    const float* weights1 = weights + size;
+    const float* weights2 = weights + 2U * size;
+    const float* weights3 = weights + 3U * size;
+    Lanes lanes0{};
+    Lanes lanes1{};
+    Lanes lanes2{};
+    Lanes lanes3{};
+    std::size_t column = 0;
+    for (; column + kLanes <= size; column += kLanes) {
+        for (std::size_t lane = 0; lane < kLanes; ++lane) {
+            lanes0[lane] += weights0[column + lane] * input[column + lane];
+        }
+        for (std::size_t lane = 0; lane < kLanes; ++lane) {
+            lanes1[lane] += weights1[column + lane] * input[column + lane];
+        }
+        for (std::size_t lane = 0; lane < kLanes; ++lane) {
+            lanes2[lane] += weights2[column + lane] * input[column + lane];
+        }
+        for (std::size_t lane = 0; lane < kLanes; ++lane) {
+            lanes3[lane] += weights3[column + lane] * input[column + lane];
+        }
+    }
+    out[0] = finish_row(bias[0], weights0, input, column, size, lanes0);
+    out[1] = finish_row(bias[1], weights1, input, column, size, lanes1);
+    out[2] = finish_row(bias[2], weights2, input, column, size, lanes2);
+    out[3] = finish_row(bias[3], weights3, input, column, size, lanes3);
+}
+
+// Dense layer: rows in blocks of kRows, remainder one row at a time.
+void dense(const float* weights, const float* bias, const float* input,
+           std::size_t size, std::size_t rows, float* out) noexcept {
+    std::size_t row = 0;
+    for (; row + kRows <= rows; row += kRows) {
+        dot_rows(weights + row * size, input, size, bias + row, out + row);
+    }
+    for (; row < rows; ++row) {
+        out[row] = dot_row(weights + row * size, input, size, bias[row]);
+    }
+}
+
+float evaluate_accumulator(const NetworkParameters& parameters,
+                           const Accumulator& accumulator,
+                           chess::Color side_to_move) {
+    const auto size = parameters.accumulator_size;
+    const auto white = accumulator.values(chess::Color::White);
+    const auto black = accumulator.values(chess::Color::Black);
+    const float* first =
+        (side_to_move == chess::Color::White ? white : black).data();
+    const float* second =
+        (side_to_move == chess::Color::White ? black : white).data();
+    // Only the first 2 * size entries are written and read.
+    alignas(64) std::array<float, kAccumulatorSize * 2U> input;
+    for (std::size_t index = 0; index < size; ++index) {
+        // A NaN propagates through clamp and the dense layers and is caught
+        // by the hidden/output checks below; weights are finite at load.
+        input[index] = std::clamp(first[index], 0.0F, 1.0F);
+        input[size + index] = std::clamp(second[index], 0.0F, 1.0F);
+    }
+
+    const auto input_size = size * 2U;
+    const auto hidden_size = parameters.hidden_size;
+    alignas(64) std::array<float, kHiddenSize> hidden;
+    dense(parameters.linear1.data(), parameters.linear1_bias.data(),
+          input.data(), input_size, hidden_size, hidden.data());
+    for (std::size_t row = 0; row < hidden_size; ++row) {
+        if (!std::isfinite(hidden[row])) {
+            throw std::runtime_error("NNUE hidden layer is non-finite");
+        }
+        hidden[row] = std::clamp(hidden[row], 0.0F, 1.0F);
+    }
+
+    alignas(64) std::array<float, kHiddenSize> second_hidden;
+    dense(parameters.linear2.data(), parameters.linear2_bias.data(),
+          hidden.data(), hidden_size, hidden_size, second_hidden.data());
+    for (std::size_t row = 0; row < hidden_size; ++row) {
+        if (!std::isfinite(second_hidden[row])) {
+            throw std::runtime_error("NNUE output layer is non-finite");
+        }
+        second_hidden[row] = std::clamp(second_hidden[row], 0.0F, 1.0F);
+    }
+
+    const float output =
+        dot_row(parameters.output.data(), second_hidden.data(), hidden_size,
+                parameters.output_bias);
+    const auto score = output * parameters.output_scale;
+    if (!std::isfinite(score)) {
+        throw std::runtime_error("NNUE inference produced a non-finite score");
+    }
+    return score;
+}
+
 Score rounded_score(float value) {
     if (!std::isfinite(value)) {
         throw std::runtime_error("NNUE inference produced a non-finite score");
@@ -384,6 +519,16 @@ float NnueNetwork::evaluate_float(const Accumulator& accumulator,
         throw std::invalid_argument("NNUE accumulator belongs to another network");
     }
     return evaluate_accumulator(parameters_, accumulator, side_to_move);
+}
+
+float reference_evaluate_float(const NnueNetwork& network,
+                               const Accumulator& accumulator,
+                               chess::Color side_to_move) {
+    if (!accumulator.is_compatible(network)) {
+        throw std::invalid_argument("NNUE accumulator belongs to another network");
+    }
+    return reference_evaluate_accumulator(network.parameters(), accumulator,
+                                          side_to_move);
 }
 
 Score NnueNetwork::evaluate(const Accumulator& accumulator,

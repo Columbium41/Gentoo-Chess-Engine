@@ -314,4 +314,82 @@ re-gate candidates on a binary rebuilt from these sources before any
 strength claim. Rebuilding `build-release/` invalidates the current parity
 and gate evidence.
 
+## NNUE inference speed (October 9)
+
+The approved, narrow part of Phase 8 (NNUE inference only; plan
+`plans/2026-10-09-nnue-inference-speed.md`). It uses only the standard
+library, with no intrinsics, no `-ffast-math` or `-march=native`, and no
+change to the weight format. Classical evaluation remains the default.
+
+- **N1, float accumulator with a snapshot stack.** The `double` mirror is
+  gone. A `StateInfo` update copies the parent state into the next slot of a
+  per-accumulator stack and applies the delta there. `restore` pops that
+  slot, so it is bit-exact. The search's accumulator now lives in
+  `SearchStorage` and is reused across searches. Its stack is reserved when
+  the evaluator is set, or at the first search after the network changes,
+  so a search never allocates.
+- **N2, dense layers that vectorize.** Each dense row is summed in 16
+  independent lanes, which clang's SLP vectorizer turns into NEON
+  multiply-adds. The per-element accumulator finiteness checks are removed.
+  The hidden-layer, output-layer, and score checks (and their "non-finite"
+  messages) remain. The original scalar code is kept as the test-only
+  `nnue::reference_evaluate_float`.
+- **N3, fixes found by profiling.** (1) Dense rows are computed four at a
+  time, with the same arithmetic per row as before, so the results are
+  bit-identical to N2. (2) `restore` pops by index instead of copying the
+  parent back. A third change, unordered feature lists, gained less than
+  3% and was reverted.
+
+Evaluations per second from `nnue_transition_test` with
+`networks/packed-20261008/selected.nnue`. Each figure is the median of 3
+runs, and each run reports the median of 5 rounds. Release build on an
+Apple M1.
+
+| Build | Full refresh | Production (StateInfo) | Reference (feature diff) |
+|---|---:|---:|---:|
+| Baseline (`ce2ddacc`) | 69,662 | 73,059 | 70,107 |
+| N1 | 70,078 | 75,769 | 70,807 |
+| N2 (8 lanes, as planned) | 282,470 | 422,936 | 305,946 |
+| N2 (16 lanes, kept) | 320,485 | 512,854 | 347,472 |
+| N3 (final) | 436,519 | 776,541 | 448,238 |
+
+NNUE search at fixed depth (startpos d12, middlegame-development d12,
+kiwipete d10, rook endgame d14; median of 3) went from 85,851 to 491,896
+nodes/s in aggregate (5.7x). Node counts and best moves are identical for
+N2 and N3. On the `tools/nnue_bench.sh` suite, every search has the same
+nodes and best move as the baseline. NPS rose from 73-152k to 408-806k
+(`build-nnue/nnue-bench-{baseline,N1,N2,N3}.tsv`).
+
+Mean depth reached at 500 ms. The sample is 20 positions per phase, drawn
+with seed 0 from the `selected-gate-v2-long-*` PGNs. A position is endgame
+when non-pawn material is at most 13, opening when it is at move 12 or
+earlier, and middlegame otherwise. This method differs from the Track B
+table above, so compare only within this table.
+
+| Evaluator | Opening | Middlegame | Endgame |
+|---|---:|---:|---:|
+| Classical (both builds) | 8.15 | 7.20 | 7.50 |
+| NNUE, baseline | 6.40 | 5.20 | 4.90 |
+| NNUE, final | **9.20** | **7.65** | **7.95** |
+
+Validation matches (`training.match`, 60 games, paired openings from
+`tools/search_ab_openings.epd`, seed 0, W/D/L for engine A):
+
+| Match | A vs B | W / D / L | Score |
+|---|---|---|---:|
+| Equal depth 5 (sanity) | new NNUE vs baseline NNUE | 14 / 34 / 12 | 0.517 |
+| 500 ms, `--depth 99` | new NNUE vs baseline NNUE | 40 / 19 / 1 | 0.825 |
+| 500 ms, `--depth 99` | new NNUE vs new classical | 29 / 22 / 9 | 0.667 |
+
+No match had a crash, an illegal move, or an evaluator fallback. In the
+depth-5 match, the *baseline* engine lost one game on time: it exceeded
+the 30 s per-move limit in a two-queens-versus-king position. Both
+binaries search millions of nodes at depth 5 in that position. The new
+engine finishes in about 9 s; the baseline took over 150 s.
+
+Parity v3 and gate v3 on the rebuilt `build-release/` are in
+[`training/README.md`](training/README.md). **The unchanged gate returned
+`promote`.** Making the network the engine default is still the user's
+decision; classical remains the default.
+
 Planning notes belong in the ignored `plans/` directory.

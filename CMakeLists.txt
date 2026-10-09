@@ -274,6 +274,14 @@ if(BUILD_TESTING)
         CHESS_ENGINE_NNUE_TEST_ACCESS=1)
     add_test(NAME nnue_search_integration COMMAND nnue_search_integration_test)
 
+    add_executable(nnue_inference_equivalence_test
+        tests/nnue/nnue_inference_equivalence_test.cpp)
+    target_link_libraries(nnue_inference_equivalence_test PRIVATE chess_core)
+    target_compile_definitions(nnue_inference_equivalence_test PRIVATE
+        NNUE_REAL_NETWORK_PATH="${CMAKE_CURRENT_SOURCE_DIR}/networks/packed-20261008/selected.nnue")
+    add_test(NAME nnue_inference_equivalence
+        COMMAND nnue_inference_equivalence_test)
+
     set(chess_test_targets
         chess_bitboard_test
         opening_book_test
@@ -298,6 +306,7 @@ if(BUILD_TESTING)
         nnue_export_integration_test
         nnue_transition_test
         nnue_search_integration_test
+        nnue_inference_equivalence_test
     )
     foreach(chess_test_target IN LISTS chess_test_targets)
         if(MSVC)

@@ -763,3 +763,47 @@ evidence (6 unique opening clusters each), not 40 independent games. For
 comparison, the previous candidate (`balanced-v2`, 66,587 training rows)
 scored 0/4 in both short slots and 0 / 1 / 19 in both long slots. No
 candidate is promoted; classical remains the default.
+
+**Re-gate on the faster search (October 9).** After the Track A/B search
+changes (`b8c6ca8`), parity was regenerated (`selected-parity-v2.json`,
+passed; quantization drift 0.061) and the unchanged gate re-run
+(`selected-gate-v2.json`): **rejected**. Short slots (depth 3) 2/2/0 each
+(0.75); long slots (500 ms) 5/4/11 vs champion (0.35) and 6/5/9 vs classical
+(0.425). All probes were solved, with no crashes, illegal moves, forfeits, or
+fallbacks. A separate fixed-depth-5 match scored the candidate 24/10/6
+(0.725) against classical. The network evaluates better at equal depth but
+searches about 3× fewer nodes per second, so equal-time matches stay below
+0.5. No candidate is promoted; classical remains the default.
+
+**Faster NNUE inference: parity v3 and gate v3 (October 9).** After the
+NNUE inference speed work, NNUE evaluation is about 10x faster and NNUE
+search about 5.7x faster (see the root `README.md`, "NNUE inference
+speed"). `build-release/` was rebuilt from those sources and has engine
+sha256 `5b7eef98…`. The weight format and the network are unchanged.
+
+`selected-parity-v3.json` **passes** with all required coverage:
+
+- Quantization drift is 0.061 runtime units (tolerance 1).
+- Maximum integration drift is 1.5e-5 float and 0.499 integer (tolerances
+  1 and 2). In v2 it was 3.0e-5 and 0.499.
+- The transition check passes, including search-rebuild parity.
+- The held-out proof verified 7,547 eligible rows.
+
+`selected-gate-v3.json`, with unchanged settings (4 short games at depth
+3, 20 long games at 500 ms/move, seed 0, 512-ply cap): **decision
+`promote`**, with no rejection reasons.
+
+| Slot | W / D / L | Score | Relative Elo (95% interval) |
+| --- | --- | ---: | --- |
+| short vs champion | 2 / 2 / 0 | 0.75 | +120 (−280 to +280) |
+| short vs classical | 2 / 2 / 0 | 0.75 | +120 (−280 to +280) |
+| long vs champion | 11 / 6 / 3 | 0.70 | +130 (−237 to +446) |
+| long vs classical | 9 / 7 / 4 | 0.625 | +50 (−389 to +446) |
+
+All 4 probes were solved. There were no crashes, illegal moves, time
+forfeits, or evaluator fallbacks. Champion and classical are the same
+engine, so the two long slots are repeated evidence (6 unique opening
+clusters each), and the intervals are wide. The gate's decision is
+`promote`, but this change does not switch the engine default. Making
+`selected.nnue` the default is a separate decision for the user.
+Classical remains the default until then.

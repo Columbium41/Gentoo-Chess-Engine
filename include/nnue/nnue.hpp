@@ -82,4 +82,11 @@ private:
     std::uint64_t revision_ = 0;
 };
 
+// Test-only reference: the original scalar evaluation (per-element
+// accumulator finiteness checks, one serial sum per dense row). The engine
+// never calls it; equivalence tests compare the fast path against it.
+float reference_evaluate_float(const NnueNetwork& network,
+                               const Accumulator& accumulator,
+                               chess::Color side_to_move);
+
 }  // namespace nnue

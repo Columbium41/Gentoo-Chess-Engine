@@ -65,19 +65,21 @@ struct SearchContext {
     std::array<PrincipalVariation, kMaxPly> pv_table{};
     std::array<int, kMaxPly> pv_lengths{};
     std::array<chess::StateInfo, kMaxPly> move_states{};
-    std::optional<nnue::Accumulator> accumulator;
+    // Owned by SearchStorage; null for classical, rebuild-reference, and
+    // failed-NNUE searches.
+    nnue::Accumulator* accumulator = nullptr;
 
     SearchContext(const SearchLimits& search_limits,
                   TranspositionTable* table,
                   const eval::Evaluator* selected_evaluator,
-                  bool nnue_rebuild_reference)
+                  nnue::Accumulator* search_accumulator)
         : limits(search_limits), transposition_table(table),
           evaluator(selected_evaluator) {
         if (evaluator != nullptr && evaluator->nnue_failed()) {
             nnue_failure_seen = true;
-        } else if (!nnue_rebuild_reference && evaluator != nullptr &&
+        } else if (search_accumulator != nullptr && evaluator != nullptr &&
                    evaluator->uses_nnue()) {
-            accumulator.emplace(evaluator->make_accumulator());
+            accumulator = search_accumulator;
         }
         if (limits.move_time) {
             deadline = std::chrono::steady_clock::now() + *limits.move_time;
@@ -119,13 +121,13 @@ Score evaluate_fast(const chess::Position& position, SearchContext& context) {
         return eval::evaluate_classical_fast(position);
     }
     const auto score = context.evaluator->evaluate_fast(
-        position, context.accumulator ? &*context.accumulator : nullptr);
+        position, context.accumulator);
     if (!context.nnue_failure_seen && context.evaluator->nnue_failed()) {
         // The NNUE session failed mid-search; every later evaluation is
         // classical. Drop scores cached under the NNUE contract so the rest
         // of this search (and later searches) cannot reuse them.
         context.nnue_failure_seen = true;
-        context.accumulator.reset();
+        context.accumulator = nullptr;
         if (context.transposition_table != nullptr) {
             context.transposition_table->clear();
         }
@@ -674,7 +676,8 @@ int maximum_depth(const SearchLimits& limits) {
 
 void run_search(chess::Position& position, const SearchLimits& limits,
                 SearchResult& result, TranspositionTable* transposition_table,
-                const eval::Evaluator* evaluator, bool nnue_rebuild_reference) {
+                const eval::Evaluator* evaluator,
+                nnue::Accumulator* accumulator) {
     result.best_move = {};
     result.score = 0;
     result.depth = 0;
@@ -687,7 +690,7 @@ void run_search(chess::Position& position, const SearchLimits& limits,
     result.razor_prunes = 0;
     result.principal_variation.clear();
     SearchContext context(limits, transposition_table, evaluator,
-                          nnue_rebuild_reference);
+                          accumulator);
     position.reserve_history(
         position.history().size() + static_cast<std::size_t>(kMaxPly));
     if (context.accumulator) {
@@ -844,6 +847,31 @@ void SearchStorage::set_evaluator(const eval::Evaluator* evaluator) noexcept {
     }
     evaluator_ = evaluator;
     evaluator_state_ = state;
+    prepare_accumulator();
+}
+
+void SearchStorage::prepare_accumulator() noexcept {
+    static_assert(static_cast<std::size_t>(kMaxPly) <=
+                  nnue::kDefaultSnapshotCapacity);
+    if (evaluator_ == nullptr || !evaluator_->uses_nnue()) {
+        accumulator_.reset();
+        accumulator_revision_ = 0;
+        return;
+    }
+    const auto revision = evaluator_->network_revision();
+    if (accumulator_ && accumulator_revision_ == revision) {
+        return;
+    }
+    // Runs at setup, or at the first search after the network changed.
+    try {
+        accumulator_.emplace(evaluator_->make_accumulator());
+        accumulator_->reserve_snapshots(nnue::kDefaultSnapshotCapacity);
+        accumulator_revision_ = revision;
+    } catch (...) {
+        // Without an accumulator the search evaluates by full refresh.
+        accumulator_.reset();
+        accumulator_revision_ = 0;
+    }
 }
 
 void SearchStorage::resize_transposition_table(std::size_t megabytes) {
@@ -864,7 +892,7 @@ const SearchResult& SearchStorage::result() const noexcept {
 
 SearchResult search(chess::Position position, const SearchLimits& limits) {
     SearchResult result;
-    run_search(position, limits, result, nullptr, nullptr, false);
+    run_search(position, limits, result, nullptr, nullptr, nullptr);
     return result;
 }
 
@@ -875,9 +903,14 @@ void search(SearchStorage& storage, const SearchLimits& limits) {
         storage.evaluator_state_ = state;
     }
     storage.transposition_table_.new_search();
+    storage.prepare_accumulator();
+    nnue::Accumulator* accumulator =
+        storage.nnue_rebuild_reference_ || !storage.accumulator_
+            ? nullptr
+            : &*storage.accumulator_;
     run_search(storage.position_, limits, storage.result_,
                &storage.transposition_table_, storage.evaluator_,
-               storage.nnue_rebuild_reference_);
+               accumulator);
     // A session that failed during this search is recorded so the next
     // search does not clear again; its NNUE-era entries were already dropped.
     storage.evaluator_state_ = SearchStorage::evaluator_state(storage.evaluator_);
