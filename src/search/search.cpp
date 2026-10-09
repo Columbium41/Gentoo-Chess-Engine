@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -22,6 +23,8 @@ constexpr int kMaxPly = 128;
 constexpr int kNullMoveReduction = 2;
 constexpr Score kRazorMargin = 200;
 constexpr Score kFutilityMargin = 100;
+constexpr Score kReverseFutilityMargin = 120;
+constexpr int kReverseFutilityDepth = 3;
 constexpr Score kAspirationWindow = 16;
 constexpr std::uint64_t kDeadlineCheckInterval = 1024;
 // ponytail: bound quiescence extensions at eight plies; replace with
@@ -29,6 +32,20 @@ constexpr std::uint64_t kDeadlineCheckInterval = 1024;
 constexpr int kMaxQuiescencePly = 8;
 
 using PrincipalVariation = std::array<chess::Move, kMaxPly>;
+
+// Late-move reductions grow with log(depth) * log(move index).
+std::array<std::array<int, 64>, 64> make_reductions() {
+    std::array<std::array<int, 64>, 64> table{};
+    for (int depth = 1; depth < 64; ++depth) {
+        for (int index = 1; index < 64; ++index) {
+            table[static_cast<std::size_t>(depth)]
+                 [static_cast<std::size_t>(index)] = static_cast<int>(
+                0.75 + std::log(depth) * std::log(index) / 2.25);
+        }
+    }
+    return table;
+}
+const auto kReductions = make_reductions();
 
 struct SearchContext {
     const SearchLimits& limits;
@@ -285,6 +302,8 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
             }
         }
     }
+    Score static_eval = 0;
+    bool have_static_eval = false;
     if (allow_null_move && depth >= 3 && !pv_node &&
         beta < eval::kMateScore - kMaxPly &&
         !in_check &&
@@ -295,8 +314,11 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
             context.pv_table[static_cast<std::size_t>(ply + 1)];
         auto& null_pv_length =
             context.pv_lengths[static_cast<std::size_t>(ply + 1)];
+        // Deeper nodes reduce the null-move search more; a depth below 1
+        // falls through to quiescence.
+        const int null_reduction = kNullMoveReduction + depth / 4;
         const auto null_score = -negamax(
-            position, depth - 1 - kNullMoveReduction, -beta, -beta + 1,
+            position, depth - 1 - null_reduction, -beta, -beta + 1,
             ply + 1, context, null_pv, null_pv_length, false);
         unmake_null_move(position, null_state);
         if (context.stopped) {
@@ -307,14 +329,26 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
             return beta;
         }
     }
-    Score static_eval = 0;
-    bool have_static_eval = false;
+    // Reverse futility: at shallow non-PV nodes, a static eval far above
+    // beta is returned without searching.
+    if (!pv_node && !in_check && depth <= kReverseFutilityDepth && ply > 1 &&
+        beta < eval::kMateScore - kMaxPly) {
+        if (!have_static_eval) {
+            static_eval = evaluate_fast(position, context);
+            have_static_eval = true;
+        }
+        if (static_eval - kReverseFutilityMargin * depth >= beta) {
+            return static_eval;
+        }
+    }
     // Heuristic pruning is limited to non-PV shallow non-root nodes. PV nodes
     // and the first two plies always search every candidate, and razoring first
     // searches tactical moves in quiescence.
     if (!pv_node && !in_check && depth <= 2 && ply > 1) {
-        static_eval = evaluate_fast(position, context);
-        have_static_eval = true;
+        if (!have_static_eval) {
+            static_eval = evaluate_fast(position, context);
+            have_static_eval = true;
+        }
         if (static_eval + kRazorMargin * depth <= alpha) {
             auto& razor_pv =
                 context.pv_table[static_cast<std::size_t>(ply + 1)];
@@ -338,22 +372,38 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
     Score best_score = -kInfinity;
     chess::Move best_move{};
     bool found_move = false;
+    ExchangeCache exchange_cache;
     for (std::uint16_t index = 0; index < moves.size; ++index) {
         context.move_ordering.hash_move = hash_move;
-        pick_next_move(position, moves, context.move_ordering, ply, index);
+        pick_next_move(position, moves, context.move_ordering, ply, index,
+                       &exchange_cache);
         const auto move = moves.moves[index];
         const auto quiet = !is_capture(position, move) &&
                            move.promotion == chess::PieceType::None;
-        const bool reduced = quiet && !in_check && depth >= 3 && index >= 3;
-        auto& state = context.move_states[static_cast<std::size_t>(ply)];
-        make_search_move(position, move, state, context);
-        const bool gives_check = position.in_check(chess::opposite(side));
-        if (have_static_eval && quiet && !gives_check &&
-            static_eval + kFutilityMargin * depth <= alpha) {
+        const bool reducible = quiet && !in_check && depth >= 3 && index >= 3;
+        int reduction = 0;
+        if (reducible) {
+            reduction = kReductions[static_cast<std::size_t>(
+                std::min(depth, 63))][std::min<std::size_t>(index, 63U)];
+            if (pv_node) {
+                reduction -= 1;
+            }
+            reduction = std::clamp(reduction, 0, depth - 2);
+        }
+        const bool reduced = reduction > 0;
+        // Same pruning decision as before, but tested before making the
+        // move: the cheap score test runs first, and gives_check only for
+        // moves that would otherwise be pruned.
+        // depth <= 2 keeps futility where it was before reverse futility
+        // started computing the static eval at depth 3.
+        if (have_static_eval && quiet && depth <= 2 &&
+            static_eval + kFutilityMargin * depth <= alpha &&
+            !chess::gives_check(position, move)) {
             ++context.futility_prunes;
-            unmake_search_move(position, move, state, context);
             continue;
         }
+        auto& state = context.move_states[static_cast<std::size_t>(ply)];
+        make_search_move(position, move, state, context);
         auto& child_pv =
             context.pv_table[static_cast<std::size_t>(ply + 1)];
         auto& child_length =
@@ -363,7 +413,7 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
             score = -negamax(position, depth - 1, -beta, -alpha, ply + 1,
                              context, child_pv, child_length);
         } else {
-            const auto reduced_depth = depth - 1 - (reduced ? 1 : 0);
+            const auto reduced_depth = depth - 1 - reduction;
             if (reduced) {
                 ++context.lmr_reductions;
             }
@@ -428,9 +478,12 @@ Score quiescence(chess::Position& position, Score alpha, Score beta, int ply,
 
     const auto side = position.side_to_move();
     const bool in_check = position.in_check(side);
-    const auto legal_moves = chess::generate_legal_moves(position);
-    if (legal_moves.size == 0) {
-        return terminal_score(position, legal_moves, ply);
+    // One generation pass: it reports whether any legal move exists (for the
+    // terminal test) and returns the full legal list when in check.
+    bool has_legal_moves = false;
+    auto moves = chess::generate_quiescence_moves(position, has_legal_moves);
+    if (!has_legal_moves) {
+        return in_check ? -eval::kMateScore + ply : 0;
     }
     if (position.halfmove_clock() >= chess::kFiftyMoveRuleHalfmoves) {
         return 0;
@@ -441,8 +494,6 @@ Score quiescence(chess::Position& position, Score alpha, Score beta, int ply,
     if (eval::is_insufficient_material(position)) {
         return 0;
     }
-
-    auto moves = chess::generate_quiescence_moves(position);
 
     if (ply >= kMaxPly - 1) {
         return evaluate_fast(position, context);
@@ -466,10 +517,19 @@ Score quiescence(chess::Position& position, Score alpha, Score beta, int ply,
     }
 
     context.move_ordering.hash_move = std::nullopt;
+    ExchangeCache exchange_cache;
     for (std::uint16_t index = 0; index < moves.size; ++index) {
         context.move_ordering.hash_move = std::nullopt;
-        pick_next_move(position, moves, context.move_ordering, ply, index);
+        pick_next_move(position, moves, context.move_ordering, ply, index,
+                       &exchange_cache);
         const auto move = moves.moves[index];
+        // Skip captures that lose material by swap-list SEE. Promotions and
+        // quiet checking moves are never skipped, and nothing is skipped in
+        // check (every evasion is searched).
+        if (!in_check && move.promotion == chess::PieceType::None &&
+            is_capture(position, move) && see(position, move) < 0) {
+            continue;
+        }
         auto& state = context.move_states[static_cast<std::size_t>(ply)];
         make_search_move(position, move, state, context);
 

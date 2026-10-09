@@ -1,6 +1,9 @@
 #include "search/move_ordering.hpp"
 
 #include <algorithm>
+#include <optional>
+
+#include "chess/bitboard.hpp"
 
 namespace search {
 
@@ -39,16 +42,24 @@ Score promotion_gain(const chess::Move& move) {
 
 Score static_exchange_evaluation(const chess::Position& position,
                                  const chess::Move& move) {
-    // A bounded one-recapture estimate. It distinguishes an undefended
-    // capture from a likely recapture without recursive move generation.
-    // copy_without_history intentionally leaves history_ empty, so make_move
-    // cannot grow a vector on this hot path.
-    auto after_capture = position.copy_without_history();
-    chess::StateInfo state;
-    chess::make_move(after_capture, move, state);
+    // A bounded one-recapture estimate, computed without copying the
+    // position: after the capture, can the opponent recapture on `to`?
+    // Equivalent to making the move and testing whether `to` is attacked by
+    // the side then to move: `from` is vacated, `to` is occupied, and the
+    // captured piece (on `to`, or behind it for en passant) is removed.
+    const auto them = chess::opposite(position.side_to_move());
+    auto captured_square = move.to;
+    if (move.flag == chess::MoveFlag::EnPassant) {
+        captured_square = chess::make_square(chess::file_of(move.to),
+                                             chess::rank_of(move.from));
+    }
+    const auto occupied =
+        (position.occupancy() & ~chess::square_bit(move.from) &
+         ~chess::square_bit(captured_square)) |
+        chess::square_bit(move.to);
     const auto gain = captured_value(position, move) + promotion_gain(move);
-    if (!chess::is_square_attacked(after_capture, move.to,
-                                   after_capture.side_to_move())) {
+    if (!chess::is_square_attacked(position, move.to, them, occupied,
+                                   chess::square_bit(captured_square))) {
         return gain;
     }
     return gain - move_values[static_cast<std::size_t>(
@@ -57,12 +68,22 @@ Score static_exchange_evaluation(const chess::Position& position,
 
 Score move_order_score(const chess::Position& position,
                        const chess::Move& move,
-                       const MoveOrderingState& state, int ply) {
+                       const MoveOrderingState& state, int ply,
+                       ExchangeCache* cache, std::uint16_t slot) {
     if (state.hash_move && same_move(move, *state.hash_move)) {
         return 1'000'000'000;
     }
     if (is_capture(position, move)) {
-        const auto exchange = static_exchange_evaluation(position, move);
+        Score exchange = 0;
+        if (cache != nullptr && cache->known[slot]) {
+            exchange = cache->value[slot];
+        } else {
+            exchange = static_exchange_evaluation(position, move);
+            if (cache != nullptr) {
+                cache->value[slot] = exchange;
+                cache->known[slot] = true;
+            }
+        }
         if (exchange >= 0) {
             return 100'000'000 + exchange;
         }
@@ -88,24 +109,24 @@ Score move_order_score(const chess::Position& position,
 void order_moves(const chess::Position& position, chess::MoveList& moves,
                  const MoveOrderingState& state, int ply) {
     for (std::uint16_t index = 0; index < moves.size; ++index) {
-        pick_next_move(position, moves, state, ply, index);
+        pick_next_move(position, moves, state, ply, index, nullptr);
     }
 }
 
 void pick_next_move(const chess::Position& position, chess::MoveList& moves,
                     const MoveOrderingState& state, int ply,
-                    std::uint16_t index) {
+                    std::uint16_t index, ExchangeCache* cache) {
     if (index >= moves.size) {
         return;
     }
 
     auto best_index = index;
     auto best_score = move_order_score(position, moves.moves[index], state,
-                                       ply);
+                                       ply, cache, index);
     for (auto candidate = static_cast<std::uint16_t>(index + 1U);
          candidate < moves.size; ++candidate) {
-        const auto score =
-            move_order_score(position, moves.moves[candidate], state, ply);
+        const auto score = move_order_score(position, moves.moves[candidate],
+                                            state, ply, cache, candidate);
         if (score > best_score) {
             best_index = candidate;
             best_score = score;
@@ -113,7 +134,84 @@ void pick_next_move(const chess::Position& position, chess::MoveList& moves,
     }
     if (best_index != index) {
         std::swap(moves.moves[index], moves.moves[best_index]);
+        if (cache != nullptr) {
+            std::swap(cache->value[index], cache->value[best_index]);
+            std::swap(cache->known[index], cache->known[best_index]);
+        }
     }
+}
+
+Score see(const chess::Position& position, const chess::Move& move) {
+    using chess::PieceType;
+    constexpr std::array<PieceType, 6> order{
+        PieceType::Pawn, PieceType::Knight, PieceType::Bishop,
+        PieceType::Rook, PieceType::Queen, PieceType::King};
+    // Exchange values: a king "captured" ends the sequence in the capturer's
+    // favour, so a king never recaptures onto a defended square.
+    constexpr Score kKingExchangeValue = 10'000;
+    const auto exchange_value = [](PieceType type) {
+        return type == PieceType::King
+                   ? kKingExchangeValue
+                   : move_values[static_cast<std::size_t>(type)];
+    };
+    std::array<Score, 32> gain{};
+    int depth = 0;
+    auto occupied = position.occupancy();
+    auto side = position.side_to_move();
+    // The piece standing on `to` after the capture (the promoted piece for a
+    // promotion).
+    Score on_square = move.promotion != PieceType::None
+                          ? exchange_value(move.promotion)
+                          : exchange_value(chess::piece_type(
+                                position.piece_at(move.from)));
+    gain[0] = captured_value(position, move) + promotion_gain(move);
+    occupied &= ~chess::square_bit(move.from);
+    if (move.flag == chess::MoveFlag::EnPassant) {
+        occupied &= ~chess::square_bit(chess::make_square(
+            chess::file_of(move.to), chess::rank_of(move.from)));
+    }
+    chess::Bitboard used = chess::square_bit(move.from);
+    side = chess::opposite(side);
+    while (depth + 1 < static_cast<int>(gain.size())) {
+        // Least valuable attacker of `side` that still sees `move.to`.
+        std::optional<chess::Square> attacker;
+        PieceType attacker_type = PieceType::None;
+        for (const auto type : order) {
+            auto candidates = position.pieces(side, type) & occupied & ~used;
+            while (candidates != 0) {
+                const auto from = chess::pop_lsb(candidates);
+                // Test this one piece: exclude all other candidate attackers.
+                const auto others =
+                    (occupied & ~used) & ~chess::square_bit(from);
+                if (chess::is_square_attacked(position, move.to, side,
+                                              occupied, others | used)) {
+                    attacker = from;
+                    attacker_type = type;
+                    break;
+                }
+            }
+            if (attacker) {
+                break;
+            }
+        }
+        if (!attacker) {
+            break;
+        }
+        ++depth;
+        gain[static_cast<std::size_t>(depth)] =
+            on_square - gain[static_cast<std::size_t>(depth - 1)];
+        on_square = exchange_value(attacker_type);
+        occupied &= ~chess::square_bit(*attacker);
+        used |= chess::square_bit(*attacker);
+        side = chess::opposite(side);
+    }
+    while (depth > 0) {
+        gain[static_cast<std::size_t>(depth - 1)] =
+            -std::max(-gain[static_cast<std::size_t>(depth - 1)],
+                      gain[static_cast<std::size_t>(depth)]);
+        --depth;
+    }
+    return gain[0];
 }
 
 void record_quiet_cutoff(const chess::Position& position,

@@ -222,4 +222,96 @@ See
 The completed implementation and campaign report is
 [`networks/nnue-improvements-20260929/report.md`](networks/nnue-improvements-20260929/report.md).
 
+## Search speed (Track A)
+
+Track A (October 9) removed redundant work from search hot paths without
+changing search results: copy-free one-recapture SEE (A1), one SEE per capture
+per node (A2), a single quiescence move-generation pass (A3), pin-aware
+legality that skips make/unmake for most moves when not in check (A4), and an
+exact `gives_check` used for quiescence checks and for futility pruning before
+the move is made (A5). The `search_equivalence` golden test
+(`tests/search/search_golden.tsv`, recorded from the unmodified search) and
+`chess_legality_equivalence` (fast legality, quiescence lists, and
+`gives_check` against make/unmake on up to 32,000 random-walk positions)
+enforce bit-identical behavior.
+
+Classical fixed-depth benchmark (`tools/search_speed_positions.epd`, Release,
+`build-search/`), median NPS of three runs per configuration. Node counts and
+best moves are identical in every run of every configuration. Another engine
+match was running on the machine, so absolute NPS is noisy; ratios are the
+useful signal.
+
+| Position | Depth | Nodes | Best move | Baseline NPS | A5 NPS | Speedup |
+|---|---:|---:|---|---:|---:|---:|
+| startpos | 7 | 116,652 | b1c3 | 190,425 | 456,331 | 2.40x |
+| middlegame-development | 6 | 126,585 | c1g5 | 165,746 | 433,753 | 2.62x |
+| kiwipete | 5 | 228,402 | e2a6 | 138,614 | 361,840 | 2.61x |
+| qgd-structure | 6 | 126,952 | b2b4 | 180,338 | 465,551 | 2.58x |
+| rook-endgame | 10 | 177,941 | b4f4 | 330,248 | 605,317 | 1.83x |
+| pawn-endgame | 16 | 693,317 | e2e4 | 844,465 | 943,725 | 1.12x |
+
+Most of the gain comes from A3 (about 1.3x) and A4 (about 1.7x on top); A1 and
+A2 are neutral within noise, and A5 adds up to about 15%. With the
+`packed-20261008` NNUE candidate, `tools/nnue_bench.sh` reports identical
+nodes and best moves for every search; wall time drops about 2-16% (typically
+about 11%) because NNUE evaluation dominates. Search speed is not strength
+evidence, and NNUE parity must be regenerated on a rebuilt binary before any
+gate run.
+
+## Search speed and pruning (October 2026)
+
+Track B (October 9) changed search behavior on top of Track A. Each task was
+matched against the previous accepted binary with `tools/search_ab.sh`
+(engine A = new, 100 games, 200 ms/move, paired openings, seed 0) and
+accepted at score >= 0.53 with no crashes, illegal moves, or time forfeits.
+`tools/search_ab_openings.epd` has 30 distinct positions (the curated PGN
+yields only 30 distinct 6-16-ply positions, not the planned 40).
+`training.match` defaults to `--depth 3`, which together with a move time
+caps every move at depth 3; `tools/search_ab.sh` therefore passes
+`--depth 64` so the 200 ms move time governs.
+
+| Task | Change | New vs previous (W/D/L) | Score | Decision |
+|---|---|---|---:|---|
+| B1 | Swap-list `see()`; quiescence skips losing captures | 31/59/10 vs Track A | 0.605 | accepted |
+| B2 | Reverse futility (depth <= 3, margin 120/ply) | 31/50/19 vs B1 | 0.560 | accepted |
+| B3 | Logarithmic late-move reductions | 28/57/15 vs B2 | 0.565 | accepted |
+| B4 | Late move pruning (6/10/16 quiet moves at depth 1/2/3) | not run | - | rejected: changed the `pruning_regression` best move for "aspiration-window swing" (f3g5 -> f3e5) and broke the TT-reuse equivalence in `transposition_table` |
+| B5 | Null-move reduction `2 + depth / 4` | 23/64/13 vs B3 | 0.550 | accepted |
+
+All matches had zero crashes, illegal moves, and time forfeits. Cumulative
+results for the final binary (Track A + B1, B2, B3, B5), 100 games each:
+32/57/11 (0.605) against the Track A binary, and 58/42/0 (0.790) against the
+pre-plan baseline. Classical evaluation remained the default throughout.
+
+Fixed-depth classical benchmark (`tools/search_speed_positions.epd`), median
+of three runs. Track A keeps nodes identical; Track B reduces them:
+
+| Position | Depth | Nodes baseline/A | Nodes final | NPS baseline | NPS Track A | NPS final | Time baseline -> final |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| startpos | 7 | 116,652 | 54,474 | 190,425 | 456,331 | 467,768 | 612 -> 116 ms |
+| middlegame-development | 6 | 126,585 | 31,367 | 165,746 | 433,753 | 413,296 | 763 -> 75 ms |
+| kiwipete | 5 | 228,402 | 37,698 | 138,614 | 361,840 | 341,875 | 1647 -> 110 ms |
+| qgd-structure | 6 | 126,952 | 36,612 | 180,338 | 465,551 | 458,314 | 703 -> 79 ms |
+| rook-endgame | 10 | 177,941 | 90,717 | 330,248 | 605,317 | 599,438 | 538 -> 151 ms |
+| pawn-endgame | 16 | 693,317 | 397,414 | 844,465 | 943,725 | 886,711 | 821 -> 448 ms |
+
+Mean depth reached at 500 ms (20 positions per phase sampled from the
+`packed-20261008` long-gate PGNs):
+
+| Evaluator | Phase | Baseline | Track A | Final |
+|---|---|---:|---:|---:|
+| classical | opening | 5.00 | 6.00 | 7.85 |
+| classical | middlegame | 4.55 | 5.40 | 6.90 |
+| classical | endgame | 5.00 | 5.85 | 7.25 |
+| NNUE | opening | 4.80 | 4.90 | 6.35 |
+| NNUE | middlegame | 4.35 | 4.45 | 6.30 |
+| NNUE | endgame | 4.00 | 4.05 | 4.95 |
+
+The NNUE benchmark with the final binary completes with no blockers and has
+the same two pre-existing wrong tactical moves as the baseline. These are
+search results, not NNUE strength evidence: regenerate NNUE parity and
+re-gate candidates on a binary rebuilt from these sources before any
+strength claim. Rebuilding `build-release/` invalidates the current parity
+and gate evidence.
+
 Planning notes belong in the ignored `plans/` directory.

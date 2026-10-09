@@ -71,6 +71,16 @@ chess::Move find_move(const chess::Position& position, chess::Square from,
     return {};
 }
 
+void test_see_values_through_ordering() {
+    // Rxh5 wins an undefended pawn; Qxd5 loses the queen to ...exd5.
+    auto position = position_from_fen("4k3/8/4p3/3p3p/8/8/3Q4/K6R w - - 0 1");
+    auto moves = chess::generate_legal_moves(position);
+    search::MoveOrderingState state;
+    search::order_moves(position, moves, state, 0);
+    assert(moves.moves[0].to == chess::make_square(7, 4));
+    assert(moves.moves[moves.size - 1U].to == chess::make_square(3, 4));
+}
+
 }  // namespace
 
 int main() {
@@ -106,4 +116,6 @@ int main() {
     assert(same_move(quiet_moves.moves[0], hash_move));
     assert(same_move(quiet_moves.moves[1], killer_move));
     assert(same_move(quiet_moves.moves[2], history_move));
+
+    test_see_values_through_ordering();
 }

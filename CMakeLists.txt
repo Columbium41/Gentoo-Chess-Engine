@@ -137,6 +137,16 @@ if(BUILD_TESTING)
 
     add_test(NAME chess_perft COMMAND chess_perft_test)
 
+    add_executable(chess_legality_equivalence_test
+        tests/chess/legality_equivalence_test.cpp
+    )
+    target_compile_features(chess_legality_equivalence_test PRIVATE cxx_std_20)
+    target_include_directories(chess_legality_equivalence_test PRIVATE include)
+    target_link_libraries(chess_legality_equivalence_test PRIVATE chess_core)
+
+    add_test(NAME chess_legality_equivalence
+             COMMAND chess_legality_equivalence_test)
+
     add_executable(chess_position_invariant_test
         tests/chess/position_invariant_test.cpp
     )
@@ -186,6 +196,18 @@ if(BUILD_TESTING)
 
     add_test(NAME pruning_regression COMMAND pruning_regression_test)
 
+    add_executable(search_equivalence_test
+        tests/search/search_equivalence_test.cpp
+    )
+    target_compile_features(search_equivalence_test PRIVATE cxx_std_20)
+    target_include_directories(search_equivalence_test PRIVATE include)
+    target_compile_definitions(search_equivalence_test PRIVATE
+        GOLDEN_POSITIONS_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/search/search_golden_positions.epd"
+        GOLDEN_RESULTS_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/search/search_golden.tsv"
+    )
+    target_link_libraries(search_equivalence_test PRIVATE chess_core)
+    add_test(NAME search_equivalence COMMAND search_equivalence_test)
+
     add_executable(transposition_table_test
         tests/search/transposition_table_test.cpp
     )
@@ -198,6 +220,10 @@ if(BUILD_TESTING)
     add_executable(move_ordering_test tests/search/move_ordering_test.cpp)
     target_link_libraries(move_ordering_test PRIVATE chess_core)
     add_test(NAME move_ordering COMMAND move_ordering_test)
+
+    add_executable(see_test tests/search/see_test.cpp)
+    target_link_libraries(see_test PRIVATE chess_core)
+    add_test(NAME see COMMAND see_test)
 
     add_executable(search_controller_test tests/search/search_controller_test.cpp)
     target_link_libraries(search_controller_test PRIVATE chess_core)
@@ -253,13 +279,16 @@ if(BUILD_TESTING)
         opening_book_test
         chess_fen_test
         chess_perft_test
+        chess_legality_equivalence_test
         chess_position_invariant_test
         chess_search_allocation_test
         chess_classical_evaluator_test
         chess_search_test
         pruning_regression_test
+        search_equivalence_test
         transposition_table_test
         move_ordering_test
+        see_test
         search_controller_test
         uci_options_test
         uci_book_test
