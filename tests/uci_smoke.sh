@@ -47,7 +47,7 @@ PY
 awk '
 function fail() { failed = 1; exit }
 function info_line(line) {
-    return line ~ /^info depth [1-9][0-9]* score cp -?[0-9]+ nodes [0-9]+ pv [a-h][1-8][a-h][1-8][qrbn]?( [a-h][1-8][a-h][1-8][qrbn]?)*$/
+    return line ~ /^info depth [1-9][0-9]* seldepth [0-9]+ score cp -?[0-9]+ nodes [0-9]+ pv [a-h][1-8][a-h][1-8][qrbn]?( [a-h][1-8][a-h][1-8][qrbn]?)*$/
 }
 /^info string (build type|evaluator) / { next }
 $0 == "info string evaluator_status backend classical fallback_evals 0" { next }

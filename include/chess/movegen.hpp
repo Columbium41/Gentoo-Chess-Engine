@@ -14,6 +14,13 @@ struct MoveList {
 
 MoveList generate_pseudo_legal_moves(const Position& position);
 MoveList generate_legal_moves(Position& position);
+// Captures, en passant, promotions, and (when include_quiet_checks) quiet
+// checking moves; every legal move when in check. has_legal_moves reports
+// whether the side to move has any legal move. The two-argument overload
+// includes quiet checks.
+MoveList generate_quiescence_moves(Position& position,
+                                    bool& has_legal_moves,
+                                    bool include_quiet_checks);
 MoveList generate_quiescence_moves(Position& position,
                                     bool& has_legal_moves);
 MoveList generate_quiescence_moves(Position& position);

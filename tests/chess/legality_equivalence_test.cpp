@@ -82,6 +82,28 @@ void check_position(chess::Position& position) {
         chess::generate_quiescence_moves(position, has_legal_moves);
     assert(has_legal_moves == (slow.size != 0U));
     assert_same_list(quiescence, reference_quiescence(position, slow));
+
+    // Without quiet checks: the reference list filtered to tactical moves
+    // (every legal move when in check), with the same has_legal_moves.
+    bool has_legal_without_checks = !has_legal_moves;
+    const auto without_checks = chess::generate_quiescence_moves(
+        position, has_legal_without_checks, false);
+    assert(has_legal_without_checks == has_legal_moves);
+    const auto reference = reference_quiescence(position, slow);
+    if (position.in_check(side)) {
+        assert_same_list(without_checks, reference);
+    } else {
+        chess::MoveList tactical_only;
+        for (std::uint16_t i = 0; i < reference.size; ++i) {
+            const auto move = reference.moves[i];
+            if (move.flag == chess::MoveFlag::Capture ||
+                move.flag == chess::MoveFlag::EnPassant ||
+                move.flag == chess::MoveFlag::Promotion) {
+                tactical_only.moves[tactical_only.size++] = move;
+            }
+        }
+        assert_same_list(without_checks, tactical_only);
+    }
 }
 
 }  // namespace

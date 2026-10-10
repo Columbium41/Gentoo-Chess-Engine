@@ -35,6 +35,13 @@ struct SearchResult {
     std::uint32_t lmr_reductions = 0;
     std::uint32_t futility_prunes = 0;
     std::uint32_t razor_prunes = 0;
+    // Diagnostics only (not part of search_equivalence goldens): quiescence
+    // nodes, those entered in check, the deepest quiescence ply, and the
+    // deepest ply reached by any node (selective depth).
+    std::uint64_t quiescence_nodes = 0;
+    std::uint64_t quiescence_in_check_nodes = 0;
+    int max_quiescence_ply = 0;
+    int max_ply = 0;
     std::vector<chess::Move> principal_variation;
 };
 

@@ -44,7 +44,7 @@ def until(expected):
             assert line == 'info string evaluator classical' or line.startswith(
                 'info string evaluator nnue file '), line
         elif line.startswith('info '):
-            assert re.fullmatch(r'info depth \d+ score (?:cp -?\d+|mate -?\d+) nodes \d+ pv(?: [a-h][1-8][a-h][1-8][qrbn]?)+', line), line
+            assert re.fullmatch(r'info depth \d+ seldepth \d+ score (?:cp -?\d+|mate -?\d+) nodes \d+ pv(?: [a-h][1-8][a-h][1-8][qrbn]?)+', line), line
             if ' score mate ' in line:
                 mate_scores.append(line)
         else:

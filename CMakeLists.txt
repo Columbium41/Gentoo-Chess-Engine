@@ -208,6 +208,14 @@ if(BUILD_TESTING)
     target_link_libraries(search_equivalence_test PRIVATE chess_core)
     add_test(NAME search_equivalence COMMAND search_equivalence_test)
 
+    add_executable(search_explosion_test
+        tests/search/search_explosion_test.cpp
+    )
+    target_compile_features(search_explosion_test PRIVATE cxx_std_20)
+    target_include_directories(search_explosion_test PRIVATE include)
+    target_link_libraries(search_explosion_test PRIVATE chess_core)
+    add_test(NAME search_explosion COMMAND search_explosion_test)
+
     add_executable(transposition_table_test
         tests/search/transposition_table_test.cpp
     )
@@ -294,6 +302,7 @@ if(BUILD_TESTING)
         chess_search_test
         pruning_regression_test
         search_equivalence_test
+        search_explosion_test
         transposition_table_test
         move_ordering_test
         see_test

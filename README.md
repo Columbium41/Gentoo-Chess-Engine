@@ -393,3 +393,64 @@ Parity v3 and gate v3 on the rebuilt `build-release/` are in
 decision; classical remains the default.
 
 Planning notes belong in the ignored `plans/` directory.
+
+## Quiescence explosion fix (October 2026)
+
+Plan: `plans/2026-10-09-queen-ending-search-explosion.md`. In heavy-queen
+positions the search spent almost all of its nodes in quiescence. A depth-4
+search of `8/8/8/8/8/5q2/2k4K/1q6 b` (mate in one) took 1.89M nodes.
+Instrumentation (new `SearchResult` counters `quiescence_nodes`,
+`quiescence_in_check_nodes`, `max_quiescence_ply`, `max_ply`; UCI `info` now
+reports `seldepth`) showed the cause. `generate_quiescence_moves` added quiet
+checks at every quiescence ply, so check, evasion, check, ... repeated up to
+the 8-ply cap. Quiescence was 99.2–100% of nodes in the pathological
+positions and about half of those nodes were in check. In the controls it
+was 72–87%, with few in-check nodes.
+
+Two fixes were accepted:
+
+- **F1.** Quiet checks are generated only at the first quiescence ply
+  (`generate_quiescence_moves(position, has_legal_moves, include_quiet_checks)`;
+  the two-argument overload is unchanged). In-check nodes still search every
+  evasion.
+- **F2.** Mate-distance pruning in `negamax` (non-root), applied before the
+  TT bound's `alpha_original` is captured.
+
+Depth-4 classical search (`tools/search_explosion_positions.epd`; times in
+ms from `build-qsearch/explosion-*.json`, 16 MB TT, Apple M1 Release):
+
+| Position | Nodes before | Nodes after | Q-nodes before → after | Seldepth | Time before → after |
+|---|---:|---:|---:|---:|---:|
+| two-queens mate in one | 1,890,190 | 267 | 1,889,977 → 100 | 10 → 4 | 2,499 → 0.2 |
+| hanging-rook probe | 189,640 | 1,621 | 189,498 → 1,470 | 12 → 6 | 193 → 1.8 |
+| two queens vs king | 5,642,482 | 2,978 | 5,642,199 → 2,635 | 12 → 4 | 6,492 → 3.0 |
+| queen + rook vs king | 9,698,885 | 23,741 | 9,697,973 → 21,867 | 12 → 6 | 11,784 → 28 |
+| queen vs rook (d5) | 314,661 | 8,063 | 313,756 → 7,060 | 16 → 9 | 415 → 11 |
+| queen vs king (d6) | 7,135,158 | 46,279 | 7,130,350 → 39,603 | 14 → 8 | 6,854 → 47 |
+| control middlegame (d6) | 31,367 | 30,678 | 24,812 → 24,116 | 15 → 15 | 75 → 74 |
+| control startpos (d7) | 54,474 | 44,630 | 41,070 → 31,533 | 16 → 14 | 118 → 96 |
+| control rook endgame (d10) | 90,717 | 45,871 | 79,062 → 32,788 | 20 → 17 | 151 → 80 |
+
+NNUE (`networks/packed-20261008/selected.nnue`) shows the same pattern. For
+example, the hanging-rook probe went from 777,345 to 2,003 nodes. Queen +
+rook vs king no longer reports a mate score at depth 4 (29,989 → 1,642).
+The old score came from long quiescence check chains. The classical speed
+bench (`tools/search_speed_positions.epd`, median of 3) went from 648,282
+nodes in 990 ms to 590,471 nodes in 846 ms.
+
+A/B matches (`tools/search_ab.sh`, classical 100 games at 200 ms/move; NNUE
+60 games at 500 ms/move, `--depth 99`, paired openings, seed 0). Results are
+W/D/L for the new engine. No match had crashes, illegal moves, or time
+forfeits.
+
+| Fix | Opponent | Classical | NNUE |
+|---|---|---|---|
+| F1 | baseline | 50/47/3, 0.735 | 23/35/2, 0.675 |
+| F2 | F1 | 29/43/28, 0.505 | 13/31/16, 0.475 |
+
+All four gate probes in `tools/match_positions.epd` are still solved by both
+evaluators. The NNUE tactical bench keeps its 2 pre-existing failures. The
+new `search_explosion` test sets node budgets at 2× the final counts (534
+and 3,242). `build-release/` was not rebuilt. The current parity v3 and gate
+v3 promotion evidence belongs to that binary (`5b7eef98…`). Rebuilding it
+with these changes requires regenerating parity and re-running the gate.

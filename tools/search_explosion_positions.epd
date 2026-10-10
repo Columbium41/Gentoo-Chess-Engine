@@ -1,0 +1,10 @@
+# Pathological heavy-queen positions and controls for quiescence-explosion work.
+8/8/8/8/8/5q2/2k4K/1q6 b - - 0 1; id "two-queens-mate-in-one"; depth 4;
+3r2k1/8/8/8/8/8/8/3Q2K1 w - - 0 1; id "hanging-rook-probe"; depth 4;
+6k1/8/8/8/8/8/1Q6/K3Q3 w - - 0 1; id "two-queens-vs-king"; depth 4;
+8/8/8/4k3/8/8/2Q5/4K2R w - - 0 1; id "queen-rook-vs-king"; depth 4;
+8/6k1/8/8/3q4/8/5R2/6K1 b - - 0 1; id "queen-vs-rook"; depth 5;
+4k3/8/8/8/8/8/8/3QK3 w - - 0 1; id "queen-vs-king"; depth 6;
+r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 0 1; id "control-middlegame"; depth 6;
+rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1; id "control-startpos"; depth 7;
+8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1; id "control-rook-endgame"; depth 10;

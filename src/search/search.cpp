@@ -58,6 +58,10 @@ struct SearchContext {
     std::uint32_t lmr_reductions = 0;
     std::uint32_t futility_prunes = 0;
     std::uint32_t razor_prunes = 0;
+    std::uint64_t quiescence_nodes = 0;
+    std::uint64_t quiescence_in_check_nodes = 0;
+    int max_quiescence_ply = 0;
+    int max_ply = 0;
     bool stopped = false;
     bool nnue_failure_seen = false;
     std::optional<std::chrono::steady_clock::time_point> deadline;
@@ -266,6 +270,16 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
     }
     if (!context.enter_node()) {
         return 0;
+    }
+    context.max_ply = std::max(context.max_ply, ply);
+
+    // Mate-distance pruning: no line from here can be better than mating
+    // next move or worse than being mated now. Applied before alpha_original
+    // is captured, so TT bounds describe the narrowed window.
+    alpha = std::max(alpha, -eval::kMateScore + ply);
+    beta = std::min(beta, eval::kMateScore - ply - 1);
+    if (alpha >= beta) {
+        return alpha;
     }
 
     auto moves = chess::generate_legal_moves(position);
@@ -477,13 +491,23 @@ Score quiescence(chess::Position& position, Score alpha, Score beta, int ply,
     if (!context.enter_node()) {
         return 0;
     }
+    ++context.quiescence_nodes;
+    context.max_ply = std::max(context.max_ply, ply);
+    context.max_quiescence_ply =
+        std::max(context.max_quiescence_ply, quiescence_ply);
 
     const auto side = position.side_to_move();
     const bool in_check = position.in_check(side);
+    if (in_check) {
+        ++context.quiescence_in_check_nodes;
+    }
     // One generation pass: it reports whether any legal move exists (for the
     // terminal test) and returns the full legal list when in check.
     bool has_legal_moves = false;
-    auto moves = chess::generate_quiescence_moves(position, has_legal_moves);
+    // Quiet checking moves only at the first quiescence ply: chaining
+    // check -> evasion -> check explodes in heavy-queen positions.
+    auto moves = chess::generate_quiescence_moves(position, has_legal_moves,
+                                                  quiescence_ply == 0);
     if (!has_legal_moves) {
         return in_check ? -eval::kMateScore + ply : 0;
     }
@@ -526,7 +550,7 @@ Score quiescence(chess::Position& position, Score alpha, Score beta, int ply,
                        &exchange_cache);
         const auto move = moves.moves[index];
         // Skip captures that lose material by swap-list SEE. Promotions and
-        // quiet checking moves are never skipped, and nothing is skipped in
+        // quiet checking moves (first quiescence ply only) are never skipped, and nothing is skipped in
         // check (every evasion is searched).
         if (!in_check && move.promotion == chess::PieceType::None &&
             is_capture(position, move) && see(position, move) < 0) {
@@ -688,6 +712,10 @@ void run_search(chess::Position& position, const SearchLimits& limits,
     result.lmr_reductions = 0;
     result.futility_prunes = 0;
     result.razor_prunes = 0;
+    result.quiescence_nodes = 0;
+    result.quiescence_in_check_nodes = 0;
+    result.max_quiescence_ply = 0;
+    result.max_ply = 0;
     result.principal_variation.clear();
     SearchContext context(limits, transposition_table, evaluator,
                           accumulator);
@@ -806,6 +834,10 @@ void run_search(chess::Position& position, const SearchLimits& limits,
     result.lmr_reductions = context.lmr_reductions;
     result.futility_prunes = context.futility_prunes;
     result.razor_prunes = context.razor_prunes;
+    result.quiescence_nodes = context.quiescence_nodes;
+    result.quiescence_in_check_nodes = context.quiescence_in_check_nodes;
+    result.max_quiescence_ply = context.max_quiescence_ply;
+    result.max_ply = context.max_ply;
     if (result.principal_variation.capacity() <
         static_cast<std::size_t>(best_pv_length)) {
         result.principal_variation.reserve(

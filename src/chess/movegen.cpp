@@ -606,7 +606,8 @@ MoveList generate_legal_moves(Position& position) {
 }
 
 MoveList generate_quiescence_moves(Position& position,
-                                   bool& has_legal_moves) {
+                                   bool& has_legal_moves,
+                                   bool include_quiet_checks) {
     const auto side = position.side_to_move();
     if (position.in_check(side)) {
         const auto legal = generate_legal_moves(position);
@@ -625,22 +626,30 @@ MoveList generate_quiescence_moves(Position& position,
             move.flag == MoveFlag::EnPassant ||
             move.flag == MoveFlag::Promotion;
         bool legal = legal_without_make(position, pins, move);
-        if (!legal) {
+        // Without quiet checks, a quiet move needs the full legality test
+        // only until some legal move is known (for has_legal_moves).
+        if (!legal &&
+            (tactical_move || include_quiet_checks || !has_legal_moves)) {
             StateInfo state;
             make_move(position, move, state);
             legal = !position.in_check(side);
             unmake_move(position, move, state);
         }
-        const bool checking =
-            legal && !tactical_move && gives_check(position, move);
         if (legal) {
             has_legal_moves = true;
         }
+        const bool checking = include_quiet_checks && legal &&
+                              !tactical_move && gives_check(position, move);
         if (legal && (tactical_move || checking)) {
             push_move(tactical, move);
         }
     }
     return tactical;
+}
+
+MoveList generate_quiescence_moves(Position& position,
+                                   bool& has_legal_moves) {
+    return generate_quiescence_moves(position, has_legal_moves, true);
 }
 
 MoveList generate_quiescence_moves(Position& position) {

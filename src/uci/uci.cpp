@@ -392,7 +392,8 @@ bool parse_go_tokens(const Tokens& tokens, chess::Color side,
 void report_search(const search::SearchResult& result, bool terminal,
                    std::ostream& protocol) {
     if (result.depth > 0 && !result.principal_variation.empty()) {
-        protocol << "info depth " << result.depth << " score ";
+        protocol << "info depth " << result.depth << " seldepth "
+                 << result.max_ply << " score ";
         constexpr auto mate_threshold = eval::kMateScore - 1000;
         if (result.score >= mate_threshold) {
             protocol << "mate "
