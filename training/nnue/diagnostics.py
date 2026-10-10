@@ -17,8 +17,8 @@ import chess.engine
 from ..artifacts import publish_artifacts, validate_artifact_paths
 from ..run_record import build_run_record
 from ..uci_activation import (
-    EvaluatorFallbackError, check_info_for_fallback, require_no_fallback,
-    verify_engine_activation, verify_no_runtime_fallback)
+    EvaluatorFallbackError, check_info_for_fallback, classical_option,
+    require_no_fallback, verify_engine_activation, verify_no_runtime_fallback)
 from .network_manifest import verify_network_manifest
 
 
@@ -552,6 +552,8 @@ def run_diagnostics(candidate: Path, manifest: Path, classical_engine: Path,
             requested = {"Hash": 16, "Threads": 1}
             if network is not None:
                 requested["NNUEFile"] = str(network.resolve())
+            else:
+                requested.update(classical_option(engine))
             engine.configure(requested)
             engine.ping()
             activation = verify_engine_activation(engine, network, timeout=timeout)

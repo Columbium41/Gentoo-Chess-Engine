@@ -17,9 +17,16 @@ search API, transposition tables, move ordering, and validated pruning. The
 UCI runtime supports positions, bounded and asynchronous search, stop/quit
 handling, clocks, and the single-threaded `Hash`, `Threads`, `NNUEFile`,
 `OwnBook`, and `BookFile` configuration options. `NNUEFile` accepts the
-versioned little-endian quantized NNUE format. Classical evaluation remains the
-default; a valid file explicitly selects a candidate, and an empty option
-restores classical evaluation. Every unpromoted network is experimental.
+versioned little-endian quantized NNUE format. Since October 10 the default is
+the promoted NNUE network: `chess_engine` loads the file named by the CMake
+cache variable `CHESS_DEFAULT_NNUE_FILE` at startup (by default
+`networks/packed-20261008/selected.nnue`, which stays outside Git) and
+advertises it as the `NNUEFile` default. An empty `NNUEFile` selects classical
+evaluation, and another valid file selects that network. If the default file
+is missing or invalid, the engine prints one `nnue default unavailable: ...`
+line on stderr and starts classical with an empty default. Configure with
+`-DCHESS_DEFAULT_NNUE_FILE=` to build a classical-default engine. See
+"NNUE default (October 10)".
 
 ## Opening books
 
@@ -201,8 +208,9 @@ measured candidate status are documented in
 [`training/README.md`](training/README.md) and
 [`docs/nnue-improvements-sep-29-implementation.md`](docs/nnue-improvements-sep-29-implementation.md).
 
-NNUE inference and training/export tooling are implemented; classical
-evaluation remains the default and no network has been promoted. Phase 6 and
+NNUE inference and training/export tooling are implemented. Until October 10
+classical evaluation was the default and no network had been promoted (see
+"NNUE default (October 10)"). Phase 6 and
 Phase 7 implementation completion does not imply strength-gate acceptance.
 The frozen `balanced-v2` candidate showed mixed held-out results: its master
 sign accuracy improved slightly while MSE regressed, and its challenge-set
@@ -389,8 +397,8 @@ engine finishes in about 9 s; the baseline took over 150 s.
 
 Parity v3 and gate v3 on the rebuilt `build-release/` are in
 [`training/README.md`](training/README.md). **The unchanged gate returned
-`promote`.** Making the network the engine default is still the user's
-decision; classical remains the default.
+`promote`.** The user later made the network the engine default; see
+"NNUE default (October 10)".
 
 Planning notes belong in the ignored `plans/` directory.
 
@@ -454,3 +462,64 @@ new `search_explosion` test sets node budgets at 2× the final counts (534
 and 3,242). `build-release/` was not rebuilt. The current parity v3 and gate
 v3 promotion evidence belongs to that binary (`5b7eef98…`). Rebuilding it
 with these changes requires regenerating parity and re-running the gate.
+
+## NNUE default (October 10)
+
+The promoted network `networks/packed-20261008/selected.nnue` is now the
+engine default. Before switching, `build-release/` was rebuilt from
+`0cbea60` (the quiescence fix), and the candidate was re-checked on that
+binary (engine sha256 `cefb66ad…`):
+
+- **Parity v4** passes (quantization drift 0.061 runtime units, tolerance 1;
+  7,547 held-out rows; transition and search-rebuild checks pass).
+- **Gate v4**, unchanged settings: **`promote`**. Short slots 1/1/2 and
+  1/1/2 (W/D/L, depth 3, 4 games each); long slots 12/5/3 (0.725) and
+  17/3/0 (0.925) at 500 ms/move. All 4 probes solved; no crashes, illegal
+  moves, time forfeits, or fallbacks. Only the long slots have a score
+  threshold (≥ 0.5).
+- **Confirmation match**: NNUE vs classical on the same binary, 100 games,
+  500 ms/move, `--depth 99`, 30 paired openings
+  (`tools/search_ab_openings.epd`, 20 repeated), seed 0: **70 / 18 / 12,
+  score 0.79**, +235 Elo (95% interval +38 to +714; per-opening score
+  interval 0.556–1.0). No crashes, illegal moves, forfeits, or fallbacks;
+  82 games ended in checkmate and 18 in threefold repetition.
+
+**Mechanism.** `UciController` takes an optional default network path.
+`main.cpp` passes `chess::build_info::default_nnue_file`, generated from the
+CMake cache variable `CHESS_DEFAULT_NNUE_FILE`, which is also part of the
+build identity. The controller tries the file once, on its first `run`.
+If it loads, it becomes the advertised `NNUEFile` default; if it does not,
+the engine reports one stderr diagnostic and starts classical. Loading the
+42 MB network takes about 0.4 s at startup. Library users who construct
+`UciController{}` still get classical.
+
+**Harnesses.** Every tool that treated "no `NNUEFile`" as classical now
+requests classical explicitly with an empty `NNUEFile`:
+`training.uci_activation.classical_option` (used by `training.match`,
+`training.strength_gate`, `training.nnue.diagnostics`, and
+`training.nnue.loss_replay`; engines without the option, such as Stockfish,
+are left alone), the self-play `UciEngine` (and so
+`training.generate_positions`), and the classical benchmark
+`tools/bench.sh`. The UCI smoke and stop tests also pin classical. Scoring
+and gate rules are unchanged; only the classical request was added.
+
+**Evidence on the default binary** (engine sha256 `383db88d…`):
+
+- Search output (depth, nodes, score, PV, best move) at depth 7 is identical
+  to the gated `cefb66ad…` binary on the 13 positions in
+  `tools/bench_positions.epd` and `tools/search_explosion_positions.epd`,
+  for both evaluators.
+- **Parity v5** passes with the same numbers as v4.
+- **Gate v5**, unchanged settings: **`promote`**. Short slots 1/1/2 and
+  1/1/2; long slots 13/2/5 (0.70) and 15/4/1 (0.85). All 4 probes solved;
+  no crashes, illegal moves, forfeits, or fallbacks. Every game confirmed
+  NNUE for the candidate and classical for the opponent.
+- Debug and Release CTest pass 28/28 (new `uci_default_nnue` test, added
+  only when the default file exists). The Python suite passes 405/406
+  (including 2 new tests); the one error, the `test_export` historical
+  dataset reference, also fails on the unmodified tree because a local
+  dataset manifest is missing.
+
+Caveats: champion and classical are still the same engine in the gate, so
+the two long slots are repeated evidence, and every result is at
+500 ms/move. Longer time controls are unmeasured.

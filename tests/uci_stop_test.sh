@@ -57,6 +57,15 @@ def barrier(expected_count):
     assert bestmoves == expected_count, (bestmoves, expected_count)
 
 try:
+    # Pin classical; a build whose default network is missing says so once.
+    send('setoption name NNUEFile value')
+    barrier(0)
+    try:
+        startup = err.get(timeout=0.2)
+    except queue.Empty:
+        pass
+    else:
+        assert startup.startswith('nnue default unavailable: '), startup
     send('position startpos')
     send('go infinite')
     # Repeated ready responses must arrive while the search remains active.

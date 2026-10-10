@@ -38,7 +38,7 @@ import chess
 import chess.engine
 import chess.pgn
 
-from ..uci_activation import verify_engine_activation
+from ..uci_activation import classical_option, verify_engine_activation
 from .diagnostics import (
     _completed_analysis, _material_trajectory, _material_units, _reset_engine, _static_eval,
 )
@@ -339,6 +339,8 @@ def open_engine(path: Path, network: Path | None, timeout: float):
     options = {"Hash": 16, "Threads": 1}
     if network is not None:
         options["NNUEFile"] = str(Path(network).resolve())
+    else:
+        options.update(classical_option(engine))
     try:
         engine.configure(options)
         engine.ping()

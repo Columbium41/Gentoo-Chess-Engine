@@ -34,6 +34,27 @@ class MatchHelpersTest(unittest.TestCase):
             {"NNUEFile": str(Path("candidate.nnue").resolve())},
         ])
 
+    def test_classical_side_clears_a_default_network(self):
+        # An engine that declares NNUEFile may start on a default network, so
+        # the classical side must request classical explicitly.
+        args = match.build_parser().parse_args([
+            "--engine-a", "a", "--engine-b", "b", "--engine-a-nnue-file", "candidate.nnue",
+        ])
+        chess, engine, pgn = fake_runtime(["e2e4"], engine_options=("NNUEFile",))
+        old_activation = match._activation
+        match._activation = lambda _engine, network, _timeout: {"status": "confirmed" if network else "legacy/unconfirmed-classical",
+                                                      "evaluator": "nnue" if network else "classical"}
+        try:
+            result = match.run_game(chess, engine, pgn, Path("a"), Path("b"),
+                                    1, False, args)
+        finally:
+            match._activation = old_activation
+        self.assertFalse(result["crash"])
+        self.assertCountEqual(engine.configured, [
+            {"NNUEFile": str(Path("candidate.nnue").resolve())},
+            {"NNUEFile": ""},
+        ])
+
     def test_illegal_move_is_recorded_separately_from_crash(self):
         args = match.build_parser().parse_args(["--engine-a", "a", "--engine-b", "b"])
         chess, engine, pgn = fake_runtime(["illegal"])
@@ -550,7 +571,8 @@ class MatchHelpersTest(unittest.TestCase):
         self.assertEqual(len(list(game.mainline_moves())), 1)
 
 
-def fake_runtime(moves, initial_fen="startpos", play_error=None, outcomes_after=None):
+def fake_runtime(moves, initial_fen="startpos", play_error=None, outcomes_after=None,
+                 engine_options=()):
     class Board:
         def __init__(self, fen=None):
             self._fen = fen or "startpos"; self.turn = True; self.move_stack = []
@@ -565,6 +587,7 @@ def fake_runtime(moves, initial_fen="startpos", play_error=None, outcomes_after=
     class Engine:
         def __init__(self): self.configured = []
         id = {"name": "chess-engine"}
+        options = frozenset(engine_options)
         def configure(self, options): self.configured.append(options); engine.configured.append(options)
         def play(self, board, limit):
             engine.play_calls += 1

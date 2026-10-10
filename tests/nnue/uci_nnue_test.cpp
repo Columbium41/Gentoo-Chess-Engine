@@ -246,6 +246,59 @@ void assert_uci_reports_search_specific_fallback() {
     assert(count(diagnostics.str(), "nnue failure: ") == 1U);
     std::filesystem::remove(queen);
 }
+// A controller's default network loads once, on its first run, and is the
+// advertised NNUEFile default; an empty NNUEFile still selects classical.
+void assert_default_network(const std::filesystem::path& path) {
+    const auto active_path = active(path);
+    uci::UciController controller{path};
+    std::ostringstream protocol;
+    std::ostringstream diagnostics;
+    std::istringstream input("uci\nisready\neval\nquit\n");
+    assert(controller.run(input, protocol, diagnostics) == 0);
+    assert(protocol.str().find("option name NNUEFile type string default " +
+                               path.string() + "\n") != std::string::npos);
+    assert(protocol.str().find("info string evaluator nnue file " + active_path +
+                               "\nreadyok\n") != std::string::npos);
+    assert(protocol.str().find("contract nnue-v1\n") != std::string::npos);
+    assert(controller.options().nnue_file == path.string());
+    assert(diagnostics.str().empty());
+
+    protocol.str("");
+    std::istringstream clear("setoption name NNUEFile value\nisready\nquit\n");
+    assert(controller.run(clear, protocol, diagnostics) == 0);
+    assert(protocol.str().find("info string evaluator classical\nreadyok\n") !=
+           std::string::npos);
+
+    // A later run keeps the explicit classical choice; the default is not
+    // reloaded, but it is still what the option advertises.
+    protocol.str("");
+    std::istringstream again("uci\nisready\nquit\n");
+    assert(controller.run(again, protocol, diagnostics) == 0);
+    assert(protocol.str().find("info string evaluator classical\nreadyok\n") !=
+           std::string::npos);
+    assert(protocol.str().find("option name NNUEFile type string default " +
+                               path.string() + "\n") != std::string::npos);
+    assert(diagnostics.str().empty());
+
+    // A missing default is diagnosed once and the engine starts classical
+    // with an empty advertised default.
+    const auto missing = std::filesystem::path(path.string() + ".missing");
+    uci::UciController fallback{missing};
+    protocol.str("");
+    std::istringstream ready("uci\nisready\nquit\n");
+    assert(fallback.run(ready, protocol, diagnostics) == 0);
+    assert(protocol.str().find("option name NNUEFile type string default "
+                               "<empty>\n") != std::string::npos);
+    assert(protocol.str().find("info string evaluator classical\nreadyok\n") !=
+           std::string::npos);
+    assert(fallback.options().nnue_file.empty());
+    assert(count(diagnostics.str(), "nnue default unavailable: ") == 1U);
+    assert(diagnostics.str().find(missing.string()) != std::string::npos);
+    assert(diagnostics.str().find("; using classical\n") != std::string::npos);
+    std::istringstream quit("quit\n");
+    assert(fallback.run(quit, protocol, diagnostics) == 0);
+    assert(count(diagnostics.str(), "nnue default unavailable: ") == 1U);
+}
 }  // namespace
 
 int main() {
@@ -318,6 +371,7 @@ int main() {
     assert(protocol.str().find("score cp -10000") != std::string::npos);
     assert(protocol.str().find("score mate ") == std::string::npos);
 
+    assert_default_network(path);
     assert_uci_reports_runtime_fallback(path);
     assert_uci_reports_search_specific_fallback();
 

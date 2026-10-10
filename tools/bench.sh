@@ -78,6 +78,8 @@ def run_position(engine, fen, depth):
         process.stdin.write("uci\n")
         process.stdin.flush()
         read_until(process, lambda line: line == "uciok")
+        # This is the classical benchmark; the engine may default to NNUE.
+        process.stdin.write("setoption name NNUEFile value\n")
         process.stdin.write("isready\n")
         process.stdin.flush()
         read_until(process, lambda line: line == "readyok")

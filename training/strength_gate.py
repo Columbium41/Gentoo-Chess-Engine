@@ -19,8 +19,8 @@ from training.artifacts import publish_artifacts, validate_artifact_paths
 from training.nnue.network_manifest import verify_network_manifest
 from training.nnue.parity import verify_parity_report
 from training.uci_activation import (
-    EvaluatorFallbackError, check_info_for_fallback, verify_engine_activation,
-    verify_no_runtime_fallback)
+    EvaluatorFallbackError, check_info_for_fallback, classical_option,
+    verify_engine_activation, verify_no_runtime_fallback)
 from training.run_record import build_run_record
 
 
@@ -147,8 +147,10 @@ def probe(engine_path, network_path, positions, timeout_ms):
     results = []
     engine = chess.engine.SimpleEngine.popen_uci(str(engine_path), timeout=timeout_ms / 1000)
     try:
-        if network_path is not None:
-            engine.configure({"NNUEFile": str(network_path.resolve())})
+        options = ({"NNUEFile": str(network_path.resolve())}
+                   if network_path is not None else classical_option(engine))
+        if options:
+            engine.configure(options)
         engine.ping()
         activation = verify_engine_activation(
             engine, network_path, timeout=timeout_ms / 1000.0)

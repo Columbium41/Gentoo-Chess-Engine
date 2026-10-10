@@ -56,7 +56,7 @@ protocol_line == 1 && $0 != "id name chess-engine" { fail() }
 protocol_line == 2 && $0 != "id author chess-engine" { fail() }
 protocol_line == 3 && $0 != "option name Hash type spin default 16 min 1 max 1024" { fail() }
 protocol_line == 4 && $0 != "option name Threads type spin default 1 min 1 max 1" { fail() }
-protocol_line == 5 && $0 != "option name NNUEFile type string default <empty>" { fail() }
+protocol_line == 5 && $0 !~ /^option name NNUEFile type string default [^ ].*$/ { fail() }
 protocol_line == 6 && $0 != "option name OwnBook type check default false" { fail() }
 protocol_line == 7 && $0 != "option name BookFile type string default <empty>" { fail() }
 protocol_line == 8 && $0 != "uciok" { fail() }
@@ -71,6 +71,8 @@ protocol_line == 16 && $0 != "bestmove 0000" { fail() }
 END { exit failed || protocol_line != 16 }
 ' "$output"
 
+# The transcript selects classical explicitly; a build whose default network
+# is missing reports that once at startup.
 expected_diagnostics='invalid option: unknown option or value out of range
 invalid position: illegal move e2e5'
-[ "$(cat "$diagnostics")" = "$expected_diagnostics" ]
+[ "$(grep -v '^nnue default unavailable: ' "$diagnostics")" = "$expected_diagnostics" ]

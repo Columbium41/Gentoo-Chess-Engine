@@ -26,12 +26,15 @@ namespace uci {
 
 namespace {
 
-void write_identification(std::ostream& protocol) {
+void write_identification(std::ostream& protocol,
+                          std::string_view default_nnue_file) {
     protocol << "id name chess-engine\n"
              << "id author chess-engine\n"
              << "option name Hash type spin default 16 min 1 max 1024\n"
              << "option name Threads type spin default 1 min 1 max 1\n"
-             << "option name NNUEFile type string default <empty>\n"
+             << "option name NNUEFile type string default "
+             << (default_nnue_file.empty() ? "<empty>" : default_nnue_file)
+             << '\n'
              << "option name OwnBook type check default false\n"
              << "option name BookFile type string default <empty>\n"
              << "uciok\n"
@@ -456,6 +459,23 @@ bool parse_go(std::string_view command, chess::Color side,
     return true;
 }
 
+bool UciController::load_nnue(const std::string& file, std::string& error) {
+    try {
+        auto network = std::make_shared<const nnue::NnueNetwork>(
+            nnue::WeightFile::load_network(file));
+        evaluator_.set_nnue(std::move(network));
+    } catch (const std::exception& exception) {
+        error = exception.what();
+        return false;
+    }
+    fallback_diagnosed_ = false;
+    std::error_code path_error;
+    auto active_path = std::filesystem::absolute(file, path_error);
+    active_nnue_file_ =
+        (path_error ? std::filesystem::path(file) : active_path).lexically_normal();
+    return true;
+}
+
 int UciController::run(std::istream& input, std::ostream& protocol,
                        std::ostream& diagnostics) {
     auto position = chess::Position::startpos();
@@ -488,6 +508,21 @@ int UciController::run(std::istream& input, std::ostream& protocol,
         const std::lock_guard lock(protocol_mutex);
         diagnostics << "invalid " << kind << ": " << error << '\n';
     };
+    // The startup network is tried once per controller, on the first run, and
+    // becomes the advertised default only if it loads.
+    if (!default_nnue_file_.empty()) {
+        const auto file = std::exchange(default_nnue_file_, {}).string();
+        std::string error;
+        if (load_nnue(file, error)) {
+            options_.nnue_file = file;
+            default_nnue_option_ = file;
+            search_controller.new_game();
+        } else {
+            diagnostics << "nnue default unavailable: " << sanitized(file)
+                        << ": " << sanitized(error) << "; using classical\n"
+                        << std::flush;
+        }
+    }
     std::string line;
     while (std::getline(input, line)) {
         const auto tokens = split(line);
@@ -509,7 +544,7 @@ int UciController::run(std::istream& input, std::ostream& protocol,
 
         if (tokens[0] == "uci" && tokens.size() == 1) {
             const std::lock_guard lock(protocol_mutex);
-            write_identification(protocol);
+            write_identification(protocol, default_nnue_option_);
         } else if (tokens[0] == "isready" && tokens.size() == 1) {
             const std::lock_guard lock(protocol_mutex);
             protocol << "info string build type " << chess::build_info::type
@@ -575,22 +610,9 @@ int UciController::run(std::istream& input, std::ostream& protocol,
                     evaluator_.clear_nnue();
                     fallback_diagnosed_ = false;
                     active_nnue_file_.clear();
-                } else {
-                    try {
-                        auto network = std::make_shared<const nnue::NnueNetwork>(
-                            nnue::WeightFile::load_network(candidate.nnue_file));
-                        evaluator_.set_nnue(std::move(network));
-                        fallback_diagnosed_ = false;
-                        std::error_code path_error;
-                        auto active_path = std::filesystem::absolute(
-                            candidate.nnue_file, path_error);
-                        active_nnue_file_ =
-                            (path_error ? std::filesystem::path(candidate.nnue_file)
-                                        : active_path).lexically_normal();
-                    } catch (const std::exception& exception) {
-                        diagnose("option", exception.what());
-                        continue;
-                    }
+                } else if (!load_nnue(candidate.nnue_file, error)) {
+                    diagnose("option", error);
+                    continue;
                 }
                 search_controller.new_game();
             }

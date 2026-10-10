@@ -9,6 +9,7 @@ import chess.engine
 from training.uci_activation import (
     DEFAULT_ACTIVATION_TIMEOUT,
     EvaluatorFallbackError,
+    classical_option,
     is_fallback_record,
     parse_evaluator_status,
     require_no_fallback,
@@ -52,6 +53,15 @@ def _fake_engine(root: Path, network: Path, *, status: bool = True) -> Path:
 
 
 class UciActivationTests(unittest.TestCase):
+    def test_classical_option_clears_nnue_only_when_the_engine_declares_it(self):
+        class Engine:
+            def __init__(self, options):
+                self.options = options
+
+        self.assertEqual(classical_option(Engine({"NNUEFile": None})), {"NNUEFile": ""})
+        self.assertEqual(classical_option(Engine({"EvalFile": None})), {})
+        self.assertEqual(classical_option(object()), {})
+
     def test_default_timeout_is_bounded_and_rejects_nonpositive_or_nonfinite_values(self):
         self.assertTrue(0 < DEFAULT_ACTIVATION_TIMEOUT < float("inf"))
         for timeout in (0, -1, float("inf"), float("nan"), None):

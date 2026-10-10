@@ -16,16 +16,16 @@ try:
     from training.nnue.network_manifest import verify_network_manifest
     from training.artifacts import publish_artifacts, validate_artifact_paths
     from training.uci_activation import (
-        EvaluatorFallbackError, check_info_for_fallback, verify_engine_activation,
-        verify_no_runtime_fallback)
+        EvaluatorFallbackError, check_info_for_fallback, classical_option,
+        verify_engine_activation, verify_no_runtime_fallback)
     from training.run_record import build_run_record
 except ModuleNotFoundError:
     # Support the documented ``python training/match.py`` invocation.
     from nnue.network_manifest import verify_network_manifest
     from artifacts import publish_artifacts, validate_artifact_paths
     from uci_activation import (
-        EvaluatorFallbackError, check_info_for_fallback, verify_engine_activation,
-        verify_no_runtime_fallback)
+        EvaluatorFallbackError, check_info_for_fallback, classical_option,
+        verify_engine_activation, verify_no_runtime_fallback)
     from run_record import build_run_record
 
 
@@ -188,6 +188,8 @@ def configure_engine(engine, args, side=None):
                if side else args.nnue_file)
     if network is not None:
         options["NNUEFile"] = str(network.resolve())
+    else:
+        options.update(classical_option(engine))
     if options:
         engine.configure(options)
 

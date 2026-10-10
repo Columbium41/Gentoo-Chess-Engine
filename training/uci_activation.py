@@ -27,6 +27,19 @@ class EvaluatorFallbackError(RuntimeError):
     """The engine replaced requested NNUE evaluation with classical fallback."""
 
 
+def classical_option(engine: Any) -> dict[str, str]:
+    """Options that select classical evaluation on ``engine``.
+
+    The engine may load a default network at startup, so classical must be
+    requested with an empty ``NNUEFile``. Engines without that option, such as
+    a Stockfish teacher, need nothing.
+    """
+    try:
+        return {"NNUEFile": ""} if "NNUEFile" in engine.options else {}
+    except (AttributeError, TypeError):
+        return {}
+
+
 def parse_evaluator_status(line: str) -> dict[str, object] | None:
     """Parse one ``info string evaluator_status`` record, or return None."""
     match = EVALUATOR_STATUS.fullmatch(line.strip())

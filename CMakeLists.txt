@@ -30,12 +30,20 @@ set(CHESS_ENGINE_BUILD_TYPE "${CMAKE_BUILD_TYPE}")
 if(CHESS_ENGINE_BUILD_TYPE STREQUAL "")
     set(CHESS_ENGINE_BUILD_TYPE "unknown")
 endif()
+# The network chess_engine loads at startup. It stays outside Git; when the
+# file is missing the engine reports a diagnostic and plays classical.
+# An empty value makes classical the default.
+set(CHESS_DEFAULT_NNUE_FILE
+    "${CMAKE_CURRENT_SOURCE_DIR}/networks/packed-20261008/selected.nnue"
+    CACHE FILEPATH "NNUE network loaded at startup (empty: classical)")
+string(REPLACE "\\" "\\\\" CHESS_DEFAULT_NNUE_LITERAL "${CHESS_DEFAULT_NNUE_FILE}")
+string(REPLACE "\"" "\\\"" CHESS_DEFAULT_NNUE_LITERAL "${CHESS_DEFAULT_NNUE_LITERAL}")
 string(SHA256 CHESS_ENGINE_BUILD_ID
-    "${CMAKE_CXX_COMPILER_ID}|${CMAKE_CXX_COMPILER_VERSION}|${CMAKE_CXX_COMPILER_TARGET}|${CMAKE_SYSTEM_NAME}|${CMAKE_OSX_ARCHITECTURES}|cxx_std_20|${CMAKE_CXX_FLAGS}|${CMAKE_CXX_FLAGS_${CHESS_ENGINE_BUILD_TYPE_UPPER}}|${CHESS_ENGINE_WARNING_FLAGS}|${CHESS_ENGINE_BUILD_TYPE}|${CHESS_ENGINE_RUNTIME_CONTENTS}")
+    "${CMAKE_CXX_COMPILER_ID}|${CMAKE_CXX_COMPILER_VERSION}|${CMAKE_CXX_COMPILER_TARGET}|${CMAKE_SYSTEM_NAME}|${CMAKE_OSX_ARCHITECTURES}|cxx_std_20|${CMAKE_CXX_FLAGS}|${CMAKE_CXX_FLAGS_${CHESS_ENGINE_BUILD_TYPE_UPPER}}|${CHESS_ENGINE_WARNING_FLAGS}|${CHESS_ENGINE_BUILD_TYPE}|${CHESS_ENGINE_RUNTIME_CONTENTS}|${CHESS_DEFAULT_NNUE_FILE}")
 set(CHESS_ENGINE_GENERATED_INCLUDE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 file(MAKE_DIRECTORY "${CHESS_ENGINE_GENERATED_INCLUDE}/chess")
 file(WRITE "${CHESS_ENGINE_GENERATED_INCLUDE}/chess/build_info.hpp"
-    "#pragma once\n#include <string_view>\nnamespace chess::build_info {\ninline constexpr std::string_view type = \"${CHESS_ENGINE_BUILD_TYPE}\";\ninline constexpr std::string_view identity = \"${CHESS_ENGINE_BUILD_ID}\";\n}\n")
+    "#pragma once\n#include <string_view>\nnamespace chess::build_info {\ninline constexpr std::string_view type = \"${CHESS_ENGINE_BUILD_TYPE}\";\ninline constexpr std::string_view identity = \"${CHESS_ENGINE_BUILD_ID}\";\ninline constexpr std::string_view default_nnue_file = \"${CHESS_DEFAULT_NNUE_LITERAL}\";\n}\n")
 
 add_library(chess_core STATIC
     src/book/opening_book.cpp
@@ -335,6 +343,13 @@ if(BUILD_TESTING)
     add_test(NAME uci_stop COMMAND /bin/sh
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/uci_stop_test.sh"
         "$<TARGET_FILE:chess_engine>")
+    # When the configured default network is present, it is active at startup.
+    if(NOT CHESS_DEFAULT_NNUE_FILE STREQUAL "" AND EXISTS "${CHESS_DEFAULT_NNUE_FILE}")
+        add_test(NAME uci_default_nnue COMMAND /bin/sh -c
+            "printf 'uci\\nisready\\nquit\\n' | \"$1\" | grep -qFx \"info string evaluator nnue file $2\""
+            sh "$<TARGET_FILE:chess_engine>" "${CHESS_DEFAULT_NNUE_FILE}")
+        set_tests_properties(uci_default_nnue PROPERTIES TIMEOUT 30)
+    endif()
     set_tests_properties(uci_stop PROPERTIES TIMEOUT 60)
     set_tests_properties(uci_smoke PROPERTIES TIMEOUT 30)
 endif()

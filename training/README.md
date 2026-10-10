@@ -806,4 +806,44 @@ engine, so the two long slots are repeated evidence (6 unique opening
 clusters each), and the intervals are wide. The gate's decision is
 `promote`, but this change does not switch the engine default. Making
 `selected.nnue` the default is a separate decision for the user.
-Classical remains the default until then.
+Classical remained the default until October 10 (below).
+
+**NNUE becomes the default: parity v4/v5, gate v4/v5, confirmation
+(October 10).** `build-release/` was rebuilt from `0cbea60` (quiescence
+fix; engine sha256 `cefb66ad…`, CTest 27/27), then re-checked with the same
+commands and settings as v3:
+
+| Report | Result |
+| --- | --- |
+| `selected-parity-v4.json` | passed; quantization drift 0.061 (tolerance 1), 7,547 held-out rows, transition and search-rebuild parity pass |
+| `selected-gate-v4.json` | **promote**; short 1/1/2 and 1/1/2, long 12/5/3 (0.725, +144, −219 to +446) and 17/3/0 (0.925, +338, −71 to +446) |
+| `confirm-v4-nnue-vs-classical.json` | NNUE vs classical, 100 games, 500 ms/move, `--depth 99`, 30 paired openings (`tools/search_ab_openings.epd`), seed 0: **70/18/12, 0.79**, +235 (+38 to +714) |
+
+The short slots fell from 2/2/0 to 1/1/2. The gate applies its 0.5
+threshold only to the long slots, so this does not block promotion, but it
+is recorded here. All probes were solved, and no run had crashes, illegal
+moves, time forfeits, or evaluator fallbacks.
+
+The user then made the network the default. `chess_engine` now loads
+`CHESS_DEFAULT_NNUE_FILE` (a CMake cache variable, by default this
+directory's `selected.nnue`) at startup; see the root README, "NNUE default
+(October 10)". Harnesses no longer rely on an unset `NNUEFile` meaning
+classical: `training.uci_activation.classical_option` sends an empty
+`NNUEFile` to any engine that declares the option, and `training.match`,
+`training.strength_gate`, `training.nnue.diagnostics`,
+`training.nnue.loss_replay`, self-play, and `generate_positions` use it (or
+the equivalent raw command). Scoring and gate rules are unchanged, but the
+code hashes recorded for `match.py` and `strength_gate.py` differ from v4.
+
+On the default binary (engine sha256 `383db88d…`), depth-7 search output
+matches `cefb66ad…` exactly for both evaluators on 13 positions, and:
+
+| Report | Result |
+| --- | --- |
+| `selected-parity-v5.json` | passed; same drift and held-out coverage as v4 |
+| `selected-gate-v5.json` | **promote**; short 1/1/2 and 1/1/2, long 13/2/5 (0.70, +130, −237 to +446) and 15/4/1 (0.85, +245, −124 to +446); every game confirmed NNUE vs classical |
+
+`selected.nnue` from `packed-20261008` is the promoted network. Without
+`--champion`, the gate still uses classical for both opponent slots; to gate
+a future candidate against this network, pass it with `--champion` and
+`--champion-manifest`.

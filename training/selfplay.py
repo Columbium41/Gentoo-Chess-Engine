@@ -423,6 +423,9 @@ class UciEngine:
     def configure(self, options: dict[str, object]) -> None:
         """Set options and wait until the engine reports ready."""
         self._start()
+        # The engine may start on a default network; no NNUEFile means classical.
+        if "NNUEFile" not in options:
+            self._send("setoption name NNUEFile value")
         for name, value in options.items():
             self._send(f"setoption name {name} value {_format_option_value(value)}")
         self._ready()

@@ -4,6 +4,7 @@
 #include <iosfwd>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "book/opening_book.hpp"
 #include "chess/types.hpp"
@@ -26,11 +27,24 @@ bool parse_go(std::string_view command, chess::Color side,
 
 class UciController {
 public:
+    // A non-empty default network is loaded when run() first starts and
+    // becomes the advertised NNUEFile default. If it cannot be loaded, run()
+    // reports one diagnostic and the engine starts classical with an empty
+    // default.
+    UciController() = default;
+    explicit UciController(std::filesystem::path default_nnue_file)
+        : default_nnue_file_(std::move(default_nnue_file)) {}
+
     int run(std::istream& input, std::ostream& protocol,
             std::ostream& diagnostics);
     const Options& options() const noexcept { return options_; }
 
 private:
+    // Loads file into the evaluator; on failure the evaluator is unchanged.
+    bool load_nnue(const std::string& file, std::string& error);
+
+    std::filesystem::path default_nnue_file_;
+    std::string default_nnue_option_;
     Options options_;
     eval::Evaluator evaluator_;
     std::filesystem::path active_nnue_file_;
