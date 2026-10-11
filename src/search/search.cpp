@@ -282,22 +282,22 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
         return alpha;
     }
 
-    auto moves = chess::generate_legal_moves(position);
-    if (moves.size == 0) {
-        return terminal_score(position, moves, ply);
-    }
-    if (position.halfmove_clock() >= chess::kFiftyMoveRuleHalfmoves) {
-        return 0;
-    }
+    // Draws that need no move list. A repeated position had a move played
+    // from it, and insufficient material cannot be checkmate, so neither can
+    // hide a terminal score.
     if (chess::is_threefold_repetition(position)) {
         return 0;
     }
     if (eval::is_insufficient_material(position)) {
         return 0;
     }
+    if (position.halfmove_clock() >= chess::kFiftyMoveRuleHalfmoves) {
+        // Checkmate delivered on the move reaching 100 halfmoves still wins.
+        const auto fifty_moves = chess::generate_legal_moves(position);
+        return fifty_moves.size == 0 ? terminal_score(position, fifty_moves, ply)
+                                     : 0;
+    }
 
-    const auto side = position.side_to_move();
-    const bool in_check = position.in_check(side);
     const auto alpha_original = alpha;
     const bool pv_node = beta - alpha > 1;
     std::optional<chess::Move> hash_move;
@@ -318,6 +318,14 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
             }
         }
     }
+    // Generated after the TT probe so hash cutoffs skip move generation.
+    // Positions without legal moves are never stored, so a cutoff cannot
+    // mask a terminal score.
+    auto moves = chess::generate_legal_moves(position);
+    if (moves.size == 0) {
+        return terminal_score(position, moves, ply);
+    }
+    const bool in_check = position.in_check(position.side_to_move());
     Score static_eval = 0;
     bool have_static_eval = false;
     if (allow_null_move && depth >= 3 && !pv_node &&
@@ -501,6 +509,40 @@ Score quiescence(chess::Position& position, Score alpha, Score beta, int ply,
     if (in_check) {
         ++context.quiescence_in_check_nodes;
     }
+    // Draws that need no move list (neither can hide a checkmate; see
+    // negamax).
+    if (chess::is_threefold_repetition(position)) {
+        return 0;
+    }
+    if (eval::is_insufficient_material(position)) {
+        return 0;
+    }
+
+    // TT probe before move generation. Only positions with legal moves are
+    // stored, so a cutoff cannot mask a terminal score; tt_reuse_allowed
+    // excludes the fifty-move threshold.
+    const auto alpha_original = alpha;
+    const bool use_tt = context.transposition_table != nullptr &&
+                        tt_reuse_allowed(position);
+    std::optional<chess::Move> hash_move;
+    if (use_tt) {
+        if (const auto* entry =
+                context.transposition_table->probe(position.key());
+            entry != nullptr) {
+            const auto score = score_from_tt(entry->score, ply);
+            // Every stored depth (>= 0) covers a quiescence search.
+            if (beta - alpha == 1 &&
+                (entry->bound == Bound::Exact ||
+                 (entry->bound == Bound::Lower && score >= beta) ||
+                 (entry->bound == Bound::Upper && score <= alpha))) {
+                return score;
+            }
+            if (entry->best_move.from != entry->best_move.to) {
+                hash_move = entry->best_move;
+            }
+        }
+    }
+
     // One generation pass: it reports whether any legal move exists (for the
     // terminal test) and returns the full legal list when in check.
     bool has_legal_moves = false;
@@ -514,11 +556,20 @@ Score quiescence(chess::Position& position, Score alpha, Score beta, int ply,
     if (position.halfmove_clock() >= chess::kFiftyMoveRuleHalfmoves) {
         return 0;
     }
-    if (chess::is_threefold_repetition(position)) {
-        return 0;
-    }
-    if (eval::is_insufficient_material(position)) {
-        return 0;
+    if (hash_move) {
+        // Trust the hash move only if it is in this quiescence list, and
+        // (out of check) only as a capture or promotion.
+        bool usable = false;
+        for (std::uint16_t index = 0; index < moves.size; ++index) {
+            if (same_move(moves.moves[index], *hash_move)) {
+                usable = in_check || is_capture(position, *hash_move) ||
+                         hash_move->promotion != chess::PieceType::None;
+                break;
+            }
+        }
+        if (!usable) {
+            hash_move.reset();
+        }
     }
 
     if (ply >= kMaxPly - 1) {
@@ -530,9 +581,15 @@ Score quiescence(chess::Position& position, Score alpha, Score beta, int ply,
 
     Score best_score = -kInfinity;
     bool found_move = false;
+    chess::Move best_move{};
     if (!in_check) {
         const auto stand_pat = evaluate_fast(position, context);
         if (stand_pat >= beta) {
+            if (use_tt) {
+                context.transposition_table->store(
+                    TTEntry{position.key(), chess::Move{},
+                            score_to_tt(stand_pat, ply), 0, Bound::Lower, 0});
+            }
             return stand_pat;
         }
         if (stand_pat > alpha) {
@@ -542,10 +599,10 @@ Score quiescence(chess::Position& position, Score alpha, Score beta, int ply,
         found_move = true;
     }
 
-    context.move_ordering.hash_move = std::nullopt;
+    context.move_ordering.hash_move = hash_move;
     ExchangeCache exchange_cache;
     for (std::uint16_t index = 0; index < moves.size; ++index) {
-        context.move_ordering.hash_move = std::nullopt;
+        context.move_ordering.hash_move = hash_move;
         pick_next_move(position, moves, context.move_ordering, ply, index,
                        &exchange_cache);
         const auto move = moves.moves[index];
@@ -576,6 +633,7 @@ Score quiescence(chess::Position& position, Score alpha, Score beta, int ply,
         }
         if (score > alpha) {
             alpha = score;
+            best_move = move;
             pv[0] = move;
             const auto available = kMaxPly - 1;
             const auto copied = std::min(child_length, available);
@@ -589,6 +647,17 @@ Score quiescence(chess::Position& position, Score alpha, Score beta, int ply,
             break;
         }
     }
+    if (found_move && use_tt) {
+        // Depth 0: every negamax store (depth >= 1) supersedes it. best_move
+        // stays null unless a move raised alpha; store() then keeps the old.
+        const auto bound = best_score <= alpha_original
+                               ? Bound::Upper
+                               : (best_score >= beta ? Bound::Lower
+                                                     : Bound::Exact);
+        context.transposition_table->store(
+            TTEntry{position.key(), best_move, score_to_tt(best_score, ply), 0,
+                    bound, 0});
+    }
     return found_move ? best_score : alpha;
 }
 
@@ -596,7 +665,9 @@ bool search_root(chess::Position& position, const chess::MoveList& root_moves,
                  int depth, Score alpha, Score beta, SearchContext& context,
                  chess::Move& best_move, Score& best_score,
                  PrincipalVariation& best_pv, int& best_pv_length,
-                 std::optional<chess::Move> hash_move) {
+                 std::optional<chess::Move> hash_move,
+                 bool& partial_improved) {
+    partial_improved = false;
     if (!context.enter_node()) {
         return false;
     }
@@ -659,6 +730,14 @@ bool search_root(chess::Position& position, const chess::MoveList& root_moves,
         }
         unmake_search_move(position, move, state, context);
         if (context.stopped) {
+            // Moves completed before the stop keep their best-so-far result,
+            // but only an exact or fail-high score proves a later move beat
+            // the first one; two fail-low upper bounds do not.
+            partial_improved = found_move && iteration_score > original_alpha &&
+                               !same_move(best_move, moves.moves[0]);
+            if (partial_improved) {
+                best_score = iteration_score;
+            }
             return false;
         }
         if (!found_move || score > iteration_score ||
@@ -717,6 +796,8 @@ void run_search(chess::Position& position, const SearchLimits& limits,
     result.max_quiescence_ply = 0;
     result.max_ply = 0;
     result.principal_variation.clear();
+    const auto search_start = std::chrono::steady_clock::now();
+    int stable_iterations = 0;
     SearchContext context(limits, transposition_table, evaluator,
                           accumulator);
     position.reserve_history(
@@ -781,23 +862,47 @@ void run_search(chess::Position& position, const SearchLimits& limits,
             alpha = std::max(-kInfinity, best_score - kAspirationWindow);
             beta = std::min(kInfinity, best_score + kAspirationWindow);
         }
+        Score delta = kAspirationWindow;
+        bool partial_accepted = false;
+        const chess::Move previous_best = result.best_move;
         for (;;) {
+            bool partial_improved = false;
             if (!search_root(position, root_moves, depth, alpha, beta, context,
                              iteration_best_move, iteration_score,
                              iteration_pv, iteration_pv_length,
-                             root_order_move)) {
+                             root_order_move, partial_improved)) {
+                // A stopped iteration is usable only when a later-ordered move
+                // beat the previous best with an in-window (or fail-high) score.
+                partial_accepted = partial_improved && context.stopped &&
+                                   iteration_score > alpha;
                 break;
             }
-            if ((iteration_score <= alpha && alpha != -kInfinity) ||
-                (iteration_score >= beta && beta != kInfinity)) {
+            const bool fail_low = iteration_score <= alpha && alpha != -kInfinity;
+            const bool fail_high = iteration_score >= beta && beta != kInfinity;
+            if (fail_low || fail_high) {
                 ++context.aspiration_researches;
-                alpha = -kInfinity;
-                beta = kInfinity;
+                if (delta > 1000 ||
+                    iteration_score <= -eval::kMateScore + kMaxPly ||
+                    iteration_score >= eval::kMateScore - kMaxPly) {
+                    alpha = -kInfinity;
+                    beta = kInfinity;
+                } else if (fail_low) {
+                    alpha = std::max(-kInfinity, iteration_score - delta);
+                } else {
+                    beta = std::min(kInfinity, iteration_score + delta);
+                }
+                delta *= 2;
                 continue;
             }
             break;
         }
         if (context.stopped) {
+            if (partial_accepted && !same_move(iteration_best_move, previous_best)) {
+                result.best_move = iteration_best_move;
+                best_score = iteration_score;
+                best_pv = iteration_pv;
+                best_pv_length = iteration_pv_length;
+            }
             break;
         }
         if (transposition_table != nullptr && iteration_pv_length < depth) {
@@ -810,6 +915,9 @@ void run_search(chess::Position& position, const SearchLimits& limits,
                 iteration_pv_length = tt_pv_length;
             }
         }
+        const bool best_changed =
+            depth > 1 && !same_move(result.best_move, iteration_best_move);
+        stable_iterations = best_changed ? 0 : stable_iterations + 1;
         result.best_move = iteration_best_move;
         // Only accepted iterations replace the hint used by all root retries.
         root_order_move = iteration_best_move;
@@ -823,6 +931,20 @@ void run_search(chess::Position& position, const SearchLimits& limits,
                 TTEntry{position.key(), iteration_best_move,
                         score_to_tt(iteration_score, 0),
                         static_cast<std::int16_t>(depth), Bound::Exact, 0});
+        }
+        if (limits.soft_time && depth >= 4) {
+            double factor = 1.0;
+            if (best_changed) {
+                factor = 1.4;
+            } else if (stable_iterations >= 3) {
+                factor = 0.75;
+            }
+            const auto elapsed = std::chrono::steady_clock::now() - search_start;
+            const auto budget = std::chrono::duration<double, std::milli>(
+                static_cast<double>(limits.soft_time->count()) * factor * 0.6);
+            if (elapsed >= budget) {
+                break;
+            }
         }
     }
 

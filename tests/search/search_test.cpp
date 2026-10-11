@@ -97,6 +97,20 @@ int main() {
     assert(same_move(mate_two_result.principal_variation.front(),
                      mate_two_result.best_move));
 
+    // Aspiration widening must keep mate scores exact at greater depth.
+    const auto deep_mate = search::search(forced_mate_in_two, depth_limit(7));
+    assert(deep_mate.depth == 7);
+    assert(deep_mate.score >= eval::kMateScore - 4);
+    assert(is_legal(forced_mate_in_two, deep_mate.best_move));
+
+    // A large score swing (winning a queen) forces aspiration re-searches.
+    const auto swing = position_from_fen(
+        "4k3/8/8/3q4/8/8/3Q4/3QK3 b - - 0 1");
+    const auto swing_result = search::search(swing, depth_limit(6));
+    assert(swing_result.depth == 6);
+    assert(is_legal(swing, swing_result.best_move));
+    assert_legal_pv(swing, swing_result);
+
     const auto stalemate = position_from_fen(
         "7k/5Q2/6K1/8/8/8/8/8 b - - 0 1");
     const auto stalemate_result = search::search(stalemate, depth_limit(4));
@@ -136,7 +150,7 @@ int main() {
     search::SearchLimits iterative_limits;
     iterative_limits.depth = 8;
     for (const bool use_table : {false, true}) {
-        iterative_limits.nodes = use_table ? 10000 : 3000;
+        iterative_limits.nodes = use_table ? 10000 : 4000;
         search::SearchStorage storage;
         storage.set_position(start);
         search::SearchResult iterative_result;

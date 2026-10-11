@@ -73,17 +73,27 @@ void TranspositionTable::store(const TTEntry& entry) {
     auto candidate = entry;
     candidate.generation = generation_;
     auto& bucket = buckets_[static_cast<std::size_t>(entry.key) & bucket_mask_];
-    TTEntry* replacement = nullptr;
 
+    // A key appears at most once per bucket: update an existing entry in
+    // place before considering any replacement slot.
     for (auto& current : bucket) {
         if (current.generation != 0U && current.key == candidate.key) {
             if (candidate.depth > current.depth ||
                 (candidate.depth == current.depth &&
                  candidate.bound == Bound::Exact)) {
+                if (candidate.best_move.from == candidate.best_move.to) {
+                    // No real best move (e.g. a fail-low node); keep the
+                    // previously known one for move ordering.
+                    candidate.best_move = current.best_move;
+                }
                 current = candidate;
             }
             return;
         }
+    }
+
+    TTEntry* replacement = nullptr;
+    for (auto& current : bucket) {
         if (current.generation != generation_) {
             current = candidate;
             return;

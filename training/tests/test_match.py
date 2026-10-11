@@ -352,6 +352,60 @@ class MatchHelpersTest(unittest.TestCase):
         self.assertTrue(result["time_forfeit"])
         self.assertEqual(engine.configured, [{"OwnBook": True, "BookFile": "book"}, {"OwnBook": True, "BookFile": "book"}])
 
+    def test_tc_parses_and_excludes_move_time(self):
+        parser = match.build_parser()
+        args = parser.parse_args(["--engine-a", "a", "--engine-b", "b", "--tc", "8+0.08"])
+        self.assertEqual(args.tc, (8.0, 0.08))
+        self.assertIsNone(args.move_time_ms)
+        self.assertEqual(parser.parse_args(["--engine-a", "a", "--engine-b", "b", "--tc", "5"]).tc, (5.0, 0.0))
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["--engine-a", "a", "--engine-b", "b", "--tc", "8+0.08", "--move-time-ms", "100"])
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["--engine-a", "a", "--engine-b", "b", "--tc", "x+1"])
+
+    def test_tc_game_passes_clocks_and_adds_increment(self):
+        chess, engine, pgn = fake_runtime(["e2e4"])
+        limits = []
+        original_limit = engine.Limit
+        engine.Limit = lambda **kwargs: limits.append(kwargs) or original_limit(**kwargs)
+        args = match.build_parser().parse_args(
+            ["--engine-a", "a", "--engine-b", "b", "--max-plies", "2", "--tc", "8+0.08"])
+        result = match.run_game(chess, engine, pgn, Path("a"), Path("b"), 1, True, args)
+        self.assertFalse(result["time_forfeit"])
+        self.assertEqual(len(limits), 2)
+        self.assertEqual(limits[0]["depth"], 3)
+        self.assertEqual(limits[0]["white_clock"], 8.0)
+        self.assertEqual(limits[0]["black_inc"], 0.08)
+        self.assertNotIn("time", limits[0])
+        # White spent a few microseconds and received the increment back.
+        self.assertGreater(limits[1]["white_clock"], 8.0)
+        self.assertLessEqual(limits[1]["white_clock"], 8.08)
+
+    def test_tc_game_records_time_forfeit_when_clock_runs_out(self):
+        chess, engine, pgn = fake_runtime(["e2e4"])
+        now = [0.0]
+        original_play = engine.SimpleEngine.popen_uci
+        def slow_popen(path, timeout):
+            value = original_play(path, timeout)
+            plain = value.play
+            def play(board, limit):
+                now[0] += 2.0
+                return plain(board, limit)
+            value.play = play
+            return value
+        engine.SimpleEngine.popen_uci = staticmethod(slow_popen)
+        args = match.build_parser().parse_args(
+            ["--engine-a", "a", "--engine-b", "b", "--max-plies", "4", "--tc", "1+0"])
+        real = match.time.monotonic
+        match.time.monotonic = lambda: now[0]
+        try:
+            result = match.run_game(chess, engine, pgn, Path("a"), Path("b"), 1, True, args)
+        finally:
+            match.time.monotonic = real
+        self.assertTrue(result["time_forfeit"])
+        self.assertEqual(result["termination"], "time forfeit")
+        self.assertFalse(result["crash"])
+
     def test_book_options_are_omitted_when_unsupplied(self):
         engine = types.SimpleNamespace(configure=lambda options: self.fail("book options should be omitted"))
         args = match.build_parser().parse_args(["--engine-a", "a", "--engine-b", "b"])

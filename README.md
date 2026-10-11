@@ -523,3 +523,69 @@ and gate rules are unchanged; only the classical request was added.
 Caveats: champion and classical are still the same engine in the gate, so
 the two long slots are repeated evidence, and every result is at
 500 ms/move. Longer time controls are unmeasured.
+
+## Search and time management (October 10)
+
+Three search tasks were tried on the NNUE-default engine. Each step was
+A/B tested with `training.match` (200 games, 30 paired openings from
+`tools/search_ab_openings.epd`, `--nnue-file` set to the default network,
+`--depth 64`) and kept only if it scored at least 0.52 with no crashes,
+illegal moves, or forfeits. A marginal pass needed a second match with a
+different seed. The frozen baseline is `7547226` built in Release
+(`build-baseline-oct10/engine-baseline`).
+
+Accepted:
+
+- **Aspiration widening.** A failed window now widens only the failing
+  side, doubling a delta that starts at 16, instead of re-searching with an
+  infinite window.
+- **Partial-iteration results.** When time stops an iteration, a fully
+  searched later root move with an exact or fail-high score above the first
+  move's score replaces the best move. The reported depth is not raised.
+  Fixed-depth searches are unaffected.
+- **Clock time management.** `go wtime/btime` now sets a soft and a hard
+  limit: `available = clock - 30 ms`, `soft = available / min(movestogo, 50)
+  (25 when absent) + 3/4 increment`, `hard = min(available / 2, 4 * soft)`
+  (most of the clock when `movestogo 1`). After each completed iteration from
+  depth 4 onward, the search stops once elapsed time reaches
+  `0.6 * soft * factor`. `factor` is 1.4 when the best move just changed and
+  0.75 when it has held for three iterations. `go movetime` is unchanged.
+  `training.match` gained `--tc BASE+INC` for clock games.
+- **TT store** never duplicates a key within a bucket. It keeps the old best
+  move when the new entry has none. `negamax` probes the TT before generating
+  moves; checkmate on the move reaching 100 halfmoves still scores as mate.
+  Search output is identical, about 4.5% faster at fixed depth.
+- **TT in quiescence.** A quiescence node probes the TT before generating
+  moves. Non-PV nodes return the score on a sufficient bound, and the hash
+  move orders captures. Results are stored at depth 0, so negamax entries
+  always replace them and are never cut off by them.
+
+| Step | Opponent | Control | W/D/L | Score |
+|---|---|---|---|---|
+| Aspiration + partial iteration | baseline | 100 ms | 63/88/49 | 0.535 |
+| Same, confirmation (seed 1) | baseline | 100 ms | 61/98/41 | 0.550 |
+| Plus time management | baseline | 8+0.08 | 70/109/21 | 0.623 |
+| TT in quiescence | TT-store step | 100 ms | 60/112/28 | 0.580 |
+| **Final** (seed 2) | baseline | 100 ms | 78/83/39 | **0.598** |
+| **Final** (seed 2) | baseline | 8+0.08 | 95/84/21 | **0.685** |
+
+The final clock match had two time forfeits, both by the baseline (old
+`clock/30 + inc` allocation); the new engine never flagged.
+
+Rejected and reverted:
+
+| Step | Score |
+|---|---|
+| Check extension (no extension for king-and-pawns sides) | 0.475 |
+| History gravity and malus | 0.485 |
+| Static eval at every node, "improving", RFP to depth 7, LMR terms | 0.5225, then 0.4675 on confirmation |
+| TT-cached static eval | 0.495 |
+
+Caveats: only 30 unique openings, so the harness's per-opening Elo intervals
+are wide (final 100 ms: +66 Elo, 95% −104 to +280). The golden
+`search_equivalence` test searches without a TT, so it cannot see TT
+changes. With quiescence TT, the pawn-endgame speed position searches more
+nodes and picks `d3e3` instead of `d3d4`. `pruning_regression` and
+`search_explosion` passed unchanged at every accepted step. Search behaviour
+changed, so NNUE parity must be regenerated, and the network re-gated, on
+this binary before any new gate claim.

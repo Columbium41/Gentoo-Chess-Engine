@@ -135,6 +135,32 @@ int main() {
     table.clear();
     assert(table.probe(5U * stride) == nullptr);
 
+    // A key is updated in place even when an earlier slot in its bucket is
+    // stale; otherwise an outdated duplicate would resurface after the newer
+    // copy is evicted.
+    table.clear();
+    const std::uint64_t other_key = 0U * stride + 7U;
+    const std::uint64_t dup_key = 1U * stride + 7U;
+    table.store(entry(other_key, 1, 1));
+    table.store(entry(dup_key, 1, 11));
+    table.new_search();
+    table.store(entry(dup_key, 5, 55));
+    assert(table.probe(dup_key)->score == 55);
+    table.new_search();
+    table.store(entry(2U * stride + 7U, 9));
+    assert(table.probe(dup_key) != nullptr);
+    assert(table.probe(dup_key)->score == 55);
+    assert(table.probe(dup_key)->depth == 5);
+
+    // Replacing an entry with one that has no real best move keeps the old
+    // move for ordering.
+    auto no_move = entry(dup_key, 6, 66);
+    no_move.best_move = chess::Move{};
+    table.store(no_move);
+    assert(table.probe(dup_key)->score == 66);
+    assert(same_move(table.probe(dup_key)->best_move,
+                     entry(dup_key, 0).best_move));
+
     constexpr int ply = 5;
     constexpr search::Score winning_mate = eval::kMateScore - 9;
     constexpr search::Score losing_mate = -eval::kMateScore + 9;

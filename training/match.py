@@ -44,13 +44,28 @@ def positive_integer(value):
     return parsed
 
 
+def time_control(value):
+    """Parse BASE+INC seconds, for example ``8+0.08``."""
+    try:
+        base_text, _, inc_text = value.partition("+")
+        base, inc = float(base_text), float(inc_text or 0)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected BASE+INC seconds") from None
+    if not (base > 0 and inc >= 0) or base != base or inc != inc:
+        raise argparse.ArgumentTypeError("BASE must be positive and INC non-negative")
+    return base, inc
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine-a", required=True, type=Path)
     parser.add_argument("--engine-b", required=True, type=Path)
     parser.add_argument("--games", type=positive_integer, default=2)
     parser.add_argument("--depth", type=positive_integer, default=3)
-    parser.add_argument("--move-time-ms", type=positive_integer)
+    timing = parser.add_mutually_exclusive_group()
+    timing.add_argument("--move-time-ms", type=positive_integer)
+    timing.add_argument("--tc", type=time_control, metavar="BASE+INC",
+                        help="per-game clock in seconds, e.g. 8+0.08")
     parser.add_argument("--timeout-ms", type=positive_integer, default=30_000)
     parser.add_argument("--max-plies", type=positive_integer, default=512)
     parser.add_argument("--seed", type=int, default=0)
@@ -309,11 +324,13 @@ def run_game(chess, engine_module, pgn_module, engine_a, engine_b,
     failure = None
     active_color = None
     timeout_seconds = args.timeout_ms / 1000.0
+    tc = getattr(args, "tc", None)
+    clocks = {chess.WHITE: tc[0], chess.BLACK: tc[0]} if tc else None
     limit = engine_module.Limit(
         depth=args.depth,
         time=(args.move_time_ms / 1000.0
               if args.move_time_ms is not None else None),
-    )
+    ) if tc is None else None
 
     try:
         active_color = chess.WHITE
@@ -347,8 +364,19 @@ def run_game(chess, engine_module, pgn_module, engine_a, engine_b,
                 break
             active_color = board.turn
             active_engine = white_engine if board.turn == chess.WHITE else black_engine
+            if tc is not None:
+                limit = engine_module.Limit(
+                    depth=args.depth,
+                    white_clock=clocks[chess.WHITE], black_clock=clocks[chess.BLACK],
+                    white_inc=tc[1], black_inc=tc[1])
             move_started = time.monotonic()
             play_result = _play(engine_module, active_engine, board, limit)
+            if tc is not None:
+                clocks[active_color] -= time.monotonic() - move_started
+                if clocks[active_color] < 0:
+                    raise TimeForfeit(
+                        f"clock flagged: {clocks[active_color] * 1000:.0f} ms")
+                clocks[active_color] += tc[1]
             side_key = ("engine_a" if white_is_a else "engine_b") if board.turn == chess.WHITE \
                 else ("engine_b" if white_is_a else "engine_a")
             if activations.get(side_key, {}).get("evaluator") == "nnue":
@@ -608,6 +636,7 @@ def run_match(args, *, invocation=None, invocation_source="reconstructed"):
         "games": args.games,
         "depth": args.depth,
         "move_time_ms": args.move_time_ms,
+        "tc": args.tc and f"{args.tc[0]:g}+{args.tc[1]:g}",
         "timeout_ms": args.timeout_ms,
         "max_plies": args.max_plies,
         "seed": args.seed,
@@ -626,6 +655,7 @@ def run_match(args, *, invocation=None, invocation_source="reconstructed"):
         },
         "resource_limits": {
             "depth": args.depth, "move_time_ms": args.move_time_ms,
+            "tc": args.tc and f"{args.tc[0]:g}+{args.tc[1]:g}",
             "timeout_ms": args.timeout_ms, "max_plies": args.max_plies,
         },
         "evaluator": (evaluators["engine_a"] if evaluators["engine_a"]["name"] == "nnue" else

@@ -314,6 +314,22 @@ bool apply_option(const Tokens& tokens, Options& options, std::string& error) {
     return false;
 }
 
+// Returns {soft, hard} milliseconds for one move from the side's clock.
+std::pair<std::chrono::milliseconds, std::chrono::milliseconds>
+allocate_clock_time(std::int64_t clock, std::int64_t increment,
+                    std::int64_t movestogo) {
+    constexpr std::int64_t overhead = 30;
+    const std::int64_t available = std::max<std::int64_t>(1, clock - overhead);
+    const std::int64_t mtg =
+        movestogo > 0 ? std::min<std::int64_t>(movestogo, 50) : 25;
+    std::int64_t soft = available / mtg + increment * 3 / 4;
+    std::int64_t hard = movestogo == 1 ? available - available / 10
+                                       : std::min(available / 2, soft * 4);
+    hard = std::clamp<std::int64_t>(hard, 1, available);
+    soft = std::clamp<std::int64_t>(soft, 1, hard);
+    return {std::chrono::milliseconds(soft), std::chrono::milliseconds(hard)};
+}
+
 bool parse_go_tokens(const Tokens& tokens, chess::Color side,
                      search::SearchLimits& limits, std::string& error) {
     if (tokens.empty() || tokens[0] != "go" || tokens.overflow) {
@@ -380,9 +396,10 @@ bool parse_go_tokens(const Tokens& tokens, chess::Color side,
         const auto increment =
             times[side == chess::Color::White ? 3 : 4].value_or(0);
         if (clock) {
-            const auto allocation = *clock / times[5].value_or(30) + increment;
-            limits.move_time = std::chrono::milliseconds(
-                std::min(*clock, std::max<std::int64_t>(1, allocation)));
+            const auto allocation = allocate_clock_time(
+                *clock, increment, times[5].value_or(0));
+            limits.soft_time = allocation.first;
+            limits.move_time = allocation.second;
         }
     }
     if (!limits.depth && !limits.nodes && !limits.infinite && !limits.move_time) {
