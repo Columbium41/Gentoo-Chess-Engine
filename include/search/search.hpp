@@ -1,8 +1,10 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <cstddef>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <thread>
 #include <vector>
@@ -47,9 +49,17 @@ struct SearchResult {
 
 SearchResult search(chess::Position position, const SearchLimits& limits);
 
+// Upper bound for SearchController::set_threads (the UCI Threads maximum).
+inline constexpr std::size_t kMaxSearchThreads = 64;
+
+class SearchController;
+
 class SearchStorage {
 public:
     SearchStorage();
+    ~SearchStorage();
+    SearchStorage(const SearchStorage&) = delete;
+    SearchStorage& operator=(const SearchStorage&) = delete;
 
     void set_position(const chess::Position& position);
     void set_evaluator(const eval::Evaluator* evaluator) noexcept;
@@ -57,6 +67,11 @@ public:
     void clear_transposition_table();
     std::size_t transposition_table_capacity() const noexcept;
     const SearchResult& result() const noexcept;
+    // Search threads used by SearchController (1 = the main thread only).
+    // Allocates per-helper data (position, accumulator, search stacks) so a
+    // search never allocates. Call only while no search is running.
+    void set_thread_count(std::size_t threads);
+    std::size_t thread_count() const noexcept { return helpers_.size() + 1U; }
 
 private:
     chess::Position position_;
@@ -86,7 +101,22 @@ private:
     std::uint64_t accumulator_revision_ = 0;
     void prepare_accumulator() noexcept;
 
+    // Lazy SMP (thread_count() > 1, driven by SearchController). Helpers
+    // search the same root with their own data and share the TT, the
+    // evaluator and an aggregated node counter. prepare runs on the owning
+    // thread before any worker starts; finish runs after every helper has
+    // been joined (it reports total nodes and clears the TT if the NNUE
+    // session failed during the search).
+    struct HelperThread;
+    std::vector<std::unique_ptr<HelperThread>> helpers_;
+    std::atomic<std::uint64_t> shared_nodes_{0};
+    void prepare_parallel_search();
+    void run_parallel_main(const SearchLimits& limits);
+    void run_helper(std::size_t index, const std::atomic<bool>* stop);
+    void finish_parallel_search();
+
     friend void search(SearchStorage& storage, const SearchLimits& limits);
+    friend class SearchController;
 #ifdef CHESS_ENGINE_NNUE_TEST_ACCESS
     friend struct nnue_test_access::SearchStorageAccess;
 #endif
@@ -107,6 +137,10 @@ public:
     void set_evaluator(const eval::Evaluator* evaluator);
     void set_hash_size(std::size_t megabytes);
     void new_game();
+    // Stops and joins any search, then uses `threads` search threads
+    // (clamped to 1..kMaxSearchThreads). The shared TT is kept.
+    void set_threads(std::size_t threads);
+    std::size_t threads() const noexcept { return storage_.thread_count(); }
     void request_stop();
     void wait();
     bool searching() const;
@@ -115,8 +149,17 @@ private:
     SearchStorage storage_;
     std::function<void(const SearchResult&)> completion_;
     const eval::Evaluator* evaluator_ = nullptr;
+    // External stop (request_stop): ends the main thread's search and, for
+    // unbounded infinite searches, releases the final wait.
     std::atomic<bool> stop_{false};
+    // Stops helper threads; set by request_stop and by the main thread when
+    // its own search ends. Never waited on.
+    std::atomic<bool> helpers_stop_{false};
     std::atomic<bool> searching_{false};
+    // Helper threads of the current search. Started by start() on the owning
+    // thread and joined by the main worker before it reports; the owning
+    // thread touches them only after joining worker_.
+    std::vector<std::jthread> helpers_;
     std::jthread worker_;
 };
 

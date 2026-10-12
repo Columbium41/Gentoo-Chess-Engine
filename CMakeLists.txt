@@ -245,6 +245,18 @@ if(BUILD_TESTING)
     target_link_libraries(search_controller_test PRIVATE chess_core)
     add_test(NAME search_controller COMMAND search_controller_test)
     set_tests_properties(search_controller PROPERTIES TIMEOUT 10)
+    # Network for the Lazy SMP NNUE check; a synthetic network is used when
+    # the file is missing.
+    set(CHESS_SMP_TEST_NNUE_FILE "${CHESS_DEFAULT_NNUE_FILE}"
+        CACHE FILEPATH "NNUE network used by the search_smp test")
+    add_executable(search_smp_test tests/search/search_smp_test.cpp)
+    target_link_libraries(search_smp_test PRIVATE chess_core)
+    target_compile_definitions(search_smp_test PRIVATE
+        BENCH_POSITIONS_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tools/bench_positions.epd"
+        SMP_TEST_NNUE_FILE="${CHESS_SMP_TEST_NNUE_FILE}")
+    add_test(NAME search_smp COMMAND search_smp_test)
+    # Generous for ThreadSanitizer builds that load the real network.
+    set_tests_properties(search_smp PROPERTIES TIMEOUT 600)
     add_executable(uci_options_test tests/uci_options_test.cpp)
     target_link_libraries(uci_options_test PRIVATE chess_core)
     add_test(NAME uci_options COMMAND uci_options_test)
@@ -315,6 +327,7 @@ if(BUILD_TESTING)
         move_ordering_test
         see_test
         search_controller_test
+        search_smp_test
         uci_options_test
         uci_book_test
         nnue_golden_test
@@ -350,6 +363,6 @@ if(BUILD_TESTING)
             sh "$<TARGET_FILE:chess_engine>" "${CHESS_DEFAULT_NNUE_FILE}")
         set_tests_properties(uci_default_nnue PROPERTIES TIMEOUT 30)
     endif()
-    set_tests_properties(uci_stop PROPERTIES TIMEOUT 60)
+    set_tests_properties(uci_stop PROPERTIES TIMEOUT 120)
     set_tests_properties(uci_smoke PROPERTIES TIMEOUT 30)
 endif()

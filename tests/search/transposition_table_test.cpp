@@ -1,8 +1,11 @@
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <thread>
+#include <vector>
 #include <variant>
 
 #include "chess/fen.hpp"
@@ -92,13 +95,13 @@ int main() {
                               search::Bound::Lower);
     table.store(stored);
     const auto hit = table.probe(stored.key);
-    assert(hit != nullptr);
+    assert(hit.has_value());
     assert(hit->key == stored.key);
     assert(same_move(hit->best_move, stored.best_move));
     assert(hit->score == 42);
     assert(hit->depth == 7);
     assert(hit->bound == search::Bound::Lower);
-    assert(table.probe(stored.key ^ (1ULL << 48U)) == nullptr);
+    assert(!table.probe(stored.key ^ (1ULL << 48U)).has_value());
 
     table.clear();
     constexpr std::uint64_t stride = 1ULL << 48U;
@@ -107,33 +110,33 @@ int main() {
     table.store(entry(2U * stride, 6));
     table.store(entry(3U * stride, 4));
     table.store(entry(4U * stride, 5));
-    assert(table.probe(0U * stride) != nullptr);
-    assert(table.probe(1U * stride) == nullptr);
-    assert(table.probe(2U * stride) != nullptr);
-    assert(table.probe(3U * stride) != nullptr);
-    assert(table.probe(4U * stride) != nullptr);
+    assert(table.probe(0U * stride).has_value());
+    assert(!table.probe(1U * stride).has_value());
+    assert(table.probe(2U * stride).has_value());
+    assert(table.probe(3U * stride).has_value());
+    assert(table.probe(4U * stride).has_value());
 
     table.store(entry(0U * stride, 2, 99));
     const auto preserved = table.probe(0U * stride);
-    assert(preserved != nullptr);
+    assert(preserved.has_value());
     assert(preserved->depth == 8);
     assert(preserved->score == 0);
 
     const auto old_generation = table.probe(2U * stride)->generation;
     table.clear();
-    assert(table.probe(2U * stride) == nullptr);
+    assert(!table.probe(2U * stride).has_value());
     table.store(entry(2U * stride, 3));
     assert(table.probe(2U * stride)->generation != old_generation);
 
     table.store(entry(5U * stride, 4));
     const auto aged_generation = table.probe(5U * stride)->generation;
     table.new_search();
-    assert(table.probe(5U * stride) != nullptr);
+    assert(table.probe(5U * stride).has_value());
     assert(table.probe(5U * stride)->generation == aged_generation);
     table.store(entry(5U * stride, 5));
     assert(table.probe(5U * stride)->generation != aged_generation);
     table.clear();
-    assert(table.probe(5U * stride) == nullptr);
+    assert(!table.probe(5U * stride).has_value());
 
     // A key is updated in place even when an earlier slot in its bucket is
     // stale; otherwise an outdated duplicate would resurface after the newer
@@ -148,7 +151,7 @@ int main() {
     assert(table.probe(dup_key)->score == 55);
     table.new_search();
     table.store(entry(2U * stride + 7U, 9));
-    assert(table.probe(dup_key) != nullptr);
+    assert(table.probe(dup_key).has_value());
     assert(table.probe(dup_key)->score == 55);
     assert(table.probe(dup_key)->depth == 5);
 
@@ -160,6 +163,89 @@ int main() {
     assert(table.probe(dup_key)->score == 66);
     assert(same_move(table.probe(dup_key)->best_move,
                      entry(dup_key, 0).best_move));
+
+    // Pack/unpack round trip, including negative and mate scores, depth 0,
+    // every bound, and a promotion move.
+    {
+        const std::array<search::Score, 7> scores{
+            0, 1, -1, 137, -32000, eval::kMateScore - 3,
+            -eval::kMateScore + 3};
+        const std::array<search::Bound, 3> bounds{
+            search::Bound::Exact, search::Bound::Lower, search::Bound::Upper};
+        const std::array<std::int16_t, 4> depths{0, 1, 99, 255};
+        const std::array<chess::Move, 3> moves{
+            chess::Move{},
+            chess::Move{chess::make_square(0, 6), chess::make_square(1, 7),
+                        chess::PieceType::Queen, chess::MoveFlag::Promotion},
+            chess::Move{chess::make_square(7, 7), chess::make_square(0, 0),
+                        chess::PieceType::Knight, chess::MoveFlag::EnPassant}};
+        for (const auto score : scores) {
+            for (const auto bound : bounds) {
+                for (const auto depth : depths) {
+                    for (const auto& move : moves) {
+                        search::TTEntry in{0xfedcba9876543210ULL, move, score,
+                                           depth, bound, 255};
+                        const auto out = search::unpack_tt_entry(
+                            in.key, search::pack_tt_data(in));
+                        assert(out.key == in.key);
+                        assert(same_move(out.best_move, in.best_move));
+                        assert(out.score == score);
+                        assert(out.depth == depth);
+                        assert(out.bound == bound);
+                        assert(out.generation == 255);
+                    }
+                }
+            }
+        }
+    }
+
+    // Concurrent store/probe: every key writes entries whose fields all
+    // derive from the key, so any hit must be self-consistent.
+    {
+        search::TranspositionTable shared;
+        shared.resize_megabytes(1);
+        const auto make = [](std::uint64_t key) {
+            const auto v = static_cast<int>(key % 200U);
+            return search::TTEntry{
+                key,
+                chess::Move{static_cast<chess::Square>(key % 64U),
+                            static_cast<chess::Square>(key / 64U % 64U),
+                            chess::PieceType::None, chess::MoveFlag::Quiet},
+                static_cast<search::Score>(v * 7 - 600),
+                static_cast<std::int16_t>(1 + v % 50),
+                static_cast<search::Bound>(v % 3),
+                0};
+        };
+        std::atomic<int> bad{0};
+        std::vector<std::thread> threads;
+        for (std::uint64_t t = 0; t < 4; ++t) {
+            threads.emplace_back([&, t] {
+                std::uint64_t x = 0x9E3779B97F4A7C15ULL * (t + 1U);
+                for (int i = 0; i < 300000; ++i) {
+                    x ^= x << 13U;
+                    x ^= x >> 7U;
+                    x ^= x << 17U;
+                    const std::uint64_t key = (x % 20000U) * 0x9E3779B97F4A7C15ULL;
+                    if (i % 2 == 0) {
+                        shared.store(make(key));
+                    } else if (const auto hit = shared.probe(key)) {
+                        const auto want = make(key);
+                        if (hit->key != key ||
+                            !same_move(hit->best_move, want.best_move) ||
+                            hit->score != want.score ||
+                            hit->depth != want.depth ||
+                            hit->bound != want.bound) {
+                            ++bad;
+                        }
+                    }
+                }
+            });
+        }
+        for (auto& thread : threads) {
+            thread.join();
+        }
+        assert(bad.load() == 0);
+    }
 
     constexpr int ply = 5;
     constexpr search::Score winning_mate = eval::kMateScore - 9;

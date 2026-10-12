@@ -74,14 +74,16 @@ int main() {
         "setoption name NNUEFile value a network.nnue\n"
         "setoption name OwnBook value true\n"
         "setoption name Hash value 0\n"
-        "setoption name Threads value 2\n"
+        "setoption name Threads value 4\n"
+        "setoption name Threads value 0\n"
+        "setoption name Threads value 65\n"
         "setoption name OwnBook value invalid\n"
         "setoption name NNUEFile\n"
         "setoption name NNUEFile network.nnue\n"
         "setoption name Unknown value network.nnue\nquit\n");
     controller.run(input, protocol, diagnostics);
     assert(controller.options().hash == 48);
-    assert(controller.options().threads == 1);
+    assert(controller.options().threads == 4);
     assert(controller.options().nnue_file.empty());
     assert(controller.options().own_book);
     assert(protocol.str().empty());

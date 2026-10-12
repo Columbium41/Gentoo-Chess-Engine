@@ -31,7 +31,8 @@ void write_identification(std::ostream& protocol,
     protocol << "id name chess-engine\n"
              << "id author chess-engine\n"
              << "option name Hash type spin default 16 min 1 max 1024\n"
-             << "option name Threads type spin default 1 min 1 max 1\n"
+             << "option name Threads type spin default 1 min 1 max "
+             << search::kMaxSearchThreads << '\n'
              << "option name NNUEFile type string default "
              << (default_nnue_file.empty() ? "<empty>" : default_nnue_file)
              << '\n'
@@ -306,7 +307,8 @@ bool apply_option(const Tokens& tokens, Options& options, std::string& error) {
         options.hash = parsed;
         return true;
     }
-    if (name == "Threads" && value_index == 3 && parsed == 1) {
+    if (name == "Threads" && value_index == 3 && parsed >= 1 &&
+        static_cast<std::size_t>(parsed) <= search::kMaxSearchThreads) {
         options.threads = parsed;
         return true;
     }
@@ -516,6 +518,10 @@ int UciController::run(std::istream& input, std::ostream& protocol,
         report_search(result, result.best_move.from == result.best_move.to, protocol);
     });
     search_controller.set_evaluator(&evaluator_);
+    // Options persist across run() calls; each run has its own controller.
+    if (options_.threads != 1) {
+        search_controller.set_threads(static_cast<std::size_t>(options_.threads));
+    }
     const auto stop_search = [&] {
         search_controller.request_stop();
         search_controller.wait();
@@ -599,6 +605,7 @@ int UciController::run(std::istream& input, std::ostream& protocol,
         } else if (tokens[0] == "setoption") {
             stop_search();
             const auto previous_hash = options_.hash;
+            const auto previous_threads = options_.threads;
             Options candidate = options_;
             std::string error;
             if (!apply_option(tokens, candidate, error)) {
@@ -637,6 +644,10 @@ int UciController::run(std::istream& input, std::ostream& protocol,
             if (options_.hash != previous_hash) {
                 search_controller.set_hash_size(
                     static_cast<std::size_t>(options_.hash));
+            }
+            if (options_.threads != previous_threads) {
+                search_controller.set_threads(
+                    static_cast<std::size_t>(options_.threads));
             }
         } else if (tokens[0] == "ucinewgame" && tokens.size() == 1) {
             stop_search();

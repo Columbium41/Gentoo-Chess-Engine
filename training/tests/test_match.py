@@ -547,6 +547,96 @@ class MatchHelpersTest(unittest.TestCase):
             result = match.run_game(chess, engine, pgn, Path("a"), Path("b"), 1, True, args)
             self.assertEqual(result["termination"], termination)
 
+    def test_default_threads_sends_no_threads_option(self):
+        args = match.build_parser().parse_args([
+            "--engine-a", "a", "--engine-b", "b",
+        ])
+        chess, engine, pgn = fake_runtime(["e2e4"])
+        result = match.run_game(chess, engine, pgn, Path("a"), Path("b"),
+                                1, True, args)
+        self.assertFalse(result["crash"])
+        # Default threads is 1, so no Threads option should be configured
+        for config in engine.configured:
+            self.assertNotIn("Threads", config)
+
+    def test_threads_option_sets_both_engines(self):
+        args = match.build_parser().parse_args([
+            "--engine-a", "a", "--engine-b", "b", "--threads", "4",
+        ])
+        chess, engine, pgn = fake_runtime(["e2e4"])
+        result = match.run_game(chess, engine, pgn, Path("a"), Path("b"),
+                                1, True, args)
+        self.assertFalse(result["crash"])
+        # Both engines should be configured with Threads 4
+        self.assertEqual(len(engine.configured), 2)
+        for config in engine.configured:
+            self.assertEqual(config["Threads"], 4)
+
+    def test_per_engine_threads_override_applies_only_to_that_engine(self):
+        args = match.build_parser().parse_args([
+            "--engine-a", "a", "--engine-b", "b", "--threads", "2",
+            "--engine-a-threads", "8",
+        ])
+        chess, engine, pgn = fake_runtime(["e2e4"])
+        result = match.run_game(chess, engine, pgn, Path("a"), Path("b"),
+                                1, True, args)
+        self.assertFalse(result["crash"])
+        # Engine A (white) should have Threads 8, engine B (black) should have Threads 2
+        self.assertEqual(len(engine.configured), 2)
+        self.assertEqual(engine.configured[0]["Threads"], 8)   # engine_a (white)
+        self.assertEqual(engine.configured[1]["Threads"], 2)   # engine_b (black)
+
+    def test_per_engine_threads_override_on_black_engine(self):
+        args = match.build_parser().parse_args([
+            "--engine-a", "a", "--engine-b", "b", "--threads", "2",
+            "--engine-b-threads", "8",
+        ])
+        chess, engine, pgn = fake_runtime(["e2e4"])
+        result = match.run_game(chess, engine, pgn, Path("a"), Path("b"),
+                                1, True, args)
+        self.assertFalse(result["crash"])
+        # Engine A (white) should have Threads 2, engine B (black) should have Threads 8
+        self.assertEqual(len(engine.configured), 2)
+        self.assertEqual(engine.configured[0]["Threads"], 2)   # engine_a (white)
+        self.assertEqual(engine.configured[1]["Threads"], 8)   # engine_b (black)
+
+    def test_json_config_records_thread_values(self):
+        old = match.load_dependencies
+        runtime = fake_runtime(["e2e4"], outcomes_after=1)
+        old_chess = sys.modules.get("chess")
+        sys.modules["chess"] = runtime[0]
+        match.load_dependencies = lambda: runtime
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                engine = root / "engine"
+                engine.write_text("engine", encoding="utf-8")
+                output = root / "match.json"
+                pgn = root / "match.pgn"
+                args = match.build_parser().parse_args([
+                    "--engine-a", str(engine), "--engine-b", str(engine),
+                    "--games", "1", "--max-plies", "1",
+                    "--threads", "4",
+                    "--engine-a-threads", "2",
+                    "--output", str(output), "--pgn", str(pgn),
+                ])
+                match.run_match(args)
+                payload = json.loads(output.read_text(encoding="utf-8"))
+                # Check that thread values are in config
+                self.assertEqual(payload["config"]["threads"], 4)
+                self.assertEqual(payload["config"]["engine_a_threads"], 2)
+                self.assertEqual(payload["config"]["engine_b_threads"], 4)
+                # Check that thread values are in resource_limits
+                self.assertEqual(payload["config"]["resource_limits"]["threads"], 4)
+                self.assertEqual(payload["config"]["resource_limits"]["engine_a_threads"], 2)
+                self.assertEqual(payload["config"]["resource_limits"]["engine_b_threads"], 4)
+        finally:
+            match.load_dependencies = old
+            if old_chess is None:
+                sys.modules.pop("chess", None)
+            else:
+                sys.modules["chess"] = old_chess
+
     def _nnue_runtime(self, info_for_ply=None):
         chess, engine, pgn = fake_runtime(["e2e4"], outcomes_after=4)
         original = engine.SimpleEngine.popen_uci

@@ -77,6 +77,8 @@ private:
     std::shared_ptr<const nnue::NnueNetwork> network_;
     std::uint64_t generation_ = 0;
     mutable std::atomic<bool> failed_{false};
+    // Set by the one thread that records the failure reason.
+    mutable std::atomic<bool> failure_claimed_{false};
     mutable std::atomic<std::uint64_t> fallback_count_{0};
     mutable std::array<char, kReasonCapacity> failure_reason_{};
 };

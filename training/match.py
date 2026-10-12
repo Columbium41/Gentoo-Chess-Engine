@@ -69,6 +69,7 @@ def build_parser():
     parser.add_argument("--timeout-ms", type=positive_integer, default=30_000)
     parser.add_argument("--max-plies", type=positive_integer, default=512)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--threads", type=positive_integer, default=1)
     parser.add_argument("--output", type=Path,
                         default=Path("training/match-results.json"))
     parser.add_argument("--pgn", type=Path)
@@ -82,6 +83,7 @@ def build_parser():
     for side in ("a", "b"):
         parser.add_argument(f"--engine-{side}-nnue-file", type=Path)
         parser.add_argument(f"--engine-{side}-nnue-manifest", type=Path)
+        parser.add_argument(f"--engine-{side}-threads", type=positive_integer)
     return parser
 
 
@@ -205,6 +207,10 @@ def configure_engine(engine, args, side=None):
         options["NNUEFile"] = str(network.resolve())
     else:
         options.update(classical_option(engine))
+    effective_threads = (getattr(args, f"engine_{side}_threads", None) or args.threads
+                        if side else args.threads)
+    if effective_threads != 1:
+        options["Threads"] = effective_threads
     if options:
         engine.configure(options)
 
@@ -630,6 +636,9 @@ def run_match(args, *, invocation=None, invocation_source="reconstructed"):
              if game["engine_identities"][side]["name"] != "unknown"),
             {"name": "unknown", "version": "unknown", "author": "unknown", "path": str(path)},
         )
+    effective_threads_a = args.engine_a_threads or args.threads
+    effective_threads_b = args.engine_b_threads or args.threads
+
     config = {
         "engine_a": str(args.engine_a),
         "engine_b": str(args.engine_b),
@@ -640,6 +649,9 @@ def run_match(args, *, invocation=None, invocation_source="reconstructed"):
         "timeout_ms": args.timeout_ms,
         "max_plies": args.max_plies,
         "seed": args.seed,
+        "threads": args.threads,
+        "engine_a_threads": effective_threads_a,
+        "engine_b_threads": effective_threads_b,
         "python": sys.version.split()[0],
         "python_chess": getattr(chess, "__version__", "unknown"),
         "openings": str(args.openings) if args.openings else None,
@@ -657,6 +669,7 @@ def run_match(args, *, invocation=None, invocation_source="reconstructed"):
             "depth": args.depth, "move_time_ms": args.move_time_ms,
             "tc": args.tc and f"{args.tc[0]:g}+{args.tc[1]:g}",
             "timeout_ms": args.timeout_ms, "max_plies": args.max_plies,
+            "threads": args.threads, "engine_a_threads": effective_threads_a, "engine_b_threads": effective_threads_b,
         },
         "evaluator": (evaluators["engine_a"] if evaluators["engine_a"]["name"] == "nnue" else
                       {"name": "classical"}),

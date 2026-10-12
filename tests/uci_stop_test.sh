@@ -24,7 +24,8 @@ def send(command):
     p.stdin.flush()
 def receive(target=out):
     try:
-        line = target.get(timeout=5)
+        # Generous: a 1024 MB Hash resize alone takes ~9 s under TSAN.
+        line = target.get(timeout=30)
     except queue.Empty:
         raise AssertionError('timeout waiting for engine response')
     assert line is not None, 'unexpected engine exit'
@@ -140,15 +141,42 @@ try:
                     'go binc 1 binc 2', 'go movestogo 1 movestogo 2',
                     'go movetime 999999999999999999999999',
                     'setoption name Hash value 0', 'setoption name Hash value 1025',
-                    'setoption name Hash value 1.5', 'setoption name Threads value 2',
+                    'setoption name Hash value 1.5', 'setoption name Threads value 65',
                     'setoption name Threads value 0', 'setoption name Unknown value x'):
         send(command)
         assert receive(err).startswith('invalid '), command
         barrier(bestmoves)
     for command in ('setoption name Hash value 1', 'setoption name Hash value 1024',
+                    'setoption name Threads value 64', 'setoption name Threads value 2',
                     'setoption name Threads value 1', 'setoption name NNUEFile value'):
         send(command)
         barrier(bestmoves)
+    assert err.empty(), 'unexpected diagnostic'
+
+    # Lazy SMP: helpers never print; stop, replacement and every limit still
+    # produce exactly one bestmove, and a Threads change joins the search.
+    send('setoption name Threads value 4')
+    send('position startpos')
+    for _ in range(3):
+        before = bestmoves
+        send('go infinite')
+        for _ in range(5):
+            barrier(before)
+        send('stop')
+        assert until('bestmove ') != 'bestmove 0000'
+        barrier(before + 1)
+    for command in ('go depth 4', 'go nodes 20000', 'go movetime 50',
+                    'go wtime 200 btime 200'):
+        before = bestmoves
+        send(command)
+        assert until('bestmove ') != 'bestmove 0000'
+        send('stop')
+        barrier(before + 1)
+    before = bestmoves
+    send('go infinite')
+    barrier(before)
+    send('setoption name Threads value 1')
+    barrier(before + 1)
     assert err.empty(), 'unexpected diagnostic'
 
     # These roots finish internally immediately. Unbounded infinite must keep

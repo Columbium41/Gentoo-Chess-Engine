@@ -1,3 +1,4 @@
+#include <atomic>
 #include <cassert>
 #include <cstddef>
 #include <cstdlib>
@@ -18,6 +19,8 @@ namespace {
 // around setup. This also checks SearchController's actual worker entry path.
 thread_local bool track_allocations = true;
 thread_local std::size_t allocation_count = 0;
+// Tracked allocations on every thread (Lazy SMP helpers report nothing).
+std::atomic<std::size_t> tracked_allocations{0};
 
 std::shared_ptr<const nnue::NnueNetwork> fixed_nnue_network() {
     nnue::NetworkParameters parameters;
@@ -46,6 +49,7 @@ void* operator new(std::size_t size) {
     }
     if (track_allocations) {
         ++allocation_count;
+        tracked_allocations.fetch_add(1U, std::memory_order_relaxed);
     }
     return memory;
 }
@@ -183,4 +187,30 @@ int main() {
         nnue_controller.wait();
     }
     assert(nnue_reports == 2);
+
+    // Lazy SMP: helper data is allocated by set_threads and threads are
+    // started on the owning thread, so neither the main worker nor any
+    // helper allocates during the search.
+    for (const std::size_t threads : {2U, 4U}) {
+        int smp_reports = 0;
+        search::SearchController smp_controller(
+            [&](const search::SearchResult& result) {
+                track_allocations = false;
+                assert(allocation_count == 0U);
+                assert(result.depth == 3);
+                assert(!result.principal_variation.empty());
+                ++smp_reports;
+            });
+        smp_controller.set_evaluator(&nnue_evaluator);
+        smp_controller.set_threads(threads);
+        auto smp_limits = controller_limits;
+        smp_limits.depth = 3;
+        for (int iteration = 0; iteration < 2; ++iteration) {
+            tracked_allocations.store(0U);
+            smp_controller.start(controller_position, smp_limits);
+            smp_controller.wait();
+            assert(tracked_allocations.load() == 0U);
+        }
+        assert(smp_reports == 2);
+    }
 }

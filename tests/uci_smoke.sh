@@ -55,7 +55,7 @@ $0 == "info string evaluator_status backend classical fallback_evals 0" { next }
 protocol_line == 1 && $0 != "id name chess-engine" { fail() }
 protocol_line == 2 && $0 != "id author chess-engine" { fail() }
 protocol_line == 3 && $0 != "option name Hash type spin default 16 min 1 max 1024" { fail() }
-protocol_line == 4 && $0 != "option name Threads type spin default 1 min 1 max 1" { fail() }
+protocol_line == 4 && $0 != "option name Threads type spin default 1 min 1 max 64" { fail() }
 protocol_line == 5 && $0 !~ /^option name NNUEFile type string default [^ ].*$/ { fail() }
 protocol_line == 6 && $0 != "option name OwnBook type check default false" { fail() }
 protocol_line == 7 && $0 != "option name BookFile type string default <empty>" { fail() }

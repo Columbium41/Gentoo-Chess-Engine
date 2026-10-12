@@ -589,3 +589,49 @@ nodes and picks `d3e3` instead of `d3d4`. `pruning_regression` and
 `search_explosion` passed unchanged at every accepted step. Search behaviour
 changed, so NNUE parity must be regenerated, and the network re-gated, on
 this binary before any new gate claim.
+
+## Lazy SMP (October 11)
+
+UCI `option name Threads type spin default 1 min 1 max 64`. N threads search
+the same root and share one transposition table. Plan:
+`plans/2026-10-11-lazy-smp.md`.
+
+- **Lock-free TT.** Each slot holds two relaxed atomic words, `data` and
+  `key ^ data`, so a torn write reads as a miss. Buckets hold four slots in
+  64 bytes. `probe` returns a copy (`std::optional<TTEntry>`). Slots shrank
+  from 32 to 16 bytes, so 16 MB now holds 1,048,576 entries instead of
+  524,288. `clear`, `new_search`, and `resize` run only while no search does.
+- **Search.** `Threads 1` runs the unchanged single-threaded path and matches
+  the previous engine at fixed depth on all 15 speed and explosion positions,
+  NNUE and classical. With more threads, helpers run iterative deepening
+  with the usual depth-skip pattern and produce no output. The main thread
+  owns all limits and reports its own result. When it finishes, it stops and
+  joins the helpers. Nodes are added to a shared counter every 1024 nodes.
+  Per-thread data is allocated when `Threads` changes, never during a
+  search. After an NNUE failure the TT is cleared only after the join.
+- `training.match` gained `--threads`, `--engine-a-threads`, and
+  `--engine-b-threads`. It sends `Threads` only when the value is not 1.
+- Tests: new `search_smp` test. The full CTest suite is clean under
+  ThreadSanitizer. `stop` latency is under 2 ms.
+
+NNUE nodes per second over 5 s on the M1 Air (4 performance + 4 efficiency
+cores):
+
+| Threads | 1 | 2 | 4 | 8 |
+|---|---|---|---|---|
+| NPS | 724k | 1241k | 2083k | 2777k |
+| Speedup | 1.00 | 1.71 | 2.88 | 3.83 |
+
+Matches: 200 games each, 30 paired openings, `--tc 8+0.08`, NNUE, seed 0:
+
+| Engine A | Engine B | W/D/L | Score | Rule |
+|---|---|---|---|---|
+| Threads 4 | Threads 1 | 102/77/21 | **0.7025** | ≥ 0.55: pass |
+| Threads 1 | `engine-final` (fb9afc2) | 55/101/44 | 0.5275 | ≥ 0.46: pass |
+| Threads 8 | Threads 4 | 53/92/55 | 0.495 | informational |
+
+None of the three matches had a crash, illegal move, time forfeit, or
+evaluator fallback. On this machine 8 threads give no gain over 4, because
+threads 5–8 run on efficiency cores. `Threads` stays 1 by default. Built in
+`build-search-oct10/engine-smp`, and `build-release/` is unchanged.
+Regenerate parity and re-gate on a rebuilt binary before any gate claim.

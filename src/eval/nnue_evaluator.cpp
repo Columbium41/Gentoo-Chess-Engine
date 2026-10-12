@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <exception>
+#include <thread>
 #include <utility>
 
 namespace eval {
@@ -115,12 +116,14 @@ void Evaluator::copy_failure_state(const Evaluator& other) noexcept {
     failure_reason_ = other.failure_reason_;
     fallback_count_.store(other.fallback_count_.load(std::memory_order_relaxed),
                           std::memory_order_relaxed);
-    failed_.store(other.failed_.load(std::memory_order_acquire),
-                  std::memory_order_release);
+    const bool failed = other.failed_.load(std::memory_order_acquire);
+    failure_claimed_.store(failed, std::memory_order_relaxed);
+    failed_.store(failed, std::memory_order_release);
 }
 
 void Evaluator::reset_failure_state() noexcept {
     failed_.store(false, std::memory_order_release);
+    failure_claimed_.store(false, std::memory_order_relaxed);
     fallback_count_.store(0U, std::memory_order_relaxed);
     failure_reason_.fill('\0');
 }
@@ -128,13 +131,23 @@ void Evaluator::reset_failure_state() noexcept {
 Score Evaluator::fallback(const chess::Position& position,
                           const char* reason) const {
     if (!failed_.load(std::memory_order_acquire)) {
-        // Searches evaluate on one thread; the reason is written before the
-        // release store so concurrent status readers see a complete string.
-        const auto length =
-            std::min(std::strlen(reason), failure_reason_.size() - 1U);
-        std::copy_n(reason, length, failure_reason_.begin());
-        failure_reason_[length] = '\0';
-        failed_.store(true, std::memory_order_release);
+        // Lazy SMP threads may fail at the same time: only the thread that
+        // claims the failure writes the reason, before the release store, so
+        // status readers see a complete string. The others wait for that
+        // store, so the session never returns to NNUE after a fallback.
+        bool expected = false;
+        if (failure_claimed_.compare_exchange_strong(
+                expected, true, std::memory_order_acq_rel)) {
+            const auto length =
+                std::min(std::strlen(reason), failure_reason_.size() - 1U);
+            std::copy_n(reason, length, failure_reason_.begin());
+            failure_reason_[length] = '\0';
+            failed_.store(true, std::memory_order_release);
+        } else {
+            while (!failed_.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+        }
     }
     fallback_count_.fetch_add(1U, std::memory_order_relaxed);
     return evaluate_classical_fast(position);

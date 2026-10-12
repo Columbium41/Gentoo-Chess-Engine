@@ -2,11 +2,15 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
+#include <utility>
+#include <vector>
 
 #include "chess/movegen.hpp"
 #include "chess/zobrist.hpp"
@@ -27,6 +31,8 @@ constexpr Score kReverseFutilityMargin = 120;
 constexpr int kReverseFutilityDepth = 3;
 constexpr Score kAspirationWindow = 16;
 constexpr std::uint64_t kDeadlineCheckInterval = 1024;
+// Lazy SMP: each thread adds its node count to the shared total in batches.
+constexpr std::uint64_t kNodeFlushInterval = 1024;
 // ponytail: bound quiescence extensions at eight plies; replace with
 // repetition-aware extensions if baseline strength needs more horizon.
 constexpr int kMaxQuiescencePly = 8;
@@ -46,6 +52,32 @@ std::array<std::array<int, 64>, 64> make_reductions() {
     return table;
 }
 const auto kReductions = make_reductions();
+
+// How a search thread takes part in a Lazy SMP search. The default is the
+// single-threaded search: private node counting, and a mid-search NNUE
+// failure clears the (unshared) TT.
+struct ThreadSetup {
+    // Shared node total; null in single-threaded searches.
+    std::atomic<std::uint64_t>* shared_nodes = nullptr;
+    // 0 is the main thread; helpers (1..) skip some depths.
+    std::size_t helper_index = 0;
+};
+
+// Depth-skipping pattern for helper threads (the classic Lazy SMP tables):
+// helper i searches depth d unless ((d + phase) / size) is odd, so helpers
+// spread across neighbouring depths instead of duplicating the main thread.
+constexpr std::array<int, 20> kSkipSize{1, 1, 2, 2, 2, 2, 3, 3, 3, 3,
+                                        3, 3, 4, 4, 4, 4, 4, 4, 4, 4};
+constexpr std::array<int, 20> kSkipPhase{0, 1, 0, 1, 2, 3, 0, 1, 2, 3,
+                                         4, 5, 0, 1, 2, 3, 4, 5, 6, 7};
+
+bool helper_skips_depth(std::size_t helper_index, int depth) {
+    if (helper_index == 0) {
+        return false;
+    }
+    const auto slot = (helper_index - 1U) % kSkipSize.size();
+    return ((depth + kSkipPhase[slot]) / kSkipSize[slot]) % 2 != 0;
+}
 
 struct SearchContext {
     const SearchLimits& limits;
@@ -72,13 +104,16 @@ struct SearchContext {
     // Owned by SearchStorage; null for classical, rebuild-reference, and
     // failed-NNUE searches.
     nnue::Accumulator* accumulator = nullptr;
+    std::atomic<std::uint64_t>* shared_nodes = nullptr;
+    std::uint64_t flushed_nodes = 0;
 
     SearchContext(const SearchLimits& search_limits,
                   TranspositionTable* table,
                   const eval::Evaluator* selected_evaluator,
-                  nnue::Accumulator* search_accumulator)
+                  nnue::Accumulator* search_accumulator,
+                  const ThreadSetup& setup = {})
         : limits(search_limits), transposition_table(table),
-          evaluator(selected_evaluator) {
+          evaluator(selected_evaluator), shared_nodes(setup.shared_nodes) {
         if (evaluator != nullptr && evaluator->nnue_failed()) {
             nnue_failure_seen = true;
         } else if (search_accumulator != nullptr && evaluator != nullptr &&
@@ -98,7 +133,7 @@ struct SearchContext {
             stopped = true;
             return true;
         }
-        if (limits.nodes && nodes >= *limits.nodes) {
+        if (limits.nodes && total_nodes() >= *limits.nodes) {
             stopped = true;
             return true;
         }
@@ -116,7 +151,29 @@ struct SearchContext {
             return false;
         }
         ++nodes;
+        if (shared_nodes != nullptr &&
+            nodes - flushed_nodes >= kNodeFlushInterval) {
+            flush_nodes();
+        }
         return true;
+    }
+
+    // This thread's nodes in single-threaded searches; the approximate total
+    // over all threads in a Lazy SMP search.
+    std::uint64_t total_nodes() const {
+        if (shared_nodes == nullptr) {
+            return nodes;
+        }
+        return shared_nodes->load(std::memory_order_relaxed) +
+               (nodes - flushed_nodes);
+    }
+
+    void flush_nodes() {
+        if (shared_nodes != nullptr && nodes != flushed_nodes) {
+            shared_nodes->fetch_add(nodes - flushed_nodes,
+                                    std::memory_order_relaxed);
+            flushed_nodes = nodes;
+        }
     }
 };
 
@@ -132,7 +189,12 @@ Score evaluate_fast(const chess::Position& position, SearchContext& context) {
         // of this search (and later searches) cannot reuse them.
         context.nnue_failure_seen = true;
         context.accumulator = nullptr;
-        if (context.transposition_table != nullptr) {
+        if (context.shared_nodes != nullptr) {
+            // Lazy SMP: the table is shared, so it cannot be cleared while
+            // other threads use it. This thread stops using it; the
+            // controller clears it after joining every thread.
+            context.transposition_table = nullptr;
+        } else if (context.transposition_table != nullptr) {
             context.transposition_table->clear();
         }
     }
@@ -247,8 +309,8 @@ void reconstruct_tt_pv(const chess::Position& root, chess::Move first_move,
             break;
         }
 
-        const auto* entry = table->probe(position.key());
-        if (entry == nullptr || entry->depth < max_length - depth - 1) {
+        const auto entry = table->probe(position.key());
+        if (!entry || entry->depth < max_length - depth - 1) {
             break;
         }
         move = entry->best_move;
@@ -303,8 +365,8 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
     std::optional<chess::Move> hash_move;
     if (context.transposition_table != nullptr &&
         tt_reuse_allowed(position)) {
-        const auto* entry = context.transposition_table->probe(position.key());
-        if (entry != nullptr) {
+        const auto entry = context.transposition_table->probe(position.key());
+        if (entry) {
             hash_move = entry->best_move;
             if (entry->depth >= depth) {
                 const auto score = score_from_tt(entry->score, ply);
@@ -526,9 +588,8 @@ Score quiescence(chess::Position& position, Score alpha, Score beta, int ply,
                         tt_reuse_allowed(position);
     std::optional<chess::Move> hash_move;
     if (use_tt) {
-        if (const auto* entry =
-                context.transposition_table->probe(position.key());
-            entry != nullptr) {
+        if (const auto entry =
+                context.transposition_table->probe(position.key())) {
             const auto score = score_from_tt(entry->score, ply);
             // Every stored depth (>= 0) covers a quiescence search.
             if (beta - alpha == 1 &&
@@ -585,7 +646,7 @@ Score quiescence(chess::Position& position, Score alpha, Score beta, int ply,
     if (!in_check) {
         const auto stand_pat = evaluate_fast(position, context);
         if (stand_pat >= beta) {
-            if (use_tt) {
+            if (use_tt && context.transposition_table != nullptr) {
                 context.transposition_table->store(
                     TTEntry{position.key(), chess::Move{},
                             score_to_tt(stand_pat, ply), 0, Bound::Lower, 0});
@@ -647,7 +708,8 @@ Score quiescence(chess::Position& position, Score alpha, Score beta, int ply,
             break;
         }
     }
-    if (found_move && use_tt) {
+    // A Lazy SMP thread drops the shared table after an NNUE failure.
+    if (found_move && use_tt && context.transposition_table != nullptr) {
         // Depth 0: every negamax store (depth >= 1) supersedes it. best_move
         // stays null unless a move raised alpha; store() then keeps the old.
         const auto bound = best_score <= alpha_original
@@ -777,10 +839,18 @@ int maximum_depth(const SearchLimits& limits) {
                : 1;
 }
 
+void iterate(chess::Position& position, const SearchLimits& limits,
+             SearchResult& result, SearchContext& context,
+             std::size_t helper_index,
+             std::chrono::steady_clock::time_point search_start);
+
+// slot: a preallocated place for the (large) context; null builds it on
+// this thread's stack.
 void run_search(chess::Position& position, const SearchLimits& limits,
                 SearchResult& result, TranspositionTable* transposition_table,
                 const eval::Evaluator* evaluator,
-                nnue::Accumulator* accumulator) {
+                nnue::Accumulator* accumulator, const ThreadSetup& setup = {},
+                std::optional<SearchContext>* slot = nullptr) {
     result.best_move = {};
     result.score = 0;
     result.depth = 0;
@@ -797,9 +867,26 @@ void run_search(chess::Position& position, const SearchLimits& limits,
     result.max_ply = 0;
     result.principal_variation.clear();
     const auto search_start = std::chrono::steady_clock::now();
+    if (slot != nullptr) {
+        auto& context = slot->emplace(limits, transposition_table, evaluator,
+                                      accumulator, setup);
+        iterate(position, limits, result, context, setup.helper_index,
+                search_start);
+        context.flush_nodes();
+    } else {
+        SearchContext context(limits, transposition_table, evaluator,
+                              accumulator, setup);
+        iterate(position, limits, result, context, setup.helper_index,
+                search_start);
+        context.flush_nodes();
+    }
+}
+
+void iterate(chess::Position& position, const SearchLimits& limits,
+             SearchResult& result, SearchContext& context,
+             std::size_t helper_index,
+             std::chrono::steady_clock::time_point search_start) {
     int stable_iterations = 0;
-    SearchContext context(limits, transposition_table, evaluator,
-                          accumulator);
     position.reserve_history(
         position.history().size() + static_cast<std::size_t>(kMaxPly));
     if (context.accumulator) {
@@ -840,9 +927,9 @@ void run_search(chess::Position& position, const SearchLimits& limits,
     int best_pv_length = 0;
     Score best_score = evaluate_fast(position, context);
     std::optional<chess::Move> root_tt_move;
-    if (transposition_table != nullptr && tt_reuse_allowed(position)) {
-        if (const auto* entry = transposition_table->probe(position.key());
-            entry != nullptr) {
+    if (context.transposition_table != nullptr && tt_reuse_allowed(position)) {
+        if (const auto entry =
+                context.transposition_table->probe(position.key())) {
             root_tt_move = entry->best_move;
         }
     }
@@ -850,6 +937,9 @@ void run_search(chess::Position& position, const SearchLimits& limits,
     for (int depth = 1; depth <= maximum_depth(limits); ++depth) {
         if (context.stopped) {
             break;
+        }
+        if (helper_skips_depth(helper_index, depth)) {
+            continue;
         }
         chess::Move iteration_best_move = result.best_move;
         Score iteration_score = best_score;
@@ -905,11 +995,13 @@ void run_search(chess::Position& position, const SearchLimits& limits,
             }
             break;
         }
-        if (transposition_table != nullptr && iteration_pv_length < depth) {
+        if (context.transposition_table != nullptr &&
+            iteration_pv_length < depth) {
             PrincipalVariation tt_pv{};
             int tt_pv_length = 0;
             reconstruct_tt_pv(position, iteration_best_move, depth,
-                              transposition_table, tt_pv, tt_pv_length);
+                              context.transposition_table, tt_pv,
+                              tt_pv_length);
             if (tt_pv_length > iteration_pv_length) {
                 iteration_pv = tt_pv;
                 iteration_pv_length = tt_pv_length;
@@ -925,9 +1017,9 @@ void run_search(chess::Position& position, const SearchLimits& limits,
         best_pv = iteration_pv;
         best_pv_length = iteration_pv_length;
         result.depth = depth;
-        if (transposition_table != nullptr &&
+        if (context.transposition_table != nullptr &&
             tt_reuse_allowed(position)) {
-            transposition_table->store(
+            context.transposition_table->store(
                 TTEntry{position.key(), iteration_best_move,
                         score_to_tt(iteration_score, 0),
                         static_cast<std::int16_t>(depth), Bound::Exact, 0});
@@ -973,11 +1065,61 @@ void run_search(chess::Position& position, const SearchLimits& limits,
 
 }  // namespace
 
+namespace {
+
+// Creates the search accumulator for the evaluator's network, once per
+// network revision; never inside a search.
+void prepare_search_accumulator(const eval::Evaluator* evaluator,
+                                std::optional<nnue::Accumulator>& accumulator,
+                                std::uint64_t& accumulator_revision) noexcept {
+    static_assert(static_cast<std::size_t>(kMaxPly) <=
+                  nnue::kDefaultSnapshotCapacity);
+    if (evaluator == nullptr || !evaluator->uses_nnue()) {
+        accumulator.reset();
+        accumulator_revision = 0;
+        return;
+    }
+    const auto revision = evaluator->network_revision();
+    if (accumulator && accumulator_revision == revision) {
+        return;
+    }
+    // Runs at setup, or at the first search after the network changed.
+    try {
+        accumulator.emplace(evaluator->make_accumulator());
+        accumulator->reserve_snapshots(nnue::kDefaultSnapshotCapacity);
+        accumulator_revision = revision;
+    } catch (...) {
+        // Without an accumulator the search evaluates by full refresh.
+        accumulator.reset();
+        accumulator_revision = 0;
+    }
+}
+
+}  // namespace
+
+// Everything a Lazy SMP helper needs, allocated once per thread-count change.
+struct SearchStorage::HelperThread {
+    chess::Position position;
+    SearchResult result;
+    SearchLimits limits;
+    std::optional<nnue::Accumulator> accumulator;
+    std::uint64_t accumulator_revision = 0;
+    // PV tables, state stacks and move ordering; rebuilt in place per search.
+    std::optional<SearchContext> context;
+
+    HelperThread() {
+        position.reserve_history(static_cast<std::size_t>(kMaxPly));
+        result.principal_variation.reserve(static_cast<std::size_t>(kMaxPly));
+    }
+};
+
 SearchStorage::SearchStorage() {
     position_.reserve_history(static_cast<std::size_t>(kMaxPly));
     result_.principal_variation.reserve(static_cast<std::size_t>(kMaxPly));
     transposition_table_.resize_megabytes(16);
 }
+
+SearchStorage::~SearchStorage() = default;
 
 void SearchStorage::set_position(const chess::Position& position) {
     position_.reserve_history(position.history().size() +
@@ -1005,26 +1147,32 @@ void SearchStorage::set_evaluator(const eval::Evaluator* evaluator) noexcept {
 }
 
 void SearchStorage::prepare_accumulator() noexcept {
-    static_assert(static_cast<std::size_t>(kMaxPly) <=
-                  nnue::kDefaultSnapshotCapacity);
-    if (evaluator_ == nullptr || !evaluator_->uses_nnue()) {
-        accumulator_.reset();
-        accumulator_revision_ = 0;
+    prepare_search_accumulator(evaluator_, accumulator_,
+                               accumulator_revision_);
+    for (auto& helper : helpers_) {
+        prepare_search_accumulator(evaluator_, helper->accumulator,
+                                   helper->accumulator_revision);
+    }
+}
+
+void SearchStorage::set_thread_count(std::size_t threads) {
+    threads = std::clamp<std::size_t>(threads, 1U, kMaxSearchThreads);
+    const auto helper_count = threads - 1U;
+    if (helper_count <= helpers_.size()) {
+        helpers_.resize(helper_count);
         return;
     }
-    const auto revision = evaluator_->network_revision();
-    if (accumulator_ && accumulator_revision_ == revision) {
-        return;
+    std::vector<std::unique_ptr<HelperThread>> added;
+    added.reserve(helper_count - helpers_.size());
+    while (helpers_.size() + added.size() < helper_count) {
+        auto helper = std::make_unique<HelperThread>();
+        prepare_search_accumulator(evaluator_, helper->accumulator,
+                                   helper->accumulator_revision);
+        added.push_back(std::move(helper));
     }
-    // Runs at setup, or at the first search after the network changed.
-    try {
-        accumulator_.emplace(evaluator_->make_accumulator());
-        accumulator_->reserve_snapshots(nnue::kDefaultSnapshotCapacity);
-        accumulator_revision_ = revision;
-    } catch (...) {
-        // Without an accumulator the search evaluates by full refresh.
-        accumulator_.reset();
-        accumulator_revision_ = 0;
+    helpers_.reserve(helper_count);
+    for (auto& helper : added) {
+        helpers_.push_back(std::move(helper));
     }
 }
 
@@ -1042,6 +1190,61 @@ std::size_t SearchStorage::transposition_table_capacity() const noexcept {
 
 const SearchResult& SearchStorage::result() const noexcept {
     return result_;
+}
+
+void SearchStorage::prepare_parallel_search() {
+    // The same preparation search() does on its worker, done here before any
+    // thread starts: the table is shared and may only change while idle.
+    const auto state = evaluator_state(evaluator_);
+    if (evaluator_state_ != state) {
+        transposition_table_.clear();
+        evaluator_state_ = state;
+    }
+    transposition_table_.new_search();
+    prepare_accumulator();
+    shared_nodes_.store(0U, std::memory_order_relaxed);
+    for (auto& helper : helpers_) {
+        helper->position.reserve_history(position_.history().size() +
+                                         static_cast<std::size_t>(kMaxPly));
+        helper->position = position_;
+    }
+}
+
+void SearchStorage::run_parallel_main(const SearchLimits& limits) {
+    nnue::Accumulator* accumulator =
+        nnue_rebuild_reference_ || !accumulator_ ? nullptr : &*accumulator_;
+    run_search(position_, limits, result_, &transposition_table_, evaluator_,
+               accumulator, ThreadSetup{&shared_nodes_, 0U});
+}
+
+void SearchStorage::run_helper(std::size_t index,
+                               const std::atomic<bool>* stop) {
+    auto& helper = *helpers_[index];
+    // Helpers search until stopped: no depth, node, or time limit of their
+    // own, and they never report.
+    helper.limits = SearchLimits{};
+    helper.limits.infinite = true;
+    helper.limits.stop = stop;
+    nnue::Accumulator* accumulator =
+        nnue_rebuild_reference_ || !helper.accumulator
+            ? nullptr
+            : &*helper.accumulator;
+    run_search(helper.position, helper.limits, helper.result,
+               &transposition_table_, evaluator_, accumulator,
+               ThreadSetup{&shared_nodes_, index + 1U}, &helper.context);
+}
+
+void SearchStorage::finish_parallel_search() {
+    // Every thread flushed its count when its search returned.
+    result_.nodes = shared_nodes_.load(std::memory_order_relaxed);
+    // An NNUE session that failed during the search left NNUE-contract
+    // entries in the shared table (no thread could clear it while others
+    // used it); every thread is joined now.
+    const auto state = evaluator_state(evaluator_);
+    if (evaluator_state_ != state) {
+        transposition_table_.clear();
+        evaluator_state_ = state;
+    }
 }
 
 SearchResult search(chess::Position position, const SearchLimits& limits) {
@@ -1084,11 +1287,33 @@ void SearchController::start(chess::Position position, SearchLimits limits) {
     wait();
     storage_.set_position(position);
     stop_.store(false, std::memory_order_relaxed);
+    helpers_stop_.store(false, std::memory_order_relaxed);
     limits.stop = &stop_;
+    const bool parallel = storage_.thread_count() > 1U;
+    if (parallel) {
+        storage_.prepare_parallel_search();
+    }
     searching_.store(true);
     try {
-        worker_ = std::jthread([this, limits] {
-            search(storage_, limits);
+        if (parallel) {
+            for (std::size_t index = 0; index < helpers_.size(); ++index) {
+                helpers_[index] = std::jthread([this, index] {
+                    storage_.run_helper(index, &helpers_stop_);
+                });
+            }
+        }
+        worker_ = std::jthread([this, limits, parallel] {
+            if (parallel) {
+                storage_.run_parallel_main(limits);
+                // The main thread alone decides when the search ends.
+                helpers_stop_.store(true, std::memory_order_relaxed);
+                for (auto& helper : helpers_) {
+                    helper.join();
+                }
+                storage_.finish_parallel_search();
+            } else {
+                search(storage_, limits);
+            }
             if (limits.infinite && !limits.depth && !limits.nodes &&
                 !limits.move_time) {
                 // Internal completion (draw, terminal root, or depth ceiling)
@@ -1101,6 +1326,12 @@ void SearchController::start(chess::Position position, SearchLimits limits) {
             searching_.store(false);
         });
     } catch (...) {
+        helpers_stop_.store(true, std::memory_order_relaxed);
+        for (auto& helper : helpers_) {
+            if (helper.joinable()) {
+                helper.join();
+            }
+        }
         searching_.store(false);
         throw;
     }
@@ -1125,7 +1356,17 @@ void SearchController::new_game() {
     storage_.clear_transposition_table();
 }
 
+void SearchController::set_threads(std::size_t threads) {
+    request_stop();
+    wait();
+    threads = std::clamp<std::size_t>(threads, 1U, kMaxSearchThreads);
+    std::vector<std::jthread> helpers(threads - 1U);
+    storage_.set_thread_count(threads);
+    helpers_ = std::move(helpers);
+}
+
 void SearchController::request_stop() {
+    helpers_stop_.store(true, std::memory_order_relaxed);
     stop_.store(true, std::memory_order_relaxed);
     stop_.notify_all();
 }

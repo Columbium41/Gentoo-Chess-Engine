@@ -847,3 +847,24 @@ matches `cefb66ad…` exactly for both evaluators on 13 positions, and:
 `--champion`, the gate still uses classical for both opponent slots; to gate
 a future candidate against this network, pass it with `--champion` and
 `--champion-manifest`.
+
+**Single-change candidates (October 11): both rejected.** Two variants of
+the promoted recipe (256/32, factorizer, `--lr-decay 0.3`,
+`--weight-decay 0.5`, `data/packed-20261008`) were trained, exported with
+the same scales, and matched against `selected.nnue`. Both sides ran the
+same binary (`fb9afc2` search code). Each match was 200 games at 100
+ms/move with 30 paired openings, seed 0. A candidate needed a score of
+0.55, or 0.52 plus a confirming second match.
+
+| Candidate | Change | Selected epoch, validation MSE | W / D / L | Score |
+| --- | --- | --- | --- | ---: |
+| `c1` | `--result-weight 0.25` | 5, 0.04451 (teacher-only, worse by construction) | 58 / 82 / 60 | 0.495 |
+| `c2` | `--weight-decay 1.0`, 8 epochs | 7, 0.04278 (champion 0.04304) | 49 / 91 / 60 | 0.4725 |
+
+No match had crashes, illegal moves, forfeits, or evaluator fallbacks.
+`c2`'s 0.6% lower validation MSE did not carry over to play, and the
+result blend did not help at this data size. No parity, gate, or promotion
+followed. Artifacts are in `checkpoints/packed-20261011/` and
+`networks/packed-20261011/`. Further network gains likely need more or
+better-labelled data, or a larger architecture, rather than tuning on this
+dataset.
