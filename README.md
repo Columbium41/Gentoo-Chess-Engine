@@ -632,6 +632,42 @@ Matches: 200 games each, 30 paired openings, `--tc 8+0.08`, NNUE, seed 0:
 
 None of the three matches had a crash, illegal move, time forfeit, or
 evaluator fallback. On this machine 8 threads give no gain over 4, because
-threads 5–8 run on efficiency cores. `Threads` stays 1 by default. Built in
-`build-search-oct10/engine-smp`, and `build-release/` is unchanged.
-Regenerate parity and re-gate on a rebuilt binary before any gate claim.
+threads 5–8 run on efficiency cores. `Threads` stays 1 by default. The matches
+used `build-search-oct10/engine-smp`.
+
+Parity and gate on the committed binary (October 12): `build-release/` was
+rebuilt from `a412d05` (engine sha256 `26931731…`). Commands and settings
+are the same as v5, and the gate runs at the default `Threads 1`.
+
+| Report | Result |
+|---|---|
+| `selected-parity-v6.json` | passed; quantization drift 0.061, same as v5 |
+| `selected-gate-v6.json` | **promote**; short 2/1/1 and 2/1/1, long 17/2/1 vs champion (0.90, +311) and 11/3/6 vs classical (0.625, +63); all 4 probes solved |
+
+There were no crashes, illegal moves, time forfeits, or evaluator fallbacks.
+Champion and classical are the same engine, so the two long slots are
+repeated evidence with wide intervals; v5 had 13/2/5 and 15/4/1.
+
+## Rating against Stockfish (October 12)
+
+`training.match` gained `--engine-a-option` / `--engine-b-option NAME=VALUE`
+(repeatable, recorded in the JSON config). They limit Stockfish 19
+(`data/tools/stockfish/stockfish-macos-universal`) with
+`UCI_LimitStrength=true` and `UCI_Elo`. The engine is `build-release/` at
+`a412d05` with the default network and `Threads 1`; Stockfish also uses one
+thread. All matches use 8+0.08, 30 paired openings, and seed 0. Results are in
+`build-release/elo/`.
+
+| Stockfish `UCI_Elo` | Games | W/D/L | Score | Implied rating |
+|---|---|---|---|---|
+| 2200 | 40 | 32/5/3 | 0.8625 | about 2500 or more |
+| 2500 | 40 | 27/9/4 | 0.7875 | about 2730 |
+| 2800 | 40 | 7/18/15 | 0.40 | about 2730 |
+| **2700** | 200 | 50/86/64 | **0.465** | **about 2680** (per-game 95% about 2640 to 2710) |
+
+There were no crashes, illegal moves, or fallbacks. Stockfish lost one game
+on time, in the 2700 match. Stockfish calibrates `UCI_Elo` at slower time
+controls, so this is a blitz "limited-Stockfish equivalent", not a CCRL or
+FIDE rating. The harness's per-opening interval is much wider (−211 to +155),
+because there are only 30 openings. The JSON labels Stockfish's evaluator as
+"classical"; that label means only that it is not our NNUE.

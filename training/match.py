@@ -56,6 +56,14 @@ def time_control(value):
     return base, inc
 
 
+def uci_option(value):
+    """Parse NAME=VALUE for an extra UCI option."""
+    name, sep, option_value = value.partition("=")
+    if not sep or not name.strip():
+        raise argparse.ArgumentTypeError("expected NAME=VALUE")
+    return name.strip(), option_value
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine-a", required=True, type=Path)
@@ -84,6 +92,9 @@ def build_parser():
         parser.add_argument(f"--engine-{side}-nnue-file", type=Path)
         parser.add_argument(f"--engine-{side}-nnue-manifest", type=Path)
         parser.add_argument(f"--engine-{side}-threads", type=positive_integer)
+        parser.add_argument(f"--engine-{side}-option", type=uci_option, action="append",
+                            default=[], metavar="NAME=VALUE",
+                            help="extra UCI option for this engine; repeatable")
     return parser
 
 
@@ -211,6 +222,8 @@ def configure_engine(engine, args, side=None):
                         if side else args.threads)
     if effective_threads != 1:
         options["Threads"] = effective_threads
+    if side:
+        options.update(getattr(args, f"engine_{side}_option", None) or [])
     if options:
         engine.configure(options)
 
@@ -652,6 +665,8 @@ def run_match(args, *, invocation=None, invocation_source="reconstructed"):
         "threads": args.threads,
         "engine_a_threads": effective_threads_a,
         "engine_b_threads": effective_threads_b,
+        "engine_a_options": dict(args.engine_a_option),
+        "engine_b_options": dict(args.engine_b_option),
         "python": sys.version.split()[0],
         "python_chess": getattr(chess, "__version__", "unknown"),
         "openings": str(args.openings) if args.openings else None,

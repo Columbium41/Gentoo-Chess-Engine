@@ -1,4 +1,6 @@
+import contextlib
 import hashlib
+import io
 import importlib.util
 import json
 import sys
@@ -585,6 +587,26 @@ class MatchHelpersTest(unittest.TestCase):
         self.assertEqual(len(engine.configured), 2)
         self.assertEqual(engine.configured[0]["Threads"], 8)   # engine_a (white)
         self.assertEqual(engine.configured[1]["Threads"], 2)   # engine_b (black)
+
+    def test_engine_options_apply_only_to_their_engine(self):
+        args = match.build_parser().parse_args([
+            "--engine-a", "a", "--engine-b", "b",
+            "--engine-b-option", "UCI_LimitStrength=true",
+            "--engine-b-option", "UCI_Elo=2000",
+        ])
+        chess, engine, pgn = fake_runtime(["e2e4"])
+        result = match.run_game(chess, engine, pgn, Path("a"), Path("b"),
+                                1, True, args)
+        self.assertFalse(result["crash"])
+        # Engine A (white) has no options, so only engine B is configured.
+        self.assertEqual(engine.configured,
+                         [{"UCI_LimitStrength": "true", "UCI_Elo": "2000"}])
+
+    def test_engine_option_requires_name_and_value(self):
+        for bad in ("UCI_Elo", "=2000"):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                match.build_parser().parse_args([
+                    "--engine-a", "a", "--engine-b", "b", "--engine-a-option", bad])
 
     def test_per_engine_threads_override_on_black_engine(self):
         args = match.build_parser().parse_args([
