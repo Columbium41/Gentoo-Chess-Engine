@@ -671,3 +671,27 @@ controls, so this is a blitz "limited-Stockfish equivalent", not a CCRL or
 FIDE rating. The harness's per-opening interval is much wider (−211 to +155),
 because there are only 30 openings. The JSON labels Stockfish's evaluator as
 "classical"; that label means only that it is not our NNUE.
+
+## Move ordering and extensions (October 12–13): all rejected
+
+Plan: `plans/2026-10-12-move-ordering.md`. Each step was A/B tested against
+the unchanged engine at 8+0.08, with 200 games, 30 paired openings, NNUE, and
+`Threads 1`. A step needed a score of 0.52, and a score below 0.55 also needed
+a seed-1 confirmation of at least 0.50.
+
+| Step | W/D/L | Score | Nodes at depth 10 |
+|---|---|---|---|
+| Continuation history (1 and 2 ply, gravity, bonus + malus) | 38/105/57 | 0.4525 | +7.1% |
+| Same, bonus only | 31/116/53 | 0.445 | +0.9% |
+| Capture history (`victim·16 + hist/32` in the good-capture band) | 42/106/52 | 0.475 | +11.5% |
+| LMR: killers −1, zero-history quiets +1 (non-PV) | 48/106/46 | 0.505 | +1.4% |
+| Singular extensions (depth ≥ 8, margin 2·depth, multi-cut) | 45/125/30, then 36/120/44 (seed 1) | 0.5375, then 0.48 | +15.9% |
+| Same, margin 4·depth | 57/91/52 | 0.5125 | +9.6% |
+
+There were no crashes, illegal moves, forfeits, or fallbacks, and all variants
+were TSAN-clean. Likely causes: the butterfly history is unbounded (up to 1e6
+and never aged), so bounded continuation tables are on a different scale.
+All histories are also cleared at every `go`. The capture-history key dropped
+the attacker-aware exchange value. Singular extensions fired too often for
+their cost at this time control. Diffs and engines are in
+`build-search-oct12/`. The engine source is unchanged.
