@@ -485,10 +485,11 @@ class TrainTest(unittest.TestCase):
     def test_v1_width_bounds_fail_before_dataset_access(self):
         with self.assertRaisesRegex(ValueError, "v1 bounds"):
             train_model("missing-train", "missing-validation", "missing-manifest",
-                        "missing-checkpoint", epochs=1, accumulator_size=257)
+                        "missing-checkpoint", epochs=1, accumulator_size=513)
 
     def test_unsupported_architecture_pairs_fail_before_dataset_access(self):
-        for accumulator_size, hidden_size in ((64, 32), (256, 16), (128, 16), (64, 24)):
+        for accumulator_size, hidden_size in ((64, 32), (256, 16), (128, 16), (64, 24),
+                                              (512, 24), (384, 32)):
             with self.subTest(accumulator_size=accumulator_size, hidden_size=hidden_size):
                 with self.assertRaisesRegex(ValueError, "supported architecture"):
                     train_model(

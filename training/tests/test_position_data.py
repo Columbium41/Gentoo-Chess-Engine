@@ -2,6 +2,7 @@ import gzip
 import io
 import json
 import random
+import hashlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -244,6 +245,37 @@ class GeneratePositionsTest(unittest.TestCase):
                 validation_fraction=0.5, seed=0)
             self.assertGreater(handoff["teacher_labels"]["verified"], 0)
             self.assertEqual(handoff["teacher_labels"]["legacy_unverified"], 0)
+
+    def test_engine_nnue_file_option_is_recorded_and_optional(self):
+        from unittest import mock
+
+        from training import generate_positions as gp
+
+        def args(*extra):
+            return gp.build_parser().parse_args(
+                ["--engine", "e", "--teacher", "t", "--output-dir", "o", "--shards", "1", *extra])
+
+        self.assertNotIn("engine_nnue", gp._config_from_args(args()))
+        with tempfile.TemporaryDirectory() as directory:
+            network = Path(directory) / "net.nnue"
+            network.write_bytes(b"network")
+            config = gp._config_from_args(args("--engine-nnue-file", str(network)))
+            recorded = config["engine_nnue"]
+            self.assertEqual(recorded["path"], str(network.resolve()))
+            self.assertEqual(recorded["sha256"], hashlib.sha256(b"network").hexdigest())
+            self.assertEqual(gp._provenance(config)["generation_config"]["engine_nnue"], recorded)
+            with mock.patch.object(gp, "UciEngine") as engine_class, \
+                    mock.patch.object(gp, "UciTeacher"):
+                gp._worker_start("e", "t", config)
+                engine = engine_class.return_value
+                engine.configure.assert_called_once_with(
+                    {"Hash": 16, "Threads": 1, "OwnBook": False, "NNUEFile": str(network.resolve())})
+                engine.confirm_evaluator.assert_called_once_with(network.resolve())
+                gp._worker_start("e", "t", gp._config_from_args(args()))
+                self.assertNotIn("NNUEFile", engine.configure.call_args.args[0])
+                engine.confirm_evaluator.assert_called_with(None)
+        with self.assertRaisesRegex(ValueError, "not found"):
+            gp._config_from_args(args("--engine-nnue-file", "/nonexistent/net.nnue"))
 
 
 class EngineSearchLimitTest(unittest.TestCase):

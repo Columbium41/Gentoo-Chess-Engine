@@ -12,7 +12,8 @@ if torch is not None:
     from training.nnue.features import feature_indices
     from training.nnue.model import (NnueModel, fold_factorizer, model_from_config,
                                      validate_training_architecture)
-    from training.nnue.spec import ACCUMULATOR_SIZE, FEATURE_COUNT, HIDDEN_SIZE
+    from training.nnue.spec import (ACCUMULATOR_SIZE, FEATURE_COUNT, HIDDEN_SIZE,
+                                    MAX_ACCUMULATOR_SIZE)
 
 
 @unittest.skipUnless(torch is not None, "PyTorch is not installed")
@@ -20,11 +21,33 @@ class ModelTest(unittest.TestCase):
     def test_training_architecture_gate_requires_explicit_small_fixture_opt_in(self):
         self.assertFalse(validate_training_architecture(64, 16))
         self.assertFalse(validate_training_architecture(256, 32))
+        self.assertFalse(validate_training_architecture(512, 32))
+        self.assertFalse(validate_training_architecture(512, 16))
         self.assertTrue(validate_training_architecture(4, 8, allow_fixture=True))
-        for pair in ((64, 32), (256, 16), (128, 16), (4, 16)):
+        for pair in ((64, 32), (256, 16), (128, 16), (4, 16), (512, 8), (384, 32)):
             with self.subTest(pair=pair):
                 with self.assertRaisesRegex(ValueError, "supported architecture"):
                     validate_training_architecture(*pair, allow_fixture=True)
+
+    def test_512_width_is_within_v1_bounds_and_wider_is_rejected(self):
+        self.assertEqual(MAX_ACCUMULATOR_SIZE, 512)
+        for pair in ((513, 32), (1024, 32), (512, 33)):
+            with self.subTest(pair=pair):
+                with self.assertRaisesRegex(ValueError, "v1 bounds"):
+                    validate_training_architecture(*pair)
+        for hidden in (32, 16):
+            with self.subTest(hidden=hidden):
+                model = NnueModel(accumulator_size=512, hidden_size=hidden)
+                self.assertEqual(tuple(model.white_transformer.weight.shape), (FEATURE_COUNT, 512))
+                self.assertEqual(tuple(model.linear1.weight.shape), (hidden, 1024))
+                board = chess.Board()
+                white, black = feature_indices(board)
+                with torch.no_grad():
+                    single = model([white], [black], True)
+                    bags = model([white, white], [black, black], [True, False])
+                self.assertEqual(single.numel(), 1)
+                self.assertEqual(bags.numel(), 2)
+                self.assertTrue(torch.isfinite(bags).all())
 
     def test_embedding_bag_accumulation_matches_values_and_gradients(self):
         torch.manual_seed(23)

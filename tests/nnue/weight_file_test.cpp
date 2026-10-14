@@ -1,4 +1,5 @@
 #include <cassert>
+#include <cmath>
 #include <cstring>
 #include <cstdint>
 #include <filesystem>
@@ -155,6 +156,38 @@ void assert_rejected(const std::filesystem::path& path,
     std::filesystem::remove(path);
 }
 
+// A 512/32 network with a few nonzero weights on the 1/1024 grid, so int16
+// quantization at that scale is exact.
+nnue::NetworkParameters wide_parameters() {
+    constexpr std::size_t width = nnue::kMaxAccumulatorSize;
+    constexpr std::size_t hidden = nnue::kHiddenSize;
+    nnue::NetworkParameters parameters;
+    parameters.accumulator_size = width;
+    parameters.hidden_size = hidden;
+    parameters.white_bias.assign(width, 0.25F);
+    parameters.black_bias.assign(width, 0.125F);
+    parameters.white_transformer.assign(kFeatureCount * width, 0.0F);
+    parameters.black_transformer.assign(kFeatureCount * width, 0.0F);
+    // HalfKP feature 2572 (king e1, friendly pawn e2) is active for both
+    // perspectives at startpos. Touch high channels so a width or stride
+    // error changes the score.
+    parameters.white_transformer[2572U * width + width - 1U] = 0.5F;
+    parameters.black_transformer[2572U * width + width - 2U] = 0.25F;
+    parameters.linear1.assign(hidden * width * 2U, 0.0F);
+    parameters.linear1[0U * width * 2U + width - 1U] = 1.0F;       // first
+    parameters.linear1[1U * width * 2U + 2U * width - 2U] = 1.0F;  // second
+    parameters.linear1_bias.assign(hidden, 0.0F);
+    parameters.linear2.assign(hidden * hidden, 0.0F);
+    parameters.linear2[0U * hidden + 0U] = 1.0F;
+    parameters.linear2[1U * hidden + 1U] = 1.0F;
+    parameters.linear2_bias.assign(hidden, 0.0F);
+    parameters.output.assign(hidden, 0.0F);
+    parameters.output[0] = 2.0F;
+    parameters.output[1] = 1.0F;
+    parameters.output_scale = 100.0F;
+    return parameters;
+}
+
 }  // namespace
 
 int main() {
@@ -266,6 +299,45 @@ int main() {
     bad_checksum[kHeaderSize] ^= 1U;
     assert_rejected(path.string() + ".bad-checksum", bad_checksum,
                     "checksum");
+
+    // Header widths above the supported maximum are rejected with a clear
+    // message before any payload is read.
+    for (const std::uint16_t width : {std::uint16_t{513}, std::uint16_t{1024}}) {
+        auto too_wide = bytes;
+        too_wide[20] = static_cast<std::uint8_t>(width);
+        too_wide[21] = static_cast<std::uint8_t>(width >> 8);
+        const auto message = "unsupported accumulator size " +
+                             std::to_string(width) + " (supported: 1 to 512)";
+        assert_rejected(path.string() + ".too-wide", too_wide,
+                        message.c_str());
+    }
+    auto too_deep = bytes;
+    too_deep[22] = 33;
+    too_deep[23] = 0;
+    assert_rejected(path.string() + ".too-deep", too_deep,
+                    "unsupported hidden size 33");
+
+    // A 512/32 network round-trips through the v1 file and evaluates exactly
+    // like the in-memory parameters.
+    {
+        const auto wide_path = path.string() + ".wide";
+        nnue::WeightFile::save(wide_path, wide_parameters(),
+                               nnue::QuantizationScales{1.0F / 1024.0F,
+                                                        1.0F / 1024.0F});
+        const auto wide_metadata = nnue::WeightFile::inspect(wide_path);
+        assert(wide_metadata.accumulator_size == 512U);
+        assert(wide_metadata.hidden_size == 32U);
+        const auto loaded = nnue::NnueNetwork::load(wide_path);
+        const auto expected =
+            nnue::NnueNetwork::from_parameters(wide_parameters());
+        assert(loaded.parameters().accumulator_size == 512U);
+        const auto start = chess::Position::startpos();
+        // White to move: first = white channel 511 (0.25 + 0.5), second =
+        // black channel 510 (0.125 + 0.25); 100 * (2 * 0.75 + 0.375).
+        assert(loaded.evaluate_float(start) == expected.evaluate_float(start));
+        assert(std::fabs(loaded.evaluate_float(start) - 187.5F) < 1.0e-4F);
+        std::filesystem::remove(wide_path);
+    }
 
     std::filesystem::remove(path);
 }

@@ -22,19 +22,20 @@ thread_local std::size_t allocation_count = 0;
 // Tracked allocations on every thread (Lazy SMP helpers report nothing).
 std::atomic<std::size_t> tracked_allocations{0};
 
-std::shared_ptr<const nnue::NnueNetwork> fixed_nnue_network() {
+std::shared_ptr<const nnue::NnueNetwork> fixed_nnue_network(
+    std::size_t width = 1U, std::size_t hidden = 1U) {
     nnue::NetworkParameters parameters;
-    parameters.accumulator_size = 1;
-    parameters.hidden_size = 1;
-    parameters.white_bias.assign(1U, 0.0F);
-    parameters.black_bias.assign(1U, 0.0F);
-    parameters.white_transformer.assign(parameters.feature_count, 0.0F);
-    parameters.black_transformer.assign(parameters.feature_count, 0.0F);
-    parameters.linear1.assign(2U, 0.0F);
-    parameters.linear1_bias.assign(1U, 0.0F);
-    parameters.linear2.assign(1U, 0.0F);
-    parameters.linear2_bias.assign(1U, 0.0F);
-    parameters.output.assign(1U, 0.0F);
+    parameters.accumulator_size = width;
+    parameters.hidden_size = hidden;
+    parameters.white_bias.assign(width, 0.0F);
+    parameters.black_bias.assign(width, 0.0F);
+    parameters.white_transformer.assign(parameters.feature_count * width, 0.0F);
+    parameters.black_transformer.assign(parameters.feature_count * width, 0.0F);
+    parameters.linear1.assign(2U * width * hidden, 0.0F);
+    parameters.linear1_bias.assign(hidden, 0.0F);
+    parameters.linear2.assign(hidden * hidden, 0.0F);
+    parameters.linear2_bias.assign(hidden, 0.0F);
+    parameters.output.assign(hidden, 0.0F);
     parameters.output_bias = 37.0F;
     return std::make_shared<const nnue::NnueNetwork>(
         nnue::NnueNetwork::from_parameters(std::move(parameters)));
@@ -187,6 +188,25 @@ int main() {
         nnue_controller.wait();
     }
     assert(nnue_reports == 2);
+
+    // The widest supported network (512 accumulator) searches from the same
+    // preallocated snapshot stack, sized for its width at setup.
+    const eval::Evaluator wide_evaluator(
+        fixed_nnue_network(nnue::kMaxAccumulatorSize, nnue::kHiddenSize));
+    search::SearchStorage wide_storage;
+    wide_storage.set_position(controller_position);
+    wide_storage.set_evaluator(&wide_evaluator);
+    auto wide_limits = controller_limits;
+    wide_limits.depth = 4;
+    for (int iteration = 0; iteration < 2; ++iteration) {
+        allocation_count = 0;
+        track_allocations = true;
+        search::search(wide_storage, wide_limits);
+        track_allocations = false;
+        assert(allocation_count == 0U);
+        assert(wide_storage.result().depth == 4);
+        assert(!wide_storage.result().principal_variation.empty());
+    }
 
     // Lazy SMP: helper data is allocated by set_threads and threads are
     // started on the owning thread, so neither the main worker nor any

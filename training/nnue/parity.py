@@ -23,6 +23,7 @@ from .features import feature_indices
 from .format import read_weight_file
 from .model import NnueModel
 from .network_manifest import verify_network_manifest
+from .spec import SUPPORTED_ARCHITECTURES
 from ..artifacts import publish_artifacts, validate_artifact_paths
 from ..run_record import build_run_record
 
@@ -769,7 +770,7 @@ def run_parity(
         header, values = read_weight_file(network)
         fixture = manifest_value.get("compatibility") == "fixture-v1"
         architecture = (header.accumulator_size, header.hidden_size)
-        if architecture not in {(4, 4), (64, 16), (256, 32)}:
+        if architecture != (4, 4) and architecture not in SUPPORTED_ARCHITECTURES:
             raise ValueError(f"unsupported parity architecture {architecture}")
         model, model_architecture, torch = _make_model(checkpoint)
         if model_architecture != (header.feature_count, *architecture):
@@ -953,7 +954,7 @@ def run_parity(
             invocation_source=invocation_source, input_paths=run_inputs,
             code_paths=_parity_code_paths(),
         )
-        complete = (not fixture and architecture in {(64, 16), (256, 32)} and
+        complete = (not fixture and architecture in SUPPORTED_ARCHITECTURES and
                     all(coverage.values()) and heldout_info.get("proof_status") == "verified")
         report["required_coverage_satisfied"] = complete
         report["status"] = "passed" if (
@@ -1038,7 +1039,7 @@ def verify_parity_report(
     architecture = candidate.get("architecture")
     if not isinstance(architecture, dict) or (
         architecture.get("accumulator_size"), architecture.get("hidden_size")
-    ) not in {(64, 16), (256, 32)}:
+    ) not in SUPPORTED_ARCHITECTURES:
         raise ValueError("production parity requires supported full-width architecture")
     tolerances = report.get("tolerances")
     ceilings = {"quantization_runtime_units": QUANTIZATION_TOLERANCE,

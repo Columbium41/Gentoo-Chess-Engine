@@ -329,13 +329,24 @@ void assert_runtime_draws_and_score_bounds() {
 }
 
 void assert_parameter_validation() {
+    // Widths above the supported maximum (512) are rejected even when every
+    // vector matches the declared width.
     auto invalid = fixed_parameters();
-    invalid.accumulator_size = 257;
+    invalid.accumulator_size = nnue::kMaxAccumulatorSize + 1U;
+    invalid.white_bias.assign(invalid.accumulator_size, 0.0F);
+    invalid.black_bias.assign(invalid.accumulator_size, 0.0F);
+    invalid.white_transformer.assign(
+        invalid.feature_count * invalid.accumulator_size, 0.0F);
+    invalid.black_transformer.assign(
+        invalid.feature_count * invalid.accumulator_size, 0.0F);
+    invalid.linear1.assign(
+        invalid.hidden_size * invalid.accumulator_size * 2U, 0.0F);
     bool rejected = false;
     try {
         (void)nnue::NnueNetwork::from_parameters(std::move(invalid));
-    } catch (const std::invalid_argument&) {
-        rejected = true;
+    } catch (const std::invalid_argument& error) {
+        rejected = std::string(error.what()).find("exceed") !=
+                   std::string::npos;
     }
     assert(rejected);
 

@@ -18,7 +18,9 @@ from training.nnue.model import NnueModel
 from training.nnue.packed import (NO_RESULT, PackedDataset, build_packed, halfkp_bags,
                                   white_material)
 from training.nnue.train_packed import blended_targets, evaluate_packed, train_packed
+from training.nnue.parity import _make_model
 from training.nnue.validate import _predictions, validate_model
+from training.tests.test_real_export_parity import CppParityAssertions
 from training.tests.test_position_data import CONFIG, FakeEngine, FakeTeacher
 
 
@@ -89,7 +91,7 @@ class FeatureTest(unittest.TestCase):
                                    [0.625, -0.2, 0.425], rtol=1e-6)
 
 
-class PackedDatasetTest(unittest.TestCase):
+class PackedDatasetTest(CppParityAssertions, unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.directory = tempfile.TemporaryDirectory()
@@ -196,6 +198,33 @@ class PackedDatasetTest(unittest.TestCase):
         self.assertNotIn("lr_decay", exported["training"]["config"])
         self.assertEqual(exported["training"]["dataset_manifest_sha256"],
                          self.data.manifest_sha256)
+
+    def test_tiny_512_32_training_exports_and_matches_cpp(self):
+        # A 512/32 network trained for a few steps with the champion recipe
+        # flags exports in the unchanged v1 int16 format at the champion
+        # scales, and the C++ runtime evaluates it (full refresh and
+        # incremental StateInfo updates) within the standard parity tolerances.
+        out = self.root / "wide"
+        report = train_packed(self.packed, out / "w.pt", epochs=1, batch_size=32,
+                              accumulator_size=512, hidden_size=32, seed=5,
+                              learning_rate=0.01, factorizer=True, weight_decay=0.5,
+                              train_sample_rows=50)
+        self.assertEqual(len(report["history"]), 1)
+        export_checkpoint(out / "w.pt", out / "w.nnue", out / "w.manifest.json",
+                          transformer_scale=0.0001, dense_scale=0.0001, output_scale=100.0)
+        exported = json.loads((out / "w.manifest.json").read_text())
+        self.assertEqual(exported["architecture"],
+                         {"feature_count": 40960, "accumulator_size": 512, "hidden_size": 32,
+                          "layers": [1024, 32, 32, 1]})
+        model, architecture, _ = _make_model(out / "w.pt")
+        self.assertEqual(architecture, (40960, 512, 32))
+        # Training moved the biases away from their constant 0.5 initialisation.
+        self.assertFalse(torch.all(model.white_bias == 0.5))
+        header = self._assert_export_matches_cpp(model, out / "w.nnue", output_scale=100.0,
+                                                 checkpoint_tolerance=1.0)
+        self.assertEqual((header.accumulator_size, header.hidden_size), (512, 32))
+        self.assertEqual(header.payload_size,
+                         2 * (2 * 512 + 2 * 40960 * 512 + 32 * 1024 + 32 + 32 * 32 + 32 + 32 + 1))
 
     def test_lr_decay_is_per_epoch_and_resume_safe(self):
         out = self.root / "decay"

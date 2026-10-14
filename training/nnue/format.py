@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Sequence
 
+from .spec import MAX_ACCUMULATOR_SIZE, MAX_HIDDEN_SIZE
+
 MAGIC = b"CHNNUE01"
 VERSION = 1
 HEADER_SIZE = 64
@@ -80,9 +82,9 @@ def _validate_dimensions(
 ) -> None:
     if feature_count != FEATURE_COUNT:
         raise ValueError("feature_count does not match HalfKP v1")
-    if not 1 <= accumulator_size <= 256:
+    if not 1 <= accumulator_size <= MAX_ACCUMULATOR_SIZE:
         raise ValueError("accumulator_size does not match HalfKP v1")
-    if not 1 <= hidden_size <= 32:
+    if not 1 <= hidden_size <= MAX_HIDDEN_SIZE:
         raise ValueError("hidden_size does not match HalfKP v1")
 
     expected = {
@@ -241,7 +243,8 @@ def _parse_header(path: Path, header_bytes: bytes, file_size: int) -> WeightFile
         raise ValueError("unsupported NNUE quantization")
     if header.feature_count != FEATURE_COUNT:
         raise ValueError("NNUE feature count does not match HalfKP v1")
-    if not 1 <= header.accumulator_size <= 256 or not 1 <= header.hidden_size <= 32:
+    if (not 1 <= header.accumulator_size <= MAX_ACCUMULATOR_SIZE
+            or not 1 <= header.hidden_size <= MAX_HIDDEN_SIZE):
         raise ValueError("NNUE dimensions do not match HalfKP v1")
     for name, value in (
         ("transformer", header.transformer_scale),

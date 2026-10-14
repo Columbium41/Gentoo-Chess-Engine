@@ -6,8 +6,22 @@ NON_KING_PIECE_TYPES = 5
 FEATURES_PER_KING = RELATIVE_COLORS * NON_KING_PIECE_TYPES * BOARD_SQUARES
 FEATURE_COUNT = BOARD_SQUARES * FEATURES_PER_KING
 
+# Default (champion) widths.
 ACCUMULATOR_SIZE = 256
 HIDDEN_SIZE = 32
+# Upper bounds of the v1 format and the C++ runtime (nnue::kMaxAccumulatorSize
+# and nnue::kHiddenSize).
+MAX_ACCUMULATOR_SIZE = 512
+MAX_HIDDEN_SIZE = 32
+# Accumulator/hidden pairs the trainers, exporter, and parity accept for
+# production (non-fixture) networks.
+SUPPORTED_ARCHITECTURES = frozenset({(64, 16), (256, 32), (512, 16), (512, 32)})
+
+
+def describe_architectures(architectures=SUPPORTED_ARCHITECTURES) -> str:
+    """Human-readable list such as '64/16, 256/32, 512/16, and 512/32'."""
+    names = [f"{accumulator}/{hidden}" for accumulator, hidden in sorted(architectures)]
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + ", and " + names[-1]
 
 
 def mirror_rank(square: int) -> int:

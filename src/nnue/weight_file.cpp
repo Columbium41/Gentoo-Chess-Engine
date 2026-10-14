@@ -252,11 +252,21 @@ WeightFileMetadata parse_metadata(std::span<const std::uint8_t> bytes,
     if (metadata.transformer_bits != 16U || metadata.dense_bits != 16U) {
         malformed(path, "unsupported quantization");
     }
-    if (metadata.feature_count != kFeatureCount ||
-        metadata.accumulator_size == 0U ||
-        metadata.accumulator_size > kAccumulatorSize ||
-        metadata.hidden_size == 0U || metadata.hidden_size > kHiddenSize) {
+    if (metadata.feature_count != kFeatureCount) {
         malformed(path, "weight dimensions do not match HalfKP v1");
+    }
+    if (metadata.accumulator_size == 0U ||
+        metadata.accumulator_size > kMaxAccumulatorSize) {
+        malformed(path, "unsupported accumulator size " +
+                            std::to_string(metadata.accumulator_size) +
+                            " (supported: 1 to " +
+                            std::to_string(kMaxAccumulatorSize) + ")");
+    }
+    if (metadata.hidden_size == 0U || metadata.hidden_size > kHiddenSize) {
+        malformed(path, "unsupported hidden size " +
+                            std::to_string(metadata.hidden_size) +
+                            " (supported: 1 to " +
+                            std::to_string(kHiddenSize) + ")");
     }
     if (!std::isfinite(metadata.scales.transformer) ||
         metadata.scales.transformer <= 0.0F ||

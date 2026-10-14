@@ -86,7 +86,7 @@ void validate_parameters(const NetworkParameters& parameters,
         (!allow_reduced_feature_fixture &&
          parameters.feature_count != kFeatureCount) ||
         parameters.accumulator_size == 0U ||
-        parameters.accumulator_size > kAccumulatorSize ||
+        parameters.accumulator_size > kMaxAccumulatorSize ||
         parameters.hidden_size == 0U || parameters.hidden_size > kHiddenSize) {
         throw std::invalid_argument("NNUE dimensions exceed v1 limits");
     }
@@ -194,7 +194,7 @@ NnueNetwork NnueNetwork::load(const std::filesystem::path& weights) {
     parameters.feature_count =
         read_dimension(input, weights, "feature_count", kFeatureCount);
     parameters.accumulator_size =
-        read_dimension(input, weights, "accumulator_size", kAccumulatorSize);
+        read_dimension(input, weights, "accumulator_size", kMaxAccumulatorSize);
     parameters.hidden_size =
         read_dimension(input, weights, "hidden_size", kHiddenSize);
 
@@ -303,7 +303,7 @@ namespace {
 float reference_evaluate_accumulator(const NetworkParameters& parameters,
                            const Accumulator& accumulator,
                            chess::Color side_to_move) {
-    std::array<float, kAccumulatorSize * 2U> input{};
+    std::array<float, kMaxAccumulatorSize * 2U> input{};
     const auto white = accumulator.values(chess::Color::White);
     const auto black = accumulator.values(chess::Color::Black);
     const auto first = side_to_move == chess::Color::White ? white : black;
@@ -451,7 +451,7 @@ float evaluate_accumulator(const NetworkParameters& parameters,
     const float* second =
         (side_to_move == chess::Color::White ? black : white).data();
     // Only the first 2 * size entries are written and read.
-    alignas(64) std::array<float, kAccumulatorSize * 2U> input;
+    alignas(64) std::array<float, kMaxAccumulatorSize * 2U> input;
     for (std::size_t index = 0; index < size; ++index) {
         // A NaN propagates through clamp and the dense layers and is caught
         // by the hidden/output checks below; weights are finite at load.

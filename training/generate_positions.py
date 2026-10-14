@@ -58,7 +58,7 @@ _RESULT_STM = {"1-0": (1, -1), "0-1": (-1, 1), "1/2-1/2": (0, 0)}
 def _config_from_args(args: argparse.Namespace) -> dict[str, object]:
     if args.random_plies_min < 0 or args.random_plies_max < args.random_plies_min:
         raise ValueError("random plies must satisfy 0 <= min <= max")
-    return {
+    config: dict[str, object] = {
         "seed": args.seed,
         "games_per_shard": args.games_per_shard,
         "engine_nodes": args.nodes,
@@ -80,6 +80,14 @@ def _config_from_args(args: argparse.Namespace) -> dict[str, object]:
         "teacher_timeout_seconds": args.teacher_timeout,
         "output_scale": args.output_scale,
     }
+    nnue_file = getattr(args, "engine_nnue_file", None)
+    if nnue_file is not None:
+        resolved = Path(nnue_file).resolve()
+        if not resolved.is_file():
+            raise ValueError(f"engine NNUE file not found: {resolved}")
+        # Only present when set, so classical shards keep their old manifests.
+        config["engine_nnue"] = {"path": str(resolved), "sha256": sha256_file(resolved)}
+    return config
 
 
 def play_game(engine, teacher, rng: random.Random, game_id: str,
@@ -231,8 +239,10 @@ _worker: dict[str, object] = {}
 
 def _worker_start(engine_path: str, teacher_path: str, config: dict[str, object]) -> None:
     engine = UciEngine(engine_path, timeout=60.0)
-    engine.configure(_engine_options(config["engine_hash_mb"], 1, None))
-    engine.confirm_evaluator(None)
+    nnue = config.get("engine_nnue")
+    network = Path(nnue["path"]) if nnue else None
+    engine.configure(_engine_options(config["engine_hash_mb"], 1, network))
+    engine.confirm_evaluator(network)
     teacher = UciTeacher(teacher_path, timeout=config["teacher_timeout_seconds"],
                          hash_mb=config["teacher_hash_mb"])
     teacher.__enter__()
@@ -259,6 +269,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--nodes", type=int, default=5000, help="engine node budget per move")
     parser.add_argument("--engine-hash", type=int, default=16)
+    parser.add_argument("--engine-nnue-file", type=Path, default=None,
+                        help="NNUE network for the engine (default: classical)")
     parser.add_argument("--random-plies-min", type=int, default=4)
     parser.add_argument("--random-plies-max", type=int, default=8)
     parser.add_argument("--max-plies", type=int, default=400)
@@ -279,7 +291,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.shards < 1 or args.first_shard < 0 or args.games_per_shard < 1 or args.workers < 1:
         print("shards, games-per-shard, and workers must be positive", file=sys.stderr)
         return 2
-    config = _config_from_args(args)
+    try:
+        config = _config_from_args(args)
+    except ValueError as error:
+        print(error, file=sys.stderr)
+        return 2
     provenance = _provenance(config)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     pending = [

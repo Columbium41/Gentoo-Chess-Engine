@@ -31,7 +31,8 @@ from ..artifacts import validate_artifact_paths
 from ..run_record import build_run_record, continuation_differences
 from .model import model_from_config, validate_training_architecture
 from .packed import NO_RESULT, PHASES, PackedDataset, halfkp_bags, white_material
-from .spec import ACCUMULATOR_SIZE, FEATURE_COUNT, HIDDEN_SIZE
+from .spec import (ACCUMULATOR_SIZE, FEATURE_COUNT, HIDDEN_SIZE, SUPPORTED_ARCHITECTURES,
+                   describe_architectures)
 from .train import (DEFAULT_DECISIVE_THRESHOLD, DEFAULT_DECISIVE_WEIGHT, _latest_path,
                     _metrics_path, _publish_torch_and_json, _publish_torch_payloads,
                     _training_loss)
@@ -366,7 +367,7 @@ def main(argv=None) -> int:
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
     parser.add_argument("--learning-rate", type=float, default=0.001)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--accumulator-size", type=int, choices=(64, 256), default=256)
+    parser.add_argument("--accumulator-size", type=int, choices=(64, 256, 512), default=256)
     parser.add_argument("--hidden-size", type=int, choices=(16, 32), default=32)
     parser.add_argument("--result-weight", type=float, default=0.0,
                         help="blend train targets toward the game result by this weight")
@@ -385,8 +386,9 @@ def main(argv=None) -> int:
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--new-experiment", action="store_true")
     args = parser.parse_args(argv)
-    if (args.accumulator_size, args.hidden_size) not in {(64, 16), (256, 32)}:
-        print("training failed: supported dimensions are 64/16 and 256/32", file=sys.stderr)
+    if (args.accumulator_size, args.hidden_size) not in SUPPORTED_ARCHITECTURES:
+        print(f"training failed: supported dimensions are {describe_architectures()}",
+              file=sys.stderr)
         return 2
     try:
         report = train_packed(

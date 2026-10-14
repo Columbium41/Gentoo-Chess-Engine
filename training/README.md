@@ -868,3 +868,28 @@ followed. Artifacts are in `checkpoints/packed-20261011/` and
 `networks/packed-20261011/`. Further network gains likely need more or
 better-labelled data, or a larger architecture, rather than tuning on this
 dataset.
+
+**NNUE self-play data (October 13–14): A-256 gate promote.** Self-play with
+`--engine-nnue-file networks/packed-20261008/selected.nnue --nodes 5000
+--teacher-depth 13 --seed 1` (380 shards; the first 72 used
+`--teacher-timeout 30`, the rest 300 after a deterministic teacher timeout)
+gave 2,864,622 quiet positions in `data/positions-20261013/quiet/selfplay-nnue`.
+`data/packed-20261013` packs them first, then the `packed-20261008` inputs
+(seed 0, validation fraction 0.02): 27,046,974 unique rows, 549,207
+validation. Both candidates used the champion recipe (`--factorizer
+--lr-decay 0.3 --weight-decay 0.5 --patience 2 --epochs 6 --seed 0`) and the
+champion export scales.
+
+| Candidate | Selected epoch | MSE on 490,774 rows shared with `packed-20261008` validation (self-play / Lichess) | vs `selected.nnue`, 200 games, 8+0.08 |
+| --- | --- | --- | ---: |
+| champion | 5 | 0.04304 (0.02881 / 0.04915) | — |
+| `A-256` 256/32 | 6 | 0.04304 (0.02790 / 0.04955) | 58 / 112 / 30, 0.570 |
+| `B-512` 512/32 | 5 | 0.04138 (0.02759 / 0.04731) | 53 / 92 / 55, 0.495 |
+
+The shared rows contain none of the new self-play, so they do not measure
+what A learned from it. B's better MSE does not offset its ~41% lower NPS
+at this time control. `A-256-parity.json` passes (drift 0.0738, 7,537
+held-out rows) and `A-256-gate.json` (with `--champion`) returned
+**promote**: short 0/3/1 and 1/1/2, long 7/9/4 vs champion (0.575) and
+13/4/3 vs classical (0.75). Artifacts: `checkpoints/packed-20261013/`,
+`networks/packed-20261013/`, `build-net-oct13/`.

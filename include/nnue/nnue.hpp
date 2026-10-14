@@ -16,7 +16,13 @@ class Accumulator;
 struct NetworkIdentity {};
 
 inline constexpr std::size_t kFeatureCount = 40960;
-inline constexpr std::size_t kAccumulatorSize = 256;
+// Accumulator width of the champion network and of default-constructed
+// parameters.
+inline constexpr std::size_t kDefaultAccumulatorSize = 256;
+// Widest supported accumulator (the 512 networks); any width in
+// [1, kMaxAccumulatorSize] loads, and fixed buffers are sized for this bound.
+inline constexpr std::size_t kMaxAccumulatorSize = 512;
+// Widest supported hidden layer.
 inline constexpr std::size_t kHiddenSize = 32;
 inline constexpr Score kNormalScoreLimit = 10000;
 
@@ -26,7 +32,7 @@ inline constexpr float kDefaultOutputScale = 1.0F;
 
 struct NetworkParameters {
     std::size_t feature_count = kFeatureCount;
-    std::size_t accumulator_size = kAccumulatorSize;
+    std::size_t accumulator_size = kDefaultAccumulatorSize;
     std::size_t hidden_size = kHiddenSize;
     float output_scale = kDefaultOutputScale;
 

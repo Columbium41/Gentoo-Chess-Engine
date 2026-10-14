@@ -26,12 +26,14 @@ std::vector<float> random_values(std::mt19937& rng, std::size_t count) {
     return values;
 }
 
-nnue::NnueNetwork random_network() {
+nnue::NnueNetwork random_network(
+    std::size_t size = nnue::kDefaultAccumulatorSize,
+    std::size_t hidden = nnue::kHiddenSize) {
     std::mt19937 rng(7);
     nnue::NetworkParameters parameters;
+    parameters.accumulator_size = size;
+    parameters.hidden_size = hidden;
     const auto features = parameters.feature_count;
-    const auto size = parameters.accumulator_size;
-    const auto hidden = parameters.hidden_size;
     parameters.white_bias = random_values(rng, size);
     parameters.black_bias = random_values(rng, size);
     parameters.white_transformer = random_values(rng, features * size);
@@ -196,6 +198,18 @@ int main() {
     assert(exact);
     assert_restore_without_snapshot_falls_back(network);
     print_stats("random_network", assert_fast_matches_reference(network, 2000));
+
+    // 512-wide networks (both supported hidden widths) use the same snapshot
+    // stack with a wider stride; restore stays exact and fast == reference.
+    for (const std::size_t hidden : {std::size_t{32}, std::size_t{16}}) {
+        const auto wide = random_network(nnue::kMaxAccumulatorSize, hidden);
+        assert(wide.parameters().accumulator_size == 512U);
+        assert(restore_is_exact(wide));
+        assert_restore_without_snapshot_falls_back(wide);
+        print_stats(hidden == 32U ? "random_network_512_32"
+                                  : "random_network_512_16",
+                    assert_fast_matches_reference(wide, 1000));
+    }
 
 #ifdef NNUE_REAL_NETWORK_PATH
     const std::filesystem::path real_path(NNUE_REAL_NETWORK_PATH);

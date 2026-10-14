@@ -9,12 +9,12 @@ except ModuleNotFoundError:  # pragma: no cover - exercised by dependency checks
     torch = None
     nn = None
 
-from .spec import ACCUMULATOR_SIZE, FEATURE_COUNT, FEATURES_PER_KING, HIDDEN_SIZE
+from .spec import (ACCUMULATOR_SIZE, FEATURE_COUNT, FEATURES_PER_KING, HIDDEN_SIZE,
+                   MAX_ACCUMULATOR_SIZE, MAX_HIDDEN_SIZE, SUPPORTED_ARCHITECTURES,
+                   describe_architectures)
 
 
 _ModuleBase = nn.Module if nn is not None else object
-
-SUPPORTED_ARCHITECTURES = frozenset({(64, 16), (256, 32)})
 
 
 def validate_training_architecture(
@@ -26,15 +26,15 @@ def validate_training_architecture(
         raise ValueError("model dimensions must be integers")
     if not isinstance(allow_fixture, bool):
         raise ValueError("allow_fixture must be a boolean")
-    if not 1 <= accumulator_size <= 256 or not 1 <= hidden_size <= 32:
+    if not 1 <= accumulator_size <= MAX_ACCUMULATOR_SIZE or not 1 <= hidden_size <= MAX_HIDDEN_SIZE:
         raise ValueError("model dimensions exceed the NNUE v1 bounds")
     if (accumulator_size, hidden_size) in SUPPORTED_ARCHITECTURES:
         return False
     if allow_fixture and accumulator_size < 64 and hidden_size < 16:
         return True
     raise ValueError(
-        "supported architecture pairs are 64/16 and 256/32; smaller fixture "
-        "architectures require allow_fixture=True"
+        f"supported architecture pairs are {describe_architectures()}; smaller "
+        "fixture architectures require allow_fixture=True"
     )
 
 

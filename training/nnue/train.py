@@ -23,7 +23,8 @@ from .features import board_pieces, feature_indices
 from .manifest import MANIFEST_VERSION, _resolve_manifest_path, verify_split_membership
 from .model import model_from_config, validate_training_architecture
 from .sample_positions import _phase
-from .spec import ACCUMULATOR_SIZE, FEATURE_COUNT, HIDDEN_SIZE
+from .spec import (ACCUMULATOR_SIZE, FEATURE_COUNT, HIDDEN_SIZE, SUPPORTED_ARCHITECTURES,
+                   describe_architectures)
 from .terminal_mask import MASK_KIND, MASK_VERSION, load_terminal_mask
 from .validate import (_MATERIAL_VALUES, EVALUATION_GROUP_DEFINITIONS, METRIC_VERSION,
                        _examples, _predictions, validate_model)
@@ -634,7 +635,7 @@ def main(argv=None) -> int:
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--learning-rate", type=float, default=0.001)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--accumulator-size", type=int, choices=(64, 256), default=256)
+    parser.add_argument("--accumulator-size", type=int, choices=(64, 256, 512), default=256)
     parser.add_argument("--hidden-size", type=int, choices=(16, 32), default=32)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--new-experiment", action="store_true",
@@ -663,8 +664,9 @@ def main(argv=None) -> int:
     parser.add_argument("--track-train-metrics", action="store_true",
                         help="record training-split metrics in every history entry")
     args = parser.parse_args(argv)
-    if (args.accumulator_size, args.hidden_size) not in {(64, 16), (256, 32)}:
-        print("training failed: supported dimensions are 64/16 and 256/32", file=sys.stderr)
+    if (args.accumulator_size, args.hidden_size) not in SUPPORTED_ARCHITECTURES:
+        print(f"training failed: supported dimensions are {describe_architectures()}",
+              file=sys.stderr)
         return 2
     try:
         report = train_model(args.train, args.validation, args.manifest, args.checkpoint,

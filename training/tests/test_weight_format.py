@@ -127,5 +127,43 @@ class WeightFormatTest(unittest.TestCase):
                 read_header(bad)
 
 
+    def test_header_width_bound_is_512(self):
+        # Header-only checks: 512/32 passes the v1 width bounds (and then
+        # fails only on this fixture's payload size), while wider or deeper
+        # headers fail the bounds themselves.
+        data = bytearray(self.write().read_bytes()[:HEADER_SIZE])
+        for accumulator, hidden, message in (
+            (512, 32, "payload size does not match dimensions"),
+            (512, 16, "payload size does not match dimensions"),
+            (513, 32, "dimensions do not match HalfKP v1"),
+            (1024, 32, "dimensions do not match HalfKP v1"),
+            (512, 33, "dimensions do not match HalfKP v1"),
+        ):
+            with self.subTest(accumulator=accumulator, hidden=hidden):
+                struct.pack_into("<HH", data, 20, accumulator, hidden)
+                bad = self.dir / f"width-{accumulator}-{hidden}.nnue"
+                bad.write_bytes(bytes(data))
+                with self.assertRaisesRegex(ValueError, message):
+                    read_header(bad)
+
+    def test_writer_bounds_follow_the_runtime(self):
+        values = fixture_values()
+        for accumulator in (513, 1024):
+            with self.subTest(accumulator=accumulator):
+                with self.assertRaisesRegex(ValueError, "accumulator_size does not match"):
+                    write_weight_file(
+                        self.dir / "wide.nnue", values, feature_count=FEATURE_COUNT,
+                        accumulator_size=accumulator, hidden_size=HID,
+                        transformer_scale=1.0, dense_scale=1.0, output_scale=1.0,
+                    )
+        # 512 passes the width bound and is then checked against the values.
+        with self.assertRaisesRegex(ValueError, "white_bias has the wrong size"):
+            write_weight_file(
+                self.dir / "wide.nnue", values, feature_count=FEATURE_COUNT,
+                accumulator_size=512, hidden_size=HID,
+                transformer_scale=1.0, dense_scale=1.0, output_scale=1.0,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

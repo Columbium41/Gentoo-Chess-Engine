@@ -20,7 +20,7 @@ import torch
 
 from ..run_record import build_run_record
 from .model import NnueModel
-from .spec import FEATURE_COUNT
+from .spec import FEATURE_COUNT, SUPPORTED_ARCHITECTURES, describe_architectures
 from .validate import _examples, _predictions
 from .format import quantize
 
@@ -281,8 +281,8 @@ def profile_dataset(dataset: Path, *, sample_count: int = 2048,
         raise ValueError(f"sample_count must be in [1, {MAX_SAMPLE_COUNT}]")
     if batch_size < 1 or threads < 1:
         raise ValueError("batch_size and threads must be positive")
-    if (accumulator_size, hidden_size) not in {(64, 16), (256, 32)}:
-        raise ValueError("profile dimensions must be 64/16 or 256/32")
+    if (accumulator_size, hidden_size) not in SUPPORTED_ARCHITECTURES:
+        raise ValueError(f"profile dimensions must be one of {describe_architectures()}")
     if (not learning_rate > 0 or not tolerance >= 0
             or not math.isfinite(learning_rate) or not math.isfinite(tolerance)):
         raise ValueError("learning_rate must be positive and tolerance nonnegative")
@@ -399,7 +399,7 @@ def main(argv=None) -> int:
     parser.add_argument("dataset", type=Path, nargs="?")
     parser.add_argument("--sample-count", type=int, default=2048)
     parser.add_argument("--batch-size", type=int, default=256)
-    parser.add_argument("--accumulator-size", type=int, choices=(64, 256), default=64)
+    parser.add_argument("--accumulator-size", type=int, choices=(64, 256, 512), default=64)
     parser.add_argument("--hidden-size", type=int, choices=(16, 32), default=16)
     parser.add_argument("--learning-rate", type=float, default=0.001)
     parser.add_argument("--seed", type=int, default=0)

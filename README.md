@@ -695,3 +695,33 @@ All histories are also cleared at every `go`. The capture-history key dropped
 the attacker-aware exchange value. Singular extensions fired too often for
 their cost at this time control. Diffs and engines are in
 `build-search-oct12/`. The engine source is unchanged.
+
+## Network data and size (October 13–14)
+
+Plan: `plans/2026-10-13-network-data.md`. Two hypotheses, tested separately:
+self-play from the current NNUE engine with deeper labels helps at 256/32,
+and a 512 accumulator gains more in evaluation than it loses in speed.
+
+- `training.generate_positions --engine-nnue-file` plays self-play with a
+  network (recorded with its sha256 in the config; shards without the flag
+  are unchanged). 380 shards × 100 games at 5,000 nodes, Stockfish depth 13,
+  seed 1: 4,024,147 positions, 2,864,622 quiet, about 80 positions/s on 7
+  workers.
+- The runtime and training tools accept accumulator widths up to 512
+  (`kMaxAccumulatorSize`; arrays sized at the maximum, loops to the loaded
+  width). A 256 network's eval and search output is bit-identical. On the
+  same tree a 512 network searches about 41% fewer nodes per second.
+- `data/packed-20261013`: the new shards first, then the `packed-20261008`
+  inputs (27,046,974 unique rows). Both candidates used the champion recipe.
+
+| Candidate | Validation MSE on shared rows (champion 0.04304) | vs `selected.nnue`, 200 games at 8+0.08 | Decision |
+|---|---|---|---|
+| A: 256/32 | 0.04304 | 58/112/30, 0.570 | accepted for gating |
+| B: 512/32 | 0.04138 | 53/92/55, 0.495 | rejected (speed cost) |
+
+On `build-net-oct13` (this tree, Release), A's parity passes and the gate
+against `selected.nnue` returned **promote**: short 0/3/1 (champion) and 1/1/2
+(classical), long 7/9/4 (0.575) and 13/4/3 (0.75), all probes solved, no
+crashes, illegal moves, forfeits, or fallbacks. The network is
+`networks/packed-20261013/A-256.nnue`; making it the default is the user's
+decision. See `training/README.md`.

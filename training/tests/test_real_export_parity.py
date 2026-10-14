@@ -214,7 +214,7 @@ class RealExportParityTest(unittest.TestCase):
 
 
 # --- Nonzero production-width coverage (S30-18) -----------------------------
-# Correctness coverage only: it exercises the 64/16 and 256/32 channel indexing
+# Correctness coverage only: it exercises the 64/16, 256/32, and 512/32 channel indexing
 # and arithmetic with informative weights; it is not a strength result and does
 # not favor either width.
 
@@ -369,7 +369,95 @@ def _write_mutated_network(source, destination, mutation, accumulator, hidden):
     destination.write_bytes(bytes(data))
 
 
-class NonzeroProductionWidthParityTest(unittest.TestCase):
+class CppParityAssertions:
+    """C++ helper assertions shared with other suites (not a TestCase itself)."""
+
+    def _assert_export_matches_cpp(self, model, network, *, output_scale,
+                                   checkpoint_tolerance):
+        """Checkpoint model -> exported decode -> C++ float/integer and incremental paths.
+
+        Every special and random scenario position is evaluated by the
+        checkpoint model and by the decoded export (within
+        ``checkpoint_tolerance`` runtime units); the decoded scores are then the
+        expectations for the C++ integration and transition helpers at the
+        standard parity tolerances. Returns the decoded header.
+        """
+        integration = _binary("NNUE_EXPORT_INTEGRATION_TEST", "nnue_export_integration_test")
+        transition = _binary("NNUE_TRANSITION_TEST", "nnue_transition_test")
+        for binary in (integration, transition):
+            self.assertTrue(binary.is_file(), f"required C++ helper is missing: {binary}")
+        scenarios = list(SPECIAL_SCENARIOS) + _random_scenarios()
+        scenario_boards = [_scenario_boards(root, moves)[0] for root, moves in scenarios]
+        all_boards = [board for boards in scenario_boards for board in boards]
+        header, values = read_weight_file(network)
+        scores = []
+        with torch.no_grad():
+            for board in all_boards:
+                white, black = feature_indices(board)
+                checkpoint_score = float(model([white], [black], board.turn).item()) * output_scale
+                scores.append(evaluate_exported(header, values, board))
+                self.assertAlmostEqual(scores[-1], checkpoint_score, delta=checkpoint_tolerance)
+        root = Path(network).parent
+        cases = root / f"{Path(network).stem}-cases.tsv"
+        cases.write_text("".join(f"{score:.9f}\t{board.fen()}\n"
+                                 for score, board in zip(scores, all_boards)), encoding="utf-8")
+        self._assert_integration(integration, network, cases, scores, expect_pass=True)
+        scenario_file = root / f"{Path(network).stem}-scenarios.tsv"
+        offset = 0
+        lines = []
+        for (start, moves), boards in zip(scenarios, scenario_boards):
+            expected = ",".join(f"{score:.9f}" for score in scores[offset:offset + len(boards)])
+            lines.append(f"{start}\t{moves}\t{expected}\n")
+            offset += len(boards)
+        scenario_file.write_text("".join(lines), encoding="utf-8")
+        self._assert_transition(transition, network, scenario_file, len(scenarios),
+                                len(all_boards), expect_pass=True)
+        return header
+
+    def _assert_integration(self, binary, network, cases, scores, *, expect_pass):
+        result = _run_helper([binary, network, cases, FLOAT_PARITY_TOLERANCE,
+                              INTEGER_PARITY_TOLERANCE])
+        records = parse_helper_tsv(result.stdout)
+        _helper_build(records, INTEGRATION_HELPER, network)
+        rows = [{"payload_score": score} for score in scores]
+        measured = _integration_measurements(records, rows, FLOAT_PARITY_TOLERANCE,
+                                             INTEGER_PARITY_TOLERANCE)
+        if expect_pass:
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(measured["passed"])
+            self.assertEqual(measured["case_count"], len(scores))
+        else:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(measured["passed"])
+            self.assertGreater(measured["float_failure_count"], 0)
+            self.assertGreater(measured["integer_failure_count"], 0)
+
+    def _assert_transition(self, binary, network, scenario_file, count, plies, *, expect_pass,
+                           scenarios_only=False):
+        result = _run_helper([binary, network, "--scenarios", scenario_file,
+                              FLOAT_PARITY_TOLERANCE, INTEGER_PARITY_TOLERANCE,
+                              *(["--scenarios-only"] if scenarios_only else [])])
+        records = parse_helper_tsv(result.stdout)
+        _helper_build(records, TRANSITION_HELPER, network)
+        acceptance = records[("acceptance", "scenario_incremental_parity")]
+        if expect_pass:
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(acceptance["status"], "pass")
+            if not scenarios_only:
+                self.assertEqual(
+                    records[("acceptance", "candidate_search_rebuild_parity")]["status"], "pass")
+            self.assertEqual(int(records[("measurement", "scenario_count")]["value"]), count)
+            self.assertEqual(int(records[("measurement", "scenario_ply_count")]["value"]), plies)
+            self.assertTrue(all(record["status"] == "pass" for (kind, key), record in records.items()
+                                if kind == "case" and key.startswith("scenario-")))
+        else:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(acceptance["status"], "fail")
+            self.assertTrue(any(record["status"] == "fail" for (kind, key), record in records.items()
+                                if kind == "case" and key.startswith("scenario-")))
+
+
+class NonzeroProductionWidthParityTest(CppParityAssertions, unittest.TestCase):
     def _check_width(self, accumulator, hidden):
         missing = _missing_dependencies()
         if missing:
@@ -497,53 +585,14 @@ class NonzeroProductionWidthParityTest(unittest.TestCase):
                             ("hidden above 1", hidden_high), ("hidden unclipped", hidden_inside)):
             self.assertGreater(count, 0, f"upper {name} never occurred")
 
-    def _assert_integration(self, binary, network, cases, scores, *, expect_pass):
-        result = _run_helper([binary, network, cases, FLOAT_PARITY_TOLERANCE,
-                              INTEGER_PARITY_TOLERANCE])
-        records = parse_helper_tsv(result.stdout)
-        _helper_build(records, INTEGRATION_HELPER, network)
-        rows = [{"payload_score": score} for score in scores]
-        measured = _integration_measurements(records, rows, FLOAT_PARITY_TOLERANCE,
-                                             INTEGER_PARITY_TOLERANCE)
-        if expect_pass:
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertTrue(measured["passed"])
-            self.assertEqual(measured["case_count"], len(scores))
-        else:
-            self.assertNotEqual(result.returncode, 0)
-            self.assertFalse(measured["passed"])
-            self.assertGreater(measured["float_failure_count"], 0)
-            self.assertGreater(measured["integer_failure_count"], 0)
-
-    def _assert_transition(self, binary, network, scenario_file, count, plies, *, expect_pass,
-                           scenarios_only=False):
-        result = _run_helper([binary, network, "--scenarios", scenario_file,
-                              FLOAT_PARITY_TOLERANCE, INTEGER_PARITY_TOLERANCE,
-                              *(["--scenarios-only"] if scenarios_only else [])])
-        records = parse_helper_tsv(result.stdout)
-        _helper_build(records, TRANSITION_HELPER, network)
-        acceptance = records[("acceptance", "scenario_incremental_parity")]
-        if expect_pass:
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(acceptance["status"], "pass")
-            if not scenarios_only:
-                self.assertEqual(
-                    records[("acceptance", "candidate_search_rebuild_parity")]["status"], "pass")
-            self.assertEqual(int(records[("measurement", "scenario_count")]["value"]), count)
-            self.assertEqual(int(records[("measurement", "scenario_ply_count")]["value"]), plies)
-            self.assertTrue(all(record["status"] == "pass" for (kind, key), record in records.items()
-                                if kind == "case" and key.startswith("scenario-")))
-        else:
-            self.assertNotEqual(result.returncode, 0)
-            self.assertEqual(acceptance["status"], "fail")
-            self.assertTrue(any(record["status"] == "fail" for (kind, key), record in records.items()
-                                if kind == "case" and key.startswith("scenario-")))
-
     def test_nonzero_64_16_checkpoint_export_and_cpp_paths(self):
         self._check_width(64, 16)
 
     def test_nonzero_256_32_checkpoint_export_and_cpp_paths(self):
         self._check_width(256, 32)
+
+    def test_nonzero_512_32_checkpoint_export_and_cpp_paths(self):
+        self._check_width(512, 32)
 
 
 if __name__ == "__main__":
