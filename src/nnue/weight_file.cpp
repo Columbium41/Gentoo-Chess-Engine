@@ -314,6 +314,8 @@ NetworkParameters WeightFile::load(const std::filesystem::path& path) {
     parameters.accumulator_size = metadata.accumulator_size;
     parameters.hidden_size = metadata.hidden_size;
     parameters.output_scale = metadata.output_scale;
+    parameters.transformer_scale = metadata.scales.transformer;
+    parameters.dense_scale = metadata.scales.dense;
     const std::span<const std::uint8_t> payload(bytes);
 
     std::size_t offset = 0;

@@ -46,7 +46,17 @@ struct NetworkParameters {
     std::vector<float> linear2_bias;
     std::vector<float> output;
     float output_bias = 0.0F;
+
+    // Quantization scales of a v1 weight file (set by WeightFile::load), or
+    // 0 when unknown. When every bias/transformer value is exactly
+    // float(int16) * transformer_scale and every linear1 value is exactly
+    // float(int16) * dense_scale, the network runs integer inference (see
+    // IntegerNetwork); otherwise it uses the float path.
+    float transformer_scale = 0.0F;
+    float dense_scale = 0.0F;
 };
+
+struct IntegerNetwork;
 
 // Shared validation for public construction and decoded v1 parameters.
 void validate_parameters(const NetworkParameters& parameters,
@@ -77,6 +87,10 @@ public:
     // and being moved from all assign a fresh value, so caches keyed by it
     // (e.g. search TT invalidation) never reuse scores from replaced contents.
     std::uint64_t revision() const noexcept { return revision_; }
+    // True when evaluation uses the integer accumulator and first layer.
+    bool uses_integer_inference() const noexcept {
+        return integer_ != nullptr;
+    }
 
 private:
     friend class Accumulator;
@@ -84,13 +98,16 @@ private:
     explicit NnueNetwork(NetworkParameters parameters);
 
     NetworkParameters parameters_;
+    // Immutable integer form shared by copies; null for float networks.
+    std::shared_ptr<const IntegerNetwork> integer_;
     std::shared_ptr<const NetworkIdentity> identity_;
     std::uint64_t revision_ = 0;
 };
 
 // Test-only reference: the original scalar evaluation (per-element
 // accumulator finiteness checks, one serial sum per dense row). The engine
-// never calls it; equivalence tests compare the fast path against it.
+// never calls it; equivalence tests compare the fast path against it. For an
+// integer accumulator it runs on the exact sums times the transformer scale.
 float reference_evaluate_float(const NnueNetwork& network,
                                const Accumulator& accumulator,
                                chess::Color side_to_move);

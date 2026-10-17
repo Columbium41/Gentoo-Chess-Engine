@@ -64,6 +64,23 @@ def uci_option(value):
     return name.strip(), option_value
 
 
+def sprt_bounds(value):
+    try:
+        low, high = (float(part) for part in value.split(","))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected ELO0,ELO1 (for example 0,5), got {value!r}")
+    if not (math.isfinite(low) and math.isfinite(high)) or low >= high:
+        raise argparse.ArgumentTypeError(f"SPRT bounds need finite ELO0 < ELO1, got {value!r}")
+    return low, high
+
+
+def open_probability(value):
+    number = float(value)
+    if not 0 < number < 1:
+        raise argparse.ArgumentTypeError(f"expected a value strictly between 0 and 1, got {value!r}")
+    return number
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine-a", required=True, type=Path)
@@ -83,6 +100,11 @@ def build_parser():
     parser.add_argument("--pgn", type=Path)
     parser.add_argument("--openings", type=Path)
     parser.add_argument("--paired-openings", action="store_true")
+    parser.add_argument("--sprt", type=sprt_bounds, metavar="ELO0,ELO1",
+                        help="stop early by SPRT between these logistic Elo bounds; "
+                             "--games is the cap")
+    parser.add_argument("--sprt-alpha", type=open_probability, default=0.05)
+    parser.add_argument("--sprt-beta", type=open_probability, default=0.05)
     parser.add_argument("--opponent-elo", type=int)
     parser.add_argument("--own-book", choices=("true", "false"))
     parser.add_argument("--book-file", type=Path)
@@ -174,6 +196,90 @@ def elo_interval(score: float, games: int) -> tuple[float, float]:
     margin = 1.96 * math.sqrt(p * (1 - p) / games)
     low, high = max(1e-9, p - margin), min(1 - 1e-9, p + margin)
     return (score_to_elo(low, 1), score_to_elo(high, 1))
+
+
+def logistic_score(elo):
+    return 1.0 / (1.0 + 10.0 ** (-elo / 400.0))
+
+
+def _mle_distribution(pdf, values, mean):
+    """Distribution closest to ``pdf`` in KL(pdf || p) with the given mean.
+
+    The solution has the form p_i = pdf_i / (1 + theta * (a_i - mean)); theta is
+    the root of sum_i p_i * (a_i - mean) = 0, which is monotone, so bisect on
+    the interval that keeps every denominator positive.
+    """
+    deviations = [value - mean for value in values]
+    low = -1.0 / max(deviations)
+    high = -1.0 / min(deviations)
+
+    def drift(theta):
+        return sum(q * d / (1.0 + theta * d) for q, d in zip(pdf, deviations))
+
+    eps = 1e-12 * (high - low)
+    low, high = low + eps, high - eps
+    for _ in range(200):
+        mid = 0.5 * (low + high)
+        if drift(mid) > 0:  # drift decreases in theta
+            low = mid
+        else:
+            high = mid
+    theta = 0.5 * (low + high)
+    return [q / (1.0 + theta * d) for q, d in zip(pdf, deviations)]
+
+
+def sprt_llr(counts, elo0, elo1):
+    """Generalized SPRT log-likelihood ratio of H1 (elo1) against H0 (elo0).
+
+    ``counts`` are outcome frequencies for scores 0, 1/k, ..., 1 (k = len - 1):
+    3 entries for trinomial W/D/L games (score 0, 0.5, 1) or 5 entries for
+    pentanomial game-pair means (0, 0.25, 0.5, 0.75, 1). Elo is logistic.
+    Following fishtest (stat_util.LLR / LLR_logistic, official-stockfish/
+    fishtest) and Michel Van den Bergh's GSPRT note
+    (https://hardy.uhasselt.be/Toga/GSPRT_approximation.pdf):
+
+        LLR = N * sum_i pdf_i * (ln p1_i - ln p0_i)
+
+    where pdf is the empirical distribution and p_j is its maximum-likelihood
+    (minimum KL) re-weighting with mean logistic(elo_j). Zero counts are
+    regularized to 1e-3 as fishtest does, so the MLE always exists.
+    """
+    n = sum(counts)
+    if n <= 0:
+        return 0.0
+    values = [i / (len(counts) - 1) for i in range(len(counts))]
+    weights = [c if c > 0 else 1e-3 for c in counts]
+    total = sum(weights)
+    pdf = [w / total for w in weights]
+    p0 = _mle_distribution(pdf, values, logistic_score(elo0))
+    p1 = _mle_distribution(pdf, values, logistic_score(elo1))
+    return n * sum(q * (math.log(b) - math.log(a)) for q, a, b in zip(pdf, p0, p1))
+
+
+def sprt_decision(llr, alpha, beta):
+    """Wald bounds A = ln(beta/(1-alpha)), B = ln((1-beta)/alpha)."""
+    lower, upper = math.log(beta / (1 - alpha)), math.log((1 - beta) / alpha)
+    outcome = "H1" if llr >= upper else "H0" if llr <= lower else "inconclusive"
+    return lower, upper, outcome
+
+
+def game_score_for_a(game):
+    """Engine A's score in one game: 0, 0.5 or 1."""
+    if game["result"] == "1/2-1/2":
+        return 0.5
+    return 1.0 if game["result"] == ("1-0" if game["white"] == "engine-a" else "0-1") else 0.0
+
+
+def sprt_counts(games, paired):
+    if paired:
+        counts = [0] * 5
+        for first, second in zip(games[::2], games[1::2]):
+            counts[round(2 * (game_score_for_a(first) + game_score_for_a(second)))] += 1
+    else:
+        counts = [0] * 3
+        for game in games:
+            counts[round(2 * game_score_for_a(game))] += 1
+    return counts
 
 
 def select_openings(fens, games, seed):
@@ -579,11 +685,20 @@ def run_match(args, *, invocation=None, invocation_source="reconstructed"):
     else:
         selected_openings = select_openings(openings, args.games, args.seed) if openings else [None] * args.games
         schedule = list(zip(selected_openings, select_color_assignments(args.games, args.seed)))
-    games = [
-        run_game(chess, engine_module, pgn_module, args.engine_a,
-                 args.engine_b, index + 1, white_is_a, args, opening_fen)
-        for index, (opening_fen, white_is_a) in enumerate(schedule)
-    ]
+    games = []
+    sprt = None
+    if args.sprt:
+        elo0, elo1 = args.sprt
+        sprt = {"elo0": elo0, "elo1": elo1, "alpha": args.sprt_alpha, "beta": args.sprt_beta,
+                "model": "pentanomial" if args.paired_openings else "trinomial"}
+    for index, (opening_fen, white_is_a) in enumerate(schedule):
+        games.append(run_game(chess, engine_module, pgn_module, args.engine_a,
+                              args.engine_b, index + 1, white_is_a, args, opening_fen))
+        if sprt and (not args.paired_openings or len(games) % 2 == 0):
+            llr = sprt_llr(sprt_counts(games, args.paired_openings), elo0, elo1)
+            if sprt_decision(llr, args.sprt_alpha, args.sprt_beta)[2] != "inconclusive":
+                break  # engines are closed per game, so stopping here is clean
+    schedule = schedule[:len(games)]
     summary = {
         "results": [game["result"] for game in games],
         "engine_a_wins": sum(
@@ -599,12 +714,21 @@ def run_match(args, *, invocation=None, invocation_source="reconstructed"):
         "evaluator_fallbacks": sum(game["evaluator_fallback"] for game in games),
     }
     summary["evidence_valid"] = summary["evaluator_fallbacks"] == 0
-    score = (summary["engine_a_wins"] + 0.5 * summary["draws"]) / args.games
+    played = len(games)
+    score = (summary["engine_a_wins"] + 0.5 * summary["draws"]) / played
     summary.update({"raw_score": score, "corrected_score":
-                    (score * args.games + 0.5) / (args.games + 1)
+                    (score * played + 0.5) / (played + 1)
                     if score in (0, 1) else score,
-                    "relative_elo": score_to_elo(score, args.games),
-                    "relative_elo_interval": elo_interval(score, args.games)})
+                    "relative_elo": score_to_elo(score, played),
+                    "relative_elo_interval": elo_interval(score, played)})
+    if sprt:
+        counts = sprt_counts(games, args.paired_openings)
+        llr = sprt_llr(counts, sprt["elo0"], sprt["elo1"])
+        lower, upper, outcome = sprt_decision(llr, sprt["alpha"], sprt["beta"])
+        sprt.update({"llr": llr, "lower_bound": lower, "upper_bound": upper,
+                     "outcome": outcome, "counts": counts, "games_used": played,
+                     "pairs_used": played // 2 if args.paired_openings else None})
+        summary["sprt"] = sprt
     if openings and args.paired_openings:
         paired = paired_opening_statistics(games)
         summary["paired_opening_uncertainty"] = paired
@@ -672,6 +796,9 @@ def run_match(args, *, invocation=None, invocation_source="reconstructed"):
         "openings": str(args.openings) if args.openings else None,
         "paired_openings": args.paired_openings,
         "opponent_elo": args.opponent_elo,
+        **({"sprt": {"elo0": args.sprt[0], "elo1": args.sprt[1],
+                     "alpha": args.sprt_alpha, "beta": args.sprt_beta}}
+           if args.sprt else {}),
         "own_book": args.own_book,
         "book_file": str(args.book_file) if args.book_file else None,
         "engine_a_identity": identities["engine_a"],

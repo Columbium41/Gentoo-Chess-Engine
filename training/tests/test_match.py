@@ -3,6 +3,7 @@ import hashlib
 import io
 import importlib.util
 import json
+import math
 import sys
 import tempfile
 import types
@@ -735,6 +736,175 @@ class MatchHelpersTest(unittest.TestCase):
         game = chess.pgn.read_game(__import__("io").StringIO(result["pgn"]))
         self.assertEqual(game.board().fen(), "8/8/8/8/8/8/4P3/4K2k w - - 0 1")
         self.assertEqual(len(list(game.mainline_moves())), 1)
+
+
+class SprtTest(unittest.TestCase):
+    def test_trinomial_llr_matches_hand_computed_values(self):
+        # Mean 0.5 exactly, so p0 = pdf and only the H1 reweighting remains:
+        # s1 = logistic(5 Elo) = 0.507194; LLR ~ N (s1-s0)(2m-s0-s1)/(2 var).
+        llr = match.sprt_llr([300, 400, 300], 0, 5)
+        self.assertAlmostEqual(llr, -0.17257, places=4)
+        self.assertEqual(match.sprt_llr([0, 0, 0], 0, 5), 0.0)
+
+    def test_pentanomial_llr_sign_magnitude_and_scaling(self):
+        def normal_approximation(counts, elo0, elo1):
+            n = sum(counts)
+            scores = [i / (len(counts) - 1) for i in range(len(counts))]
+            mean = sum(c * v for c, v in zip(counts, scores)) / n
+            var = sum(c * (v - mean) ** 2 for c, v in zip(counts, scores)) / n
+            s0, s1 = match.logistic_score(elo0), match.logistic_score(elo1)
+            return n * (s1 - s0) * (2 * mean - s0 - s1) / (2 * var)
+
+        # fishtest-style [LL, LD, DD/WL, WD, WW] pair counts, [0, 5] bounds.
+        strong = [5, 80, 300, 90, 25]
+        weak = [25, 90, 300, 80, 5]
+        self.assertAlmostEqual(match.sprt_llr(strong, 0, 5), 2.2119, places=3)
+        self.assertGreater(match.sprt_llr(strong, 0, 5), 0)
+        self.assertLess(match.sprt_llr(weak, 0, 5), 0)
+        for counts, bounds in ((strong, (0, 5)), (weak, (0, 5)), ([40, 150, 500, 100, 30], (0, 10))):
+            exact = match.sprt_llr(counts, *bounds)
+            self.assertAlmostEqual(exact, normal_approximation(counts, *bounds),
+                                   delta=0.05 * abs(exact) + 0.01)
+        self.assertAlmostEqual(match.sprt_llr([40, 150, 500, 100, 30], 0, 10), -8.0605, places=3)
+        # The LLR is linear in sample size for a fixed distribution.
+        self.assertAlmostEqual(match.sprt_llr([10 * c for c in strong], 0, 5),
+                               10 * match.sprt_llr(strong, 0, 5), places=6)
+
+    def test_decision_bounds_and_defaults(self):
+        lower, upper, outcome = match.sprt_decision(0.0, 0.05, 0.05)
+        self.assertAlmostEqual(lower, -2.944439, places=5)
+        self.assertAlmostEqual(upper, 2.944439, places=5)
+        self.assertEqual(outcome, "inconclusive")
+        self.assertEqual(match.sprt_decision(2.95, 0.05, 0.05)[2], "H1")
+        self.assertEqual(match.sprt_decision(-2.95, 0.05, 0.05)[2], "H0")
+        lower, upper, _ = match.sprt_decision(0.0, 0.1, 0.2)
+        self.assertAlmostEqual(lower, math.log(0.2 / 0.9))
+        self.assertAlmostEqual(upper, math.log(0.8 / 0.1))
+
+    def test_argument_validation(self):
+        parse = match.build_parser().parse_args
+        base = ["--engine-a", "a", "--engine-b", "b"]
+        self.assertEqual(parse(base + ["--sprt", "0,5"]).sprt, (0.0, 5.0))
+        self.assertEqual(parse(base + ["--sprt=-2.5,2.5"]).sprt, (-2.5, 2.5))
+        self.assertIsNone(parse(base).sprt)
+        self.assertEqual((parse(base).sprt_alpha, parse(base).sprt_beta), (0.05, 0.05))
+        for bad in ("5", "0,5,10", "a,b", "", "5,0", "3,3", "0,nan", "0,inf"):
+            with self.subTest(bad=bad), contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit):
+                parse(base + ["--sprt=" + bad])
+        for flag in ("--sprt-alpha", "--sprt-beta"):
+            for bad in ("0", "1", "-0.1", "x"):
+                with self.subTest(flag=flag, bad=bad), contextlib.redirect_stderr(io.StringIO()), \
+                        self.assertRaises(SystemExit):
+                    parse(base + ["--sprt", "0,5", f"{flag}={bad}"])
+
+    def run_scripted(self, extra, outcomes, games):
+        """Run run_match on the fake engine, forcing each game's result.
+
+        ``outcomes`` takes the 0-based game index and returns "A", "B" or "D"
+        (win for engine A, win for engine B, or a draw).
+        """
+        runtime = fake_runtime(["e2e4", "e7e5"], outcomes_after=2)
+        real_run_game = match.run_game
+        played = []
+
+        def scripted(*args, **kwargs):
+            game = real_run_game(*args, **kwargs)
+            kind = outcomes(len(played))
+            a_white = game["white"] == "engine-a"
+            game["result"] = {"D": "1/2-1/2", "A": "1-0" if a_white else "0-1",
+                              "B": "0-1" if a_white else "1-0"}[kind]
+            played.append(kind)
+            return game
+
+        old_deps, old_run_game, old_chess = (match.load_dependencies, match.run_game,
+                                             sys.modules.get("chess"))
+        sys.modules["chess"] = runtime[0]
+        match.load_dependencies = lambda: runtime
+        match.run_game = scripted
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                opening = Path(directory) / "openings.epd"
+                opening.write_text("startpos; id a;\n", encoding="utf-8")
+                output, pgn = Path(directory) / "r.json", Path(directory) / "r.pgn"
+                argv = ["--engine-a", __file__, "--engine-b", __file__, "--games", str(games),
+                        "--output", str(output), "--pgn", str(pgn)] + extra
+                if "--paired-openings" in extra:
+                    argv += ["--openings", str(opening)]
+                with contextlib.redirect_stdout(io.StringIO()):
+                    match.run_match(match.build_parser().parse_args(argv))
+                payload = json.loads(output.read_text(encoding="utf-8"))
+                self.assertTrue(pgn.read_text(encoding="utf-8"))
+        finally:
+            match.load_dependencies, match.run_game = old_deps, old_run_game
+            if old_chess is None:
+                sys.modules.pop("chess", None)
+            else:
+                sys.modules["chess"] = old_chess
+        return payload, played
+
+    def test_trinomial_stops_early_on_h1(self):
+        payload, played = self.run_scripted(["--sprt", "0,5"], lambda i: "A", 1000)
+        sprt = payload["summary"]["sprt"]
+        self.assertEqual(sprt["outcome"], "H1")
+        self.assertEqual(sprt["model"], "trinomial")
+        self.assertGreaterEqual(sprt["llr"], sprt["upper_bound"])
+        self.assertLess(len(played), 1000)
+        self.assertEqual(sprt["games_used"], len(played))
+        self.assertIsNone(sprt["pairs_used"])
+        self.assertEqual(len(payload["games"]), len(played))
+        self.assertEqual(payload["summary"]["engine_a_wins"], len(played))
+        self.assertEqual(payload["config"]["sprt"],
+                         {"elo0": 0.0, "elo1": 5.0, "alpha": 0.05, "beta": 0.05})
+        # Stopped the moment the bound was crossed, not one game later.
+        before = match.sprt_llr(match.sprt_counts(payload["games"][:-1], False), 0, 5)
+        self.assertLess(before, sprt["upper_bound"])
+
+    def test_trinomial_stops_early_on_h0(self):
+        payload, played = self.run_scripted(["--sprt", "0,5"], lambda i: "B", 1000)
+        sprt = payload["summary"]["sprt"]
+        self.assertEqual(sprt["outcome"], "H0")
+        self.assertLessEqual(sprt["llr"], sprt["lower_bound"])
+        self.assertLess(len(played), 1000)
+
+    def test_pentanomial_stops_on_whole_pairs_in_both_directions(self):
+        for kind, expected in (("A", "H1"), ("B", "H0")):
+            payload, played = self.run_scripted(
+                ["--sprt", "0,10", "--paired-openings", "--sprt-alpha", "0.1", "--sprt-beta", "0.1"],
+                lambda i, kind=kind: kind, 400)
+            sprt = payload["summary"]["sprt"]
+            self.assertEqual(sprt["outcome"], expected)
+            self.assertEqual(sprt["model"], "pentanomial")
+            self.assertEqual(len(played) % 2, 0)
+            self.assertEqual(sprt["pairs_used"], len(played) // 2)
+            self.assertEqual(sprt["games_used"], len(played))
+            self.assertLess(len(played), 400)
+            self.assertEqual(sum(sprt["counts"]), sprt["pairs_used"])
+            self.assertEqual(payload["summary"]["paired_opening_uncertainty"]["pair_count"],
+                             sprt["pairs_used"])
+            self.assertEqual(payload["schedule"]["trajectory_count"], len(played))
+
+    def test_cap_gives_inconclusive(self):
+        payload, played = self.run_scripted(["--sprt", "0,5"], lambda i: "D", 6)
+        sprt = payload["summary"]["sprt"]
+        self.assertEqual(len(played), 6)
+        self.assertEqual(sprt["outcome"], "inconclusive")
+        self.assertEqual(sprt["games_used"], 6)
+        self.assertEqual(sprt["counts"], [0, 6, 0])
+        self.assertTrue(sprt["lower_bound"] < sprt["llr"] < sprt["upper_bound"])
+
+    def test_paired_cap_gives_inconclusive(self):
+        payload, played = self.run_scripted(
+            ["--sprt", "0,5", "--paired-openings"], lambda i: "D", 4)
+        sprt = payload["summary"]["sprt"]
+        self.assertEqual((sprt["outcome"], sprt["pairs_used"], sprt["counts"]),
+                         ("inconclusive", 2, [0, 0, 2, 0, 0]))
+
+    def test_summary_has_no_sprt_without_flag(self):
+        payload, played = self.run_scripted([], lambda i: "A", 4)
+        self.assertEqual(len(played), 4)
+        self.assertNotIn("sprt", payload["summary"])
+        self.assertNotIn("sprt", payload["config"])
 
 
 def fake_runtime(moves, initial_fen="startpos", play_error=None, outcomes_after=None,

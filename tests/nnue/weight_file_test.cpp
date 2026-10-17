@@ -197,9 +197,13 @@ int main() {
     assert(metadata.scales.transformer == 1.0F);
     assert(metadata.scales.dense == 1.0F);
     const auto network = nnue::NnueNetwork::load(path);
+    // A v1 file carries its scales, so it runs integer inference.
+    assert(network.uses_integer_inference());
     assert(network.evaluate(chess::Position::startpos()) == 1);
 
     const auto parameters = nnue::WeightFile::load(path);
+    assert(parameters.transformer_scale == 1.0F);
+    assert(parameters.dense_scale == 1.0F);
     assert(parameters.feature_count == kFeatureCount);
     assert(parameters.accumulator_size == kAccumulatorSize);
     assert(parameters.hidden_size == kHiddenSize);
@@ -331,6 +335,10 @@ int main() {
         const auto expected =
             nnue::NnueNetwork::from_parameters(wide_parameters());
         assert(loaded.parameters().accumulator_size == 512U);
+        // The loaded file runs integer inference, the in-memory parameters
+        // (no scales) the float path; both are exact here.
+        assert(loaded.uses_integer_inference());
+        assert(!expected.uses_integer_inference());
         const auto start = chess::Position::startpos();
         // White to move: first = white channel 511 (0.25 + 0.5), second =
         // black channel 510 (0.125 + 0.25); 100 * (2 * 0.75 + 0.375).

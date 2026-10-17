@@ -725,3 +725,36 @@ against `selected.nnue` returned **promote**: short 0/3/1 (champion) and 1/1/2
 crashes, illegal moves, forfeits, or fallbacks. The network is
 `networks/packed-20261013/A-256.nnue`; making it the default is the user's
 decision. See `training/README.md`.
+
+**A-256 default (October 15).** A seed-1 confirmation against `selected.nnue`
+scored 65/96/39 (0.565) at 8+0.08, and against Stockfish 19 limited to 2700
+A-256 scored 59/93/48 (0.5275), about 2721 on that scale (2680 before). The
+user made `networks/packed-20261013/A-256.nnue` the default. Existing build
+directories keep the old `CHESS_DEFAULT_NNUE_FILE` cache value, so
+reconfigure them or use a fresh build directory.
+
+## Integer NNUE inference and SPRT (October 15)
+
+**Integer inference.**
+- Networks whose transformer and first dense layer are exactly int16 × scale
+  (every v1 weight file) now run an integer path: an int32 accumulator (the
+  sums can exceed int16) and an exact integer first layer over the nonzero
+  clamped inputs. Other networks keep the float path, which is unchanged.
+- It is plain C++20 that clang vectorizes, with no intrinsics or target
+  flags. It is not bit-identical to the float path: the maximum difference is
+  5e-5 runtime units, and 2 of 45,400 evaluations moved by 1 cp.
+- Fixed-depth NPS is 1.16–1.20x at 256 and 1.61–1.72x at 512, so the 512
+  penalty against 256 falls from about 43% to about 21%.
+- Against the float build, with A-256 on both sides at 8+0.08, it scored
+  54/107/39 (0.5375), then 58/101/41 (0.5425, seed 1).
+- Parity for A-256 passes on the merged tree
+  (`networks/packed-20261013/A-256-parity-v2.json`).
+
+**SPRT.** `training.match --sprt ELO0,ELO1` (`--sprt-alpha`, `--sprt-beta`)
+stops a match by the generalized SPRT once a bound is crossed.
+- It uses the pentanomial model on game pairs with `--paired-openings`, and
+  the trinomial model otherwise. `--games` is the cap.
+- The result goes in `summary["sprt"]`. Output without the flag is unchanged.
+- Suggested settings, both at 8+0.08: `--sprt 0,5 --games 2000` for search
+  changes and `--sprt 0,10 --games 1000` for network screens. See
+  `training/README.md`.

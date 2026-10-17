@@ -23,8 +23,13 @@ thread_local std::size_t allocation_count = 0;
 std::atomic<std::size_t> tracked_allocations{0};
 
 std::shared_ptr<const nnue::NnueNetwork> fixed_nnue_network(
-    std::size_t width = 1U, std::size_t hidden = 1U) {
+    std::size_t width = 1U, std::size_t hidden = 1U, bool integer = false) {
     nnue::NetworkParameters parameters;
+    if (integer) {
+        // Zero weights lie on any int16 grid: integer inference.
+        parameters.transformer_scale = 1.0e-4F;
+        parameters.dense_scale = 1.0e-4F;
+    }
     parameters.accumulator_size = width;
     parameters.hidden_size = hidden;
     parameters.white_bias.assign(width, 0.0F);
@@ -37,8 +42,10 @@ std::shared_ptr<const nnue::NnueNetwork> fixed_nnue_network(
     parameters.linear2_bias.assign(hidden, 0.0F);
     parameters.output.assign(hidden, 0.0F);
     parameters.output_bias = 37.0F;
-    return std::make_shared<const nnue::NnueNetwork>(
+    auto network = std::make_shared<const nnue::NnueNetwork>(
         nnue::NnueNetwork::from_parameters(std::move(parameters)));
+    assert(network->uses_integer_inference() == integer);
+    return network;
 }
 
 }  // namespace
@@ -190,28 +197,39 @@ int main() {
     assert(nnue_reports == 2);
 
     // The widest supported network (512 accumulator) searches from the same
-    // preallocated snapshot stack, sized for its width at setup.
-    const eval::Evaluator wide_evaluator(
-        fixed_nnue_network(nnue::kMaxAccumulatorSize, nnue::kHiddenSize));
-    search::SearchStorage wide_storage;
-    wide_storage.set_position(controller_position);
-    wide_storage.set_evaluator(&wide_evaluator);
-    auto wide_limits = controller_limits;
-    wide_limits.depth = 4;
-    for (int iteration = 0; iteration < 2; ++iteration) {
-        allocation_count = 0;
-        track_allocations = true;
-        search::search(wide_storage, wide_limits);
-        track_allocations = false;
-        assert(allocation_count == 0U);
-        assert(wide_storage.result().depth == 4);
-        assert(!wide_storage.result().principal_variation.empty());
+    // preallocated snapshot stack, sized for its width at setup; so do
+    // integer-inference networks (int32 snapshots) at 256 and 512.
+    for (const auto& [width, integer] :
+         {std::pair{nnue::kMaxAccumulatorSize, false},
+          std::pair{nnue::kDefaultAccumulatorSize, true},
+          std::pair{nnue::kMaxAccumulatorSize, true}}) {
+        const eval::Evaluator wide_evaluator(
+            fixed_nnue_network(width, nnue::kHiddenSize, integer));
+        search::SearchStorage wide_storage;
+        wide_storage.set_position(controller_position);
+        wide_storage.set_evaluator(&wide_evaluator);
+        auto wide_limits = controller_limits;
+        wide_limits.depth = 4;
+        for (int iteration = 0; iteration < 2; ++iteration) {
+            allocation_count = 0;
+            track_allocations = true;
+            search::search(wide_storage, wide_limits);
+            track_allocations = false;
+            assert(allocation_count == 0U);
+            assert(wide_storage.result().depth == 4);
+            assert(!wide_storage.result().principal_variation.empty());
+        }
     }
 
     // Lazy SMP: helper data is allocated by set_threads and threads are
     // started on the owning thread, so neither the main worker nor any
     // helper allocates during the search.
-    for (const std::size_t threads : {2U, 4U}) {
+    const eval::Evaluator integer_evaluator(fixed_nnue_network(
+        nnue::kDefaultAccumulatorSize, nnue::kHiddenSize, true));
+    for (const auto& [threads, smp_evaluator] :
+         {std::pair{std::size_t{2}, &nnue_evaluator},
+          std::pair{std::size_t{4}, &nnue_evaluator},
+          std::pair{std::size_t{2}, &integer_evaluator}}) {
         int smp_reports = 0;
         search::SearchController smp_controller(
             [&](const search::SearchResult& result) {
@@ -221,7 +239,7 @@ int main() {
                 assert(!result.principal_variation.empty());
                 ++smp_reports;
             });
-        smp_controller.set_evaluator(&nnue_evaluator);
+        smp_controller.set_evaluator(smp_evaluator);
         smp_controller.set_threads(threads);
         auto smp_limits = controller_limits;
         smp_limits.depth = 3;

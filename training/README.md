@@ -893,3 +893,37 @@ held-out rows) and `A-256-gate.json` (with `--champion`) returned
 **promote**: short 0/3/1 and 1/1/2, long 7/9/4 vs champion (0.575) and
 13/4/3 vs classical (0.75). Artifacts: `checkpoints/packed-20261013/`,
 `networks/packed-20261013/`, `build-net-oct13/`.
+
+## SPRT early stopping in `training.match` (October 15, R4)
+
+`training.match --sprt ELO0,ELO1` stops a match as soon as a sequential
+probability ratio test decides between H0 (A is `ELO0` stronger than B) and H1
+(`ELO1`). Bounds are logistic Elo; write a negative bound as `--sprt=-2,2`.
+`--sprt-alpha` and `--sprt-beta` default to 0.05, giving Wald bounds
+A = ln(beta/(1-alpha)) = -2.944 and B = ln((1-beta)/alpha) = +2.944. After each
+game (each completed pair with `--paired-openings`) the harness computes the
+LLR and stops at LLR >= B (H1) or LLR <= A (H0). `--games` is the cap; reaching
+it reports `inconclusive`. Without `--sprt` nothing changes.
+
+- With `--paired-openings` the model is pentanomial on game pairs (A's pair
+  score 0, 0.5, 1, 1.5 or 2); otherwise it is trinomial (W/D/L).
+- The LLR is the generalized SPRT used by fishtest (`stat_util.LLR_logistic`):
+  `N * sum_i pdf_i * (ln p1_i - ln p0_i)`, where `p_j` is the maximum-likelihood
+  reweighting of the empirical distribution with mean `logistic(elo_j)` and zero
+  counts are regularized to 1e-3. See `sprt_llr` in `training/match.py`.
+- `summary["sprt"]` records elo0, elo1, alpha, beta, model, llr, lower_bound,
+  upper_bound, outcome (`H0`/`H1`/`inconclusive`), counts, games_used and
+  pairs_used (null for trinomial); the config records the bounds. Stopping
+  happens between games, so engines exit cleanly and the PGN and JSON are
+  written as usual with only the games played.
+
+Recommended settings, both at `--tc 8+0.08` with `--paired-openings`:
+
+| Test | Bounds | Cap |
+| --- | --- | --- |
+| Search A/B | `--sprt 0,5` | `--games 2000` |
+| Network screen | `--sprt 0,10` | `--games 1000` |
+
+Reaching H1 supports "A is at least about `ELO0` better"; it is a
+sequential-test result, not a rating. An `inconclusive` cap means the
+difference is probably smaller than the upper bound.
