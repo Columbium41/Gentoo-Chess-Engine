@@ -25,6 +25,8 @@ from training.run_record import build_run_record
 
 
 ROOT = Path(__file__).resolve().parents[1]
+SPRT_ALPHA = 0.05
+SPRT_DEPTH = 64
 MAX_FAILURE_MESSAGE = 2000
 
 
@@ -185,6 +187,36 @@ def probe(engine_path, network_path, positions, timeout_ms):
         engine.quit()
 
 
+def _sprt_rejection_reasons(item):
+    """Reasons from the champion SPRT stage; only H1 passes."""
+    label = "SPRT match against champion"
+    if not item:
+        return [f"{label} did not run"]
+    summary = item["summary"]
+    reasons = []
+    for key, name in (("crashes", "crashes"), ("illegal_moves", "illegal moves"),
+                      ("time_forfeits", "time forfeits")):
+        if summary.get(key, 0):
+            reasons.append(f"{label} had {name}")
+    count = summary.get("evaluator_fallbacks", 0)
+    if count or summary.get("evidence_valid") is False:
+        reasons.append(f"{label} had {count} game(s) with NNUE runtime fallback; "
+                       "evidence is contaminated")
+    sprt = summary.get("sprt") or {}
+    outcome = sprt.get("outcome")
+    detail = (f"LLR {sprt.get('llr', float('nan')):.3f} in "
+              f"[{sprt.get('lower_bound', float('nan')):.3f}, "
+              f"{sprt.get('upper_bound', float('nan')):.3f}] after "
+              f"{sprt.get('games_used')} games")
+    if outcome == "H0":
+        reasons.append(f"{label} accepted H0 (candidate not stronger than champion): {detail}")
+    elif outcome == "inconclusive":
+        reasons.append(f"{label} was inconclusive at the game cap: {detail}")
+    elif outcome != "H1":
+        reasons.append(f"{label} has no valid SPRT outcome")
+    return reasons
+
+
 def rejection_reasons(report):
     reasons = []
     if not report.get("validation"):
@@ -201,7 +233,8 @@ def rejection_reasons(report):
                           ("time_forfeits", "time forfeits")):
             if summary.get(key, 0):
                 reasons.append(f"{label} had {name}")
-        if item["stage"] == "long" and summary["raw_score"] < 0.5:
+        if (item["stage"] == "long" and summary["raw_score"] < 0.5 and
+                not (item["opponent"] == "champion" and report.get("champion_sprt"))):
             reasons.append(f"{label} scored below 0.5")
     if {(item["stage"], item["opponent"]) for item in report.get("matches", [])} != {
         (stage, opponent) for stage in ("short", "long")
@@ -216,6 +249,8 @@ def rejection_reasons(report):
         if count or item["summary"].get("evidence_valid") is False:
             reasons.append(f"{item['stage']} match against {item['opponent']} had "
                            f"{count} game(s) with NNUE runtime fallback; evidence is contaminated")
+    if report.get("champion_sprt"):
+        reasons.extend(_sprt_rejection_reasons(report.get("sprt_champion")))
     if report.get("probe_error"):
         reasons.append(f"fixed-position probe failed: {report['probe_error']}")
     if report.get("match_error"):
@@ -298,15 +333,23 @@ def run_gate(args, *, invocation=None, invocation_source="reconstructed"):
     candidate_manifest = args.candidate_manifest or args.candidate.with_suffix(".manifest.json")
     args.classical_engine = getattr(args, "classical_engine", None) or args.engine
     args.champion_engine = getattr(args, "champion_engine", None) or args.engine
+    sprt_bounds = getattr(args, "champion_sprt", None)
+    sprt_openings = getattr(args, "champion_sprt_openings", None) or ROOT / "tools/search_ab_openings.epd"
+    if sprt_bounds and not getattr(args, "champion", None):
+        raise ValueError("--champion-sprt requires --champion")
     inputs = [path for path in (args.candidate, candidate_manifest, args.engine,
                  args.classical_engine, args.champion_engine,
                  getattr(args, "champion", None), getattr(args, "champion_manifest", None),
                  getattr(args, "validation", None), getattr(args, "positions", None),
                  getattr(args, "openings", None), getattr(args, "parity", None),
+                 sprt_openings if sprt_bounds else None,
                  getattr(args, "integration_binary", None), getattr(args, "transition_binary", None)) if path]
     staged_results = [args.output.with_name(f"{args.output.stem}-{stage}-{opponent}.{suffix}")
                       for stage in ("short", "long") for opponent in ("champion", "classical")
                       for suffix in ("json", "pgn")]
+    if sprt_bounds:
+        staged_results += [args.output.with_name(f"{args.output.stem}-sprt-champion.{suffix}")
+                           for suffix in ("json", "pgn")]
     if (args.champion_record and
             args.champion_record.resolve() in {Path(path).resolve() for path in inputs if path} |
             {args.output.resolve(), *(path.resolve() for path in staged_results)}):
@@ -344,13 +387,23 @@ def run_gate(args, *, invocation=None, invocation_source="reconstructed"):
         step = "positions"
         positions = load_positions(args.positions)
         step = "report_inputs"
+        sprt_config = None
+        if sprt_bounds:
+            sprt_config = {
+                "elo0": sprt_bounds[0], "elo1": sprt_bounds[1], "alpha": SPRT_ALPHA,
+                "beta": SPRT_ALPHA, "games": args.champion_sprt_games,
+                "tc": args.champion_sprt_tc, "depth": SPRT_DEPTH,
+                "openings": str(sprt_openings.resolve()),
+                "openings_sha256": sha256(sprt_openings), "paired_openings": True,
+                "seed": args.seed}
         report = {
             "run_record": build_run_record(
                 tool="training.strength_gate",
                 config={"positions": str(args.positions.resolve()), "openings": str(args.openings.resolve()),
                         "short_games": args.short_games, "long_games": args.long_games,
                         "short_depth": args.short_depth, "long_move_time_ms": args.long_move_time_ms,
-                        "timeout_ms": args.timeout_ms, "max_plies": args.max_plies, "seed": args.seed},
+                        "timeout_ms": args.timeout_ms, "max_plies": args.max_plies, "seed": args.seed,
+                        **({"champion_sprt": sprt_config} if sprt_config else {})},
                 seed=args.seed, input_paths={f"input_{i}": Path(path) for i, path in enumerate(inputs)},
                 invocation=invocation, invocation_source=invocation_source,
                 code_paths=[Path(__file__), Path(__file__).parent / "match.py",
@@ -389,8 +442,10 @@ def run_gate(args, *, invocation=None, invocation_source="reconstructed"):
                        "short_depth": args.short_depth,
                        "long_move_time_ms": args.long_move_time_ms,
                        "timeout_ms": args.timeout_ms, "max_plies": args.max_plies,
-                       "seed": args.seed},
+                       "seed": args.seed,
+                       **({"champion_sprt": sprt_config} if sprt_config else {})},
             "positions": [], "matches": [],
+            **({"champion_sprt": sprt_config} if sprt_config else {}),
         }
     except (OSError, UnicodeError, ValueError, KeyError) as error:
         return _publish_preflight_failure(args, invocation, invocation_source, step, error,
@@ -465,6 +520,48 @@ def run_gate(args, *, invocation=None, invocation_source="reconstructed"):
                         break
                 if report.get("match_error"):
                     break
+        if sprt_config and not report.get("probe_error") and not report.get("match_error"):
+            final_output = args.output.with_name(f"{args.output.stem}-sprt-champion.json")
+            output = staging / final_output.name
+            command = ["--engine-a", str(args.engine), "--engine-b", str(args.champion_engine),
+                       "--engine-a-nnue-file", str(args.candidate),
+                       "--engine-a-nnue-manifest", str(candidate_manifest),
+                       "--engine-b-nnue-file", str(args.champion),
+                       "--engine-b-nnue-manifest", str(champion_manifest),
+                       "--games", str(sprt_config["games"]), "--depth", str(SPRT_DEPTH),
+                       "--tc", sprt_config["tc"],
+                       "--timeout-ms", str(args.timeout_ms),
+                       "--max-plies", str(args.max_plies),
+                       "--seed", str(args.seed), "--openings", str(sprt_openings),
+                       "--paired-openings", "--own-book", "false",
+                       f"--sprt={sprt_bounds[0]!r},{sprt_bounds[1]!r}",
+                       "--sprt-alpha", str(SPRT_ALPHA), "--sprt-beta", str(SPRT_ALPHA),
+                       "--output", str(output)]
+            try:
+                payload = match.run_match(match.build_parser().parse_args(command),
+                                          invocation=command, invocation_source="captured")
+                final_pgn = final_output.with_suffix(".pgn")
+                staged_files.extend(((output, final_output),
+                                     (output.with_suffix(".pgn"), final_pgn)))
+                summary = payload["summary"]
+                sprt = summary.get("sprt") or {}
+                counts = {"wins": summary["engine_a_wins"], "draws": summary["draws"],
+                          "losses": summary["engine_b_wins"]}
+                report["sprt_champion"] = {
+                    "stage": "sprt", "opponent": "champion",
+                    "result_path": str(final_output.resolve()),
+                    "result_sha256": sha256(output),
+                    "pgn_path": str(final_pgn.resolve()),
+                    "pgn_sha256": sha256(output.with_suffix(".pgn")),
+                    "flags": command, "config": payload["config"], "summary": summary,
+                    "schedule": payload["schedule"],
+                    "wdl": counts, "score": summary["raw_score"],
+                    "llr": sprt.get("llr"), "lower_bound": sprt.get("lower_bound"),
+                    "upper_bound": sprt.get("upper_bound"), "outcome": sprt.get("outcome"),
+                    "games": sprt.get("games_used"),
+                }
+            except (OSError, ValueError, SystemExit) as error:
+                report["match_error"] = f"sprt against champion: {error}"
         unique_slots = {}
         for item in report["matches"]:
             identity = item["evidence_slot_sha256"]
@@ -516,10 +613,20 @@ def main(argv=None):
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--champion-record", type=Path)
+    parser.add_argument("--champion-sprt", type=match.sprt_bounds, metavar="ELO0,ELO1",
+                        help="decide champion strength by an SPRT match instead of the "
+                             "long-stage 0.5 threshold; only H1 passes")
+    parser.add_argument("--champion-sprt-games", type=match.positive_integer, default=1000)
+    parser.add_argument("--champion-sprt-tc", type=match.time_control, default=(8.0, 0.08),
+                        metavar="BASE+INC")
+    parser.add_argument("--champion-sprt-openings", type=Path,
+                        default=ROOT / "tools/search_ab_openings.epd")
     actual_argv = list(sys.argv[1:] if argv is None else argv)
     args = parser.parse_args(actual_argv)
     args.classical_engine = args.classical_engine or args.engine
     args.champion_engine = args.champion_engine or args.engine
+    base, inc = args.champion_sprt_tc
+    args.champion_sprt_tc = f"{base:g}+{inc:g}"
     try:
         report = run_gate(args, invocation=actual_argv, invocation_source="captured")
     except (OSError, UnicodeError, ValueError, KeyError) as error:

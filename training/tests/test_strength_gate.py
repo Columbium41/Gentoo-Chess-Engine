@@ -303,6 +303,156 @@ class StrengthGateTest(unittest.TestCase):
             self.assertEqual(json.loads((root / "gate.json").read_text())["decision"],
                              "blocked")
 
+    # --- champion SPRT stage ---
+    def _sprt_item(self, outcome="H1", **summary_extra):
+        summary = {"raw_score": 0.56, "crashes": 0, "illegal_moves": 0, "time_forfeits": 0,
+                   "evaluator_fallbacks": 0, "evidence_valid": True,
+                   "sprt": {"outcome": outcome, "llr": 3.0 if outcome == "H1" else -3.0,
+                            "lower_bound": -2.944, "upper_bound": 2.944, "games_used": 400},
+                   **summary_extra}
+        return {"stage": "sprt", "opponent": "champion", "summary": summary}
+
+    def _sprt_report(self, outcome="H1", long_champion_score=0.15, **summary_extra):
+        report = self._healthy_report()
+        for item in report["matches"]:
+            if (item["stage"], item["opponent"]) == ("long", "champion"):
+                item["summary"]["raw_score"] = long_champion_score
+        report["champion_sprt"] = {"elo0": 0.0, "elo1": 10.0}
+        report["sprt_champion"] = self._sprt_item(outcome, **summary_extra)
+        return report
+
+    def test_sprt_h1_promotes_despite_low_long_champion_score(self):
+        self.assertEqual(strength_gate.rejection_reasons(self._sprt_report("H1")), [])
+
+    def test_sprt_h0_and_inconclusive_reject(self):
+        h0 = strength_gate.rejection_reasons(self._sprt_report("H0"))
+        self.assertEqual(len(h0), 1)
+        self.assertIn("accepted H0", h0[0])
+        inconclusive = strength_gate.rejection_reasons(self._sprt_report("inconclusive"))
+        self.assertEqual(len(inconclusive), 1)
+        self.assertIn("inconclusive at the game cap", inconclusive[0])
+
+    def test_sprt_stage_errors_reject_even_with_h1(self):
+        for key, text in (("crashes", "crashes"), ("illegal_moves", "illegal moves"),
+                          ("time_forfeits", "time forfeits")):
+            reasons = strength_gate.rejection_reasons(self._sprt_report("H1", **{key: 1}))
+            self.assertIn(f"SPRT match against champion had {text}", reasons)
+        reasons = strength_gate.rejection_reasons(
+            self._sprt_report("H1", evaluator_fallbacks=1, evidence_valid=False))
+        self.assertTrue(any("SPRT match against champion" in r and "fallback" in r
+                            for r in reasons), reasons)
+
+    def test_missing_sprt_stage_rejects_when_requested(self):
+        report = self._sprt_report()
+        del report["sprt_champion"]
+        self.assertIn("SPRT match against champion did not run",
+                      strength_gate.rejection_reasons(report))
+
+    def test_without_sprt_flag_old_long_champion_rule_applies(self):
+        report = self._healthy_report()
+        for item in report["matches"]:
+            if (item["stage"], item["opponent"]) == ("long", "champion"):
+                item["summary"]["raw_score"] = 0.15
+        self.assertEqual(strength_gate.rejection_reasons(report),
+                         ["long match against champion scored below 0.5"])
+
+    def test_sprt_does_not_relax_classical_long_threshold(self):
+        report = self._sprt_report("H1")
+        for item in report["matches"]:
+            if (item["stage"], item["opponent"]) == ("long", "classical"):
+                item["summary"]["raw_score"] = 0.3
+        self.assertEqual(strength_gate.rejection_reasons(report),
+                         ["long match against classical scored below 0.5"])
+
+    def _run_gate_with_stubs(self, root, outcome, **extra_args):
+        from unittest import mock
+        (root / "candidate.nnue").write_bytes(b"c")
+        (root / "champion.nnue").write_bytes(b"h")
+        for name in ("validation.json", "parity.json", "positions.epd", "openings.epd",
+                     "sprt_openings.epd"):
+            (root / name).write_text("x")
+        commands = []
+
+        def fake_run_match(parsed, invocation, invocation_source):
+            commands.append(invocation)
+            output = Path(parsed.output)
+            output.write_text("{}")
+            output.with_suffix(".pgn").write_text("pgn")
+            is_sprt = parsed.sprt is not None
+            long_champion = "--move-time-ms" in invocation and "--engine-b-nnue-file" in invocation
+            summary = {"engine_a_wins": 6, "engine_b_wins": 4, "draws": 10,
+                       "raw_score": 0.3 if long_champion else 0.56, "crashes": 0,
+                       "illegal_moves": 0, "time_forfeits": 0, "evaluator_fallbacks": 0,
+                       "evidence_valid": True}
+            if is_sprt:
+                summary["sprt"] = {"outcome": outcome, "llr": 3.0, "lower_bound": -2.944,
+                                   "upper_bound": 2.944, "games_used": 400}
+            return {"config": {"engine_a": __file__, "engine_b": __file__, "evaluators": {},
+                               "depth": parsed.depth, "move_time_ms": parsed.move_time_ms,
+                               "max_plies": 512, "own_book": False},
+                    "summary": summary, "schedule": {"schedule_sha256": "s" + str(len(commands))}}
+
+        position = {"id": "p", "fen": chess.STARTING_FEN, "best_move": "e2e4", "depth": 1}
+        manifest = {"training": {"validation_identity": {}, "selection": {}}}
+        args = self._args(root, candidate=root / "candidate.nnue", champion=root / "champion.nnue",
+                          candidate_manifest=root / "cand.manifest.json",
+                          champion_manifest=root / "champ.manifest.json",
+                          short_games=2, long_games=2, short_depth=1, long_move_time_ms=10,
+                          timeout_ms=1000, max_plies=512, seed=7,
+                          champion_sprt=(0.0, 10.0), champion_sprt_games=100,
+                          champion_sprt_tc="8+0.08",
+                          champion_sprt_openings=root / "sprt_openings.epd",
+                          **extra_args)
+        for name in ("cand.manifest.json", "champ.manifest.json"):
+            (root / name).write_text("{}")
+        move = {"move": "e2e4"}
+        with mock.patch.object(strength_gate, "verify_network_manifest", return_value=manifest), \
+             mock.patch.object(strength_gate, "load_validation", return_value={"count": 1}), \
+             mock.patch.object(strength_gate, "verify_parity_report", return_value={
+                 "status": "pass", "required_coverage_satisfied": True, "binaries": {},
+                 "engine": {}}), \
+             mock.patch.object(strength_gate, "load_positions", return_value=[position]), \
+             mock.patch.object(strength_gate, "probe", return_value=({}, {}, [move])), \
+             mock.patch.object(strength_gate, "build_run_record", return_value={}), \
+             mock.patch.object(strength_gate.match, "candidate_metadata", return_value={"name": "n"}), \
+             mock.patch.object(strength_gate.match, "run_match", side_effect=fake_run_match):
+            report = strength_gate.run_gate(args)
+        return report, commands
+
+    def test_run_gate_sprt_stage_h1_promotes_and_records_flags(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            report, commands = self._run_gate_with_stubs(root, "H1")
+            self.assertEqual(report["decision"], "promote", report["rejection_reasons"])
+            self.assertEqual(len(commands), 5)
+            sprt = commands[-1]
+            for flag in ("--paired-openings", "--sprt=0.0,10.0"):
+                self.assertIn(flag, sprt)
+            self.assertEqual(sprt[sprt.index("--depth") + 1], "64")
+            self.assertEqual(sprt[sprt.index("--tc") + 1], "8+0.08")
+            self.assertEqual(sprt[sprt.index("--games") + 1], "100")
+            self.assertEqual(sprt[sprt.index("--seed") + 1], "7")
+            self.assertEqual(sprt[sprt.index("--engine-b-nnue-file") + 1],
+                             str(root / "champion.nnue"))
+            stage = report["sprt_champion"]
+            self.assertEqual(stage["outcome"], "H1")
+            self.assertEqual(stage["wdl"], {"wins": 6, "draws": 10, "losses": 4})
+            self.assertEqual((stage["llr"], stage["games"]), (3.0, 400))
+            self.assertEqual(report["config"]["champion_sprt"]["elo1"], 10.0)
+            self.assertEqual(report["config"]["champion_sprt"]["alpha"], 0.05)
+            self.assertTrue((root / "gate-sprt-champion.json").is_file())
+            self.assertTrue((root / "gate-sprt-champion.pgn").is_file())
+            written = json.loads((root / "gate.json").read_text())
+            self.assertEqual(written["sprt_champion"]["outcome"], "H1")
+            self.assertEqual(written["sprt_champion"]["result_path"],
+                             str((root / "gate-sprt-champion.json").resolve()))
+
+    def test_run_gate_sprt_stage_h0_rejects(self):
+        with tempfile.TemporaryDirectory() as directory:
+            report, _ = self._run_gate_with_stubs(Path(directory), "H0")
+            self.assertEqual(report["decision"], "reject")
+            self.assertTrue(any("accepted H0" in r for r in report["rejection_reasons"]))
+
 
 if __name__ == "__main__":
     unittest.main()

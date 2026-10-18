@@ -376,6 +376,37 @@ candidate. If champion and classical use the same executable/configuration,
 the report identifies duplicate slots as repeated evidence. Exit status zero
 means promotion; implementation or parity completion alone does not.
 
+### Champion SPRT stage (`--champion-sprt`, October 18)
+
+A 20-game long match against the champion has a 95% interval of about
++-400 Elo, so it cannot separate close networks (C-256 scored 3/12/5 there yet
+beat A-256 by SPRT, 0.563 over 446 games). With
+`--champion-sprt ELO0,ELO1` the champion-strength decision comes from a
+sequential test instead:
+
+- After the four slots, the gate runs one extra stage: the candidate against
+  the champion through `training.match --sprt` with `--depth 64`,
+  `--tc` (`--champion-sprt-tc`, default `8+0.08`), paired openings from
+  `--champion-sprt-openings` (default `tools/search_ab_openings.epd`), the
+  gate `--seed`, alpha = beta = 0.05, and `--games` = `--champion-sprt-games`
+  (cap, default 1000). It uses the same engine binaries and the same NNUE and
+  manifest identity checks as the other champion matches, and writes
+  `<output stem>-sprt-champion.json/.pgn`.
+- The long champion match still runs and is reported, but "scored below 0.5"
+  no longer rejects. The long classical threshold, short slots, probes,
+  parity, validation and identity checks are unchanged.
+- The candidate is rejected unless the SPRT outcome is `H1`. `H0` and
+  `inconclusive` (cap reached) both reject with a stated reason, as do crashes,
+  illegal moves, time forfeits, and runtime fallbacks in the SPRT stage. A
+  `--champion-sprt` run requires `--champion`.
+- The gate JSON (and run-record config) records `champion_sprt` (bounds,
+  alpha, beta, cap, tc, depth, openings and hash, seed) and a `sprt_champion`
+  block with the stage report path and hash, flags, W/D/L, score, LLR, bounds,
+  outcome and games used.
+
+Recommended: `--champion-sprt 0,10 --champion-sprt-games 1000` (the "network
+screen" bounds above). Without the flag, behaviour and output are unchanged.
+
 ## October 2 backlog changes (S30)
 
 See `NNUE-improvements-sep-30.md` ("Implementation status") for outcomes.

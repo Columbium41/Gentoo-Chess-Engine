@@ -758,3 +758,42 @@ stops a match by the generalized SPRT once a bound is crossed.
 - Suggested settings, both at 8+0.08: `--sprt 0,5 --games 2000` for search
   changes and `--sprt 0,10 --games 1000` for network screens. See
   `training/README.md`.
+
+**Self-play round 2 (October 16–18).**
+- **Data:** A-256 self-play (seed 2, depth-13 labels) gave 4,333,252 quiet
+  positions out of 6,050,481. `data/packed-20261015` has 31,254,840 unique
+  rows.
+- **Training:** both candidates used the champion recipe. Validation MSE on
+  548,938 rows shared with `packed-20261013` was 0.04191 for A-256, 0.04123
+  for C-256 (256/32) and 0.04057 for D-512 (512/32).
+- **Screens:** SPRT [0, 10] against A-256 at 8+0.08 on the integer build.
+  - C-256 scored 137/228/81 (0.563, H1 after 446 games).
+  - D-512 scored 222/551/227 (0.4975, inconclusive at the 1000-game cap),
+    and was rejected.
+- **Gate:** C-256's parity passes, but the unchanged gate **rejected** it.
+  - Long against A-256: 3/12/5 (0.45). Long against classical: 14/4/2.
+  - Short: 1/2/1 and 4/0/0.
+  - All probes were solved, with no crashes, illegal moves, forfeits or
+    fallbacks.
+  - A-256 remains the default.
+
+**Champion SPRT gate (October 18).** The 20-game long match against the
+champion has a 95% interval of roughly ±400 Elo, so it cannot resolve a
++40 Elo network. `training.strength_gate --champion-sprt ELO0,ELO1` adds an
+SPRT stage against the champion (8+0.08, depth 64, paired
+`tools/search_ab_openings.epd`, α = β = 0.05, `--champion-sprt-games` cap,
+default 1000). With the flag, the champion decision requires H1; H0, an
+inconclusive cap, or any crash, illegal move, forfeit or fallback rejects.
+The long champion match still runs but is informational. Every other stage
+is unchanged, and without the flag the gate behaves as before. Use
+`--champion-sprt 0,10 --champion-sprt-games 1000` for network promotion.
+- **C-256 re-gate** (`networks/packed-20261015/C-256-gate-v2.json`, same
+  binary and flags as the first gate): **promote**.
+  - SPRT vs A-256: 124/226/72 (0.562, about +43 Elo), LLR 2.956 ≥ 2.944,
+    H1 after 422 games; pentanomial pairs [3, 44, 84, 58, 22].
+  - Long vs A-256 (informational): 6/12/2. Long vs classical: 13/4/3.
+  - Short: 1/2/1 and 4/0/0. Probes clean; no crashes, illegal moves,
+    forfeits or fallbacks.
+  - The long champion match went 3/12/5 in the first gate and 6/12/2 here,
+    which shows how noisy it is.
+  - Making C-256 the default is the user's decision.
