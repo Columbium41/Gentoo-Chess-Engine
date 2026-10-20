@@ -34,7 +34,7 @@ endif()
 # file is missing the engine reports a diagnostic and plays classical.
 # An empty value makes classical the default.
 set(CHESS_DEFAULT_NNUE_FILE
-    "${CMAKE_CURRENT_SOURCE_DIR}/networks/packed-20261015/C-256.nnue"
+    "${CMAKE_CURRENT_SOURCE_DIR}/networks/packed-20261018/E-256.nnue"
     CACHE FILEPATH "NNUE network loaded at startup (empty: classical)")
 string(REPLACE "\\" "\\\\" CHESS_DEFAULT_NNUE_LITERAL "${CHESS_DEFAULT_NNUE_FILE}")
 string(REPLACE "\"" "\\\"" CHESS_DEFAULT_NNUE_LITERAL "${CHESS_DEFAULT_NNUE_LITERAL}")

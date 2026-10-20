@@ -797,3 +797,22 @@ is unchanged, and without the flag the gate behaves as before. Use
   - The long champion match went 3/12/5 in the first gate and 6/12/2 here,
     which shows how noisy it is.
   - Making C-256 the default is the user's decision.
+
+**C-256 default (October 18).** The user made
+`networks/packed-20261015/C-256.nnue` the default (`CHESS_DEFAULT_NNUE_FILE`).
+The fresh Release build `build-default-oct18/` passes CTest 29/29 and loads
+C-256 at startup. Existing build directories keep their cached value.
+
+**Self-play round 3 and E-256 default (October 18–19).**
+- **Data:** C-256 self-play (seed 3, depth-13 labels) gave 4,374,648 quiet
+  positions out of 6,091,953. `data/packed-20261018` has 34,773,118 train
+  and 723,243 validation rows.
+- **E-256** (256/32, champion recipe) passed parity.
+  - Screen vs C-256, SPRT [0, 10] at 8+0.08: 82/167/41 (0.571), H1 after
+    290 games.
+  - Gate with `--champion-sprt 0,10`: **promote**. SPRT vs C-256 85/156/39
+    (0.582), H1 after 280 games; long 6/12/2 vs C-256 (informational) and
+    18/1/1 vs classical; short 1/3/0 and 3/1/0. No crashes, illegal moves,
+    forfeits or fallbacks.
+- The user made `networks/packed-20261018/E-256.nnue` the default. The
+  fresh Release build `build-default-oct19/` passes CTest 29/29.
