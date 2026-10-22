@@ -100,8 +100,11 @@ Score move_order_score(const chess::Position& position,
             return 89'000'000;
         }
     }
-    return state.history[chess::color_index(position.side_to_move())]
-                        [move.from][move.to];
+    if (state.history == nullptr) {
+        return 0;
+    }
+    return state.history->table[chess::color_index(position.side_to_move())]
+                               [move.from][move.to];
 }
 
 }  // namespace
@@ -216,7 +219,9 @@ Score see(const chess::Position& position, const chess::Move& move) {
 
 void record_quiet_cutoff(const chess::Position& position,
                          const chess::Move& move, int depth, int ply,
-                         MoveOrderingState& state) {
+                         MoveOrderingState& state,
+                         const chess::Move* searched_quiets,
+                         int searched_quiet_count) {
     if (ply < kMaxMoveOrderingPly) {
         auto& killers = state.killers[static_cast<std::size_t>(ply)];
         if (!same_move(move, killers[0])) {
@@ -224,10 +229,40 @@ void record_quiet_cutoff(const chess::Position& position,
             killers[0] = move;
         }
     }
-    auto& history = state.history[chess::color_index(position.side_to_move())]
-                                 [move.from][move.to];
-    constexpr Score history_limit = 1'000'000;
-    history = std::min(history_limit, history + depth * depth);
+    if (state.history == nullptr) {
+        return;
+    }
+    auto& table =
+        state.history->table[chess::color_index(position.side_to_move())];
+    const auto bonus = history_bonus(depth);
+    apply_history_bonus(table[move.from][move.to], bonus);
+    if constexpr (kHistoryMalus) {
+        for (int index = 0; index < searched_quiet_count; ++index) {
+            const auto& quiet = searched_quiets[index];
+            apply_history_bonus(table[quiet.from][quiet.to], -bonus);
+        }
+    } else {
+        (void)searched_quiets;
+        (void)searched_quiet_count;
+    }
+}
+
+void ButterflyHistory::clear() noexcept {
+    for (auto& side : table) {
+        for (auto& from : side) {
+            from.fill(0);
+        }
+    }
+}
+
+void ButterflyHistory::age() noexcept {
+    for (auto& side : table) {
+        for (auto& from : side) {
+            for (auto& entry : from) {
+                entry = static_cast<std::int16_t>(entry / 2);
+            }
+        }
+    }
 }
 
 }  // namespace search

@@ -1,5 +1,6 @@
 #include <cassert>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <new>
 #include <variant>
@@ -81,6 +82,66 @@ void test_see_values_through_ordering() {
     assert(moves.moves[moves.size - 1U].to == chess::make_square(3, 4));
 }
 
+void test_history_gravity_bounds() {
+    static_assert(search::history_bonus(1) == 48);
+    static_assert(search::history_bonus(64) == search::kHistoryMaxBonus);
+    // Repeated maximal bonuses and maluses saturate at the bound and never
+    // pass it, from any starting value in range.
+    for (const int start : {-search::kHistoryMax, -1, 0, 1,
+                            search::kHistoryMax}) {
+        for (const int bonus :
+             {1, 48, search::kHistoryMaxBonus, search::kHistoryMax}) {
+            auto up = static_cast<std::int16_t>(start);
+            auto down = static_cast<std::int16_t>(start);
+            for (int step = 0; step < 100'000; ++step) {
+                search::apply_history_bonus(up, bonus);
+                search::apply_history_bonus(down, -bonus);
+                assert(up >= -search::kHistoryMax && up <= search::kHistoryMax);
+                assert(down >= -search::kHistoryMax &&
+                       down <= search::kHistoryMax);
+            }
+            assert(up > search::kHistoryMax - search::kHistoryMax / 8);
+            assert(down < -search::kHistoryMax + search::kHistoryMax / 8);
+        }
+    }
+    // Alternating signs and varying depths stay in range too.
+    std::int16_t mixed = 0;
+    for (int step = 0; step < 100'000; ++step) {
+        const auto bonus = search::history_bonus(1 + step % 40);
+        search::apply_history_bonus(mixed, step % 3 == 0 ? -bonus : bonus);
+        assert(mixed >= -search::kHistoryMax && mixed <= search::kHistoryMax);
+    }
+
+    // record_quiet_cutoff: bonus to the cutoff move, malus (when enabled) to
+    // quiet moves searched before it, both bounded.
+    const auto position = chess::Position::startpos();
+    const auto cutoff = find_move(position, chess::make_square(6, 0),
+                                  chess::make_square(5, 2));
+    const auto earlier = find_move(position, chess::make_square(0, 1),
+                                   chess::make_square(0, 2));
+    search::ButterflyHistory history;
+    search::MoveOrderingState state;
+    state.history = &history;
+    const auto white = chess::color_index(chess::Color::White);
+    for (int step = 0; step < 10'000; ++step) {
+        search::record_quiet_cutoff(position, cutoff, 30, 0, state, &earlier,
+                                    1);
+    }
+    const int cutoff_value = history.table[white][cutoff.from][cutoff.to];
+    const int earlier_value = history.table[white][earlier.from][earlier.to];
+    assert(cutoff_value > 0 && cutoff_value <= search::kHistoryMax);
+    if constexpr (search::kHistoryMalus) {
+        assert(earlier_value < 0 && earlier_value >= -search::kHistoryMax);
+    } else {
+        assert(earlier_value == 0);
+    }
+    history.age();
+    assert(history.table[white][cutoff.from][cutoff.to] == cutoff_value / 2);
+    history.clear();
+    assert(history.table[white][cutoff.from][cutoff.to] == 0);
+    assert(history.table[white][earlier.from][earlier.to] == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -109,8 +170,10 @@ int main() {
                                         chess::make_square(4, 3));
     ordering.hash_move = hash_move;
     ordering.killers[0][0] = killer_move;
-    ordering.history[chess::color_index(chess::Color::White)]
-                    [history_move.from][history_move.to] = 999'999;
+    search::ButterflyHistory history;
+    ordering.history = &history;
+    history.table[chess::color_index(chess::Color::White)]
+                 [history_move.from][history_move.to] = search::kHistoryMax;
     auto quiet_moves = chess::generate_legal_moves(quiet_position);
     search::order_moves(quiet_position, quiet_moves, ordering, 0);
     assert(same_move(quiet_moves.moves[0], hash_move));
@@ -118,4 +181,5 @@ int main() {
     assert(same_move(quiet_moves.moves[2], history_move));
 
     test_see_values_through_ordering();
+    test_history_gravity_bounds();
 }

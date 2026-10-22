@@ -13,6 +13,7 @@
 #include "chess/position.hpp"
 #include "eval/evaluator.hpp"
 #include "nnue/accumulator.hpp"
+#include "search/move_ordering.hpp"
 #include "search/search_limits.hpp"
 #include "search/transposition_table.hpp"
 
@@ -65,6 +66,11 @@ public:
     void set_evaluator(const eval::Evaluator* evaluator) noexcept;
     void resize_transposition_table(std::size_t megabytes);
     void clear_transposition_table();
+    // Quiet-move history persists across searches (halved at the start of
+    // each one when kHistoryAging is on); clear_history resets the main and
+    // helper tables (ucinewgame). Call only while no search is running.
+    void clear_history() noexcept;
+    const ButterflyHistory& history() const noexcept;
     std::size_t transposition_table_capacity() const noexcept;
     const SearchResult& result() const noexcept;
     // Search threads used by SearchController (1 = the main thread only).
@@ -77,6 +83,12 @@ private:
     chess::Position position_;
     SearchResult result_;
     TranspositionTable transposition_table_;
+    // Main-thread quiet-move history (helpers own theirs).
+    std::unique_ptr<ButterflyHistory> history_;
+    void age_history() noexcept;
+    // An evaluator-contract change resets everything a search carries over:
+    // the TT and every thread's quiet-move history.
+    void clear_search_state() noexcept;
     // TT scores are valid only for one evaluator contract: the evaluator
     // object, its generation (setter/assignment), the installed network's
     // content revision, and whether its NNUE session has failed over to
@@ -141,6 +153,10 @@ public:
     // (clamped to 1..kMaxSearchThreads). The shared TT is kept.
     void set_threads(std::size_t threads);
     std::size_t threads() const noexcept { return storage_.thread_count(); }
+    // The main thread's quiet-move history; read only while idle.
+    const ButterflyHistory& history() const noexcept {
+        return storage_.history();
+    }
     void request_stop();
     void wait();
     bool searching() const;

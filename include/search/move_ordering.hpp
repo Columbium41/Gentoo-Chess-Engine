@@ -1,7 +1,9 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <optional>
 
 #include "chess/movegen.hpp"
@@ -11,12 +13,64 @@ namespace search {
 
 using Score = eval::Score;
 
+// Compile-time A/B switches; override with -DCHESS_HISTORY_MALUS=0 etc.
+#ifndef CHESS_HISTORY_MALUS
+#define CHESS_HISTORY_MALUS 1
+#endif
+#ifndef CHESS_HISTORY_AGING
+#define CHESS_HISTORY_AGING 1
+#endif
+
 constexpr int kMaxMoveOrderingPly = 128;
+
+// Butterfly (quiet-move) history, indexed [side to move][from][to].
+//
+// Updates use the bounded "gravity" rule
+//     h += bonus - h * |bonus| / kHistoryMax
+// with |bonus| <= kHistoryMax. For h in [-kHistoryMax, kHistoryMax] the
+// exact result is h * (1 - |bonus| / kHistoryMax) + bonus, a convex
+// combination of h and sign(bonus) * kHistoryMax, so it stays in range; the
+// truncating division can only move the result toward zero by less than one,
+// which keeps the integer result in range as well. Entries therefore always
+// fit in int16_t, and the product h * |bonus| (at most 2^28) fits in int.
+inline constexpr int kHistoryMax = 16384;
+inline constexpr int kHistoryMaxBonus = 1200;
+// Penalize quiet moves searched before a quiet beta cutoff at the same node.
+// (A malus was rejected on October 10 with the old unbounded table.)
+inline constexpr bool kHistoryMalus = CHESS_HISTORY_MALUS;
+// Halve every entry at the start of each search instead of clearing it.
+inline constexpr bool kHistoryAging = CHESS_HISTORY_AGING;
+
+static_assert(kHistoryMaxBonus <= kHistoryMax);
+static_assert(kHistoryMax <= std::numeric_limits<std::int16_t>::max());
+static_assert(static_cast<long long>(kHistoryMax) * kHistoryMax <=
+              std::numeric_limits<int>::max());
+
+constexpr int history_bonus(int depth) {
+    return std::min(16 * depth * depth + 32 * depth, kHistoryMaxBonus);
+}
+
+// One gravity update; |bonus| must not exceed kHistoryMax.
+constexpr void apply_history_bonus(std::int16_t& entry, int bonus) {
+    const int value = entry;
+    const int magnitude = bonus < 0 ? -bonus : bonus;
+    entry = static_cast<std::int16_t>(value + bonus -
+                                      value * magnitude / kHistoryMax);
+}
+
+struct ButterflyHistory {
+    std::array<std::array<std::array<std::int16_t, 64>, 64>, 2> table{};
+
+    void clear() noexcept;
+    // Halves every entry (rounding toward zero).
+    void age() noexcept;
+};
 
 struct MoveOrderingState {
     std::optional<chess::Move> hash_move;
     std::array<std::array<chess::Move, 2>, kMaxMoveOrderingPly> killers{};
-    std::array<std::array<std::array<Score, 64>, 64>, 2> history{};
+    // Quiet-move history; null orders quiet moves without history.
+    ButterflyHistory* history = nullptr;
 };
 
 void order_moves(const chess::Position& position, chess::MoveList& moves,
@@ -40,8 +94,13 @@ void pick_next_move(const chess::Position& position, chess::MoveList& moves,
 // ordering keeps the one-recapture estimate.
 Score see(const chess::Position& position, const chess::Move& move);
 
+// A quiet beta cutoff by `move`: updates the killers, gives `move` a history
+// bonus and, when kHistoryMalus is on, gives each of `searched_quiets` (quiet
+// moves searched before it at this node) the matching malus.
 void record_quiet_cutoff(const chess::Position& position,
                          const chess::Move& move, int depth, int ply,
-                         MoveOrderingState& state);
+                         MoveOrderingState& state,
+                         const chess::Move* searched_quiets = nullptr,
+                         int searched_quiet_count = 0);
 
 }  // namespace search

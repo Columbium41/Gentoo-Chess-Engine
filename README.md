@@ -816,3 +816,20 @@ C-256 at startup. Existing build directories keep their cached value.
     forfeits or fallbacks.
 - The user made `networks/packed-20261018/E-256.nnue` the default. The
   fresh Release build `build-default-oct19/` passes CTest 29/29.
+
+**Bounded history (October 20).**
+- **Change:** butterfly history is `int16_t` with the gravity update
+  `h += bonus - h·|bonus|/16384`, bonus `min(16d²+32d, 1200)`. Quiet moves
+  searched before a quiet cutoff get the matching malus.
+- **Persistence:** history is kept across `go` and halved at the start of
+  each search; `ucinewgame` or an evaluator-contract change clears it. Each
+  Lazy SMP thread owns its table.
+- **Switches:** `CHESS_HISTORY_MALUS` and `CHESS_HISTORY_AGING` (default 1).
+- **Result:** with E-256 on both sides, 275/851/200 (0.528, about +18 Elo)
+  against `build-default-oct19` at 8+0.08, SPRT [0, 5] H1 after 1326 games.
+  No crashes, illegal moves, forfeits or fallbacks.
+- **Tests:** new bound, persistence and `ucinewgame` tests; the search golden
+  file was regenerated (best move unchanged in all 8 rows). Release build
+  `build-default-oct20/` passes CTest 29/29.
+- History-based ideas rejected on October 12–13 (continuation and capture
+  history, singular extensions) can now be retried with SPRT.

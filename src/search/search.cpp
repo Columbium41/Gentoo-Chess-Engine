@@ -61,6 +61,9 @@ struct ThreadSetup {
     std::atomic<std::uint64_t>* shared_nodes = nullptr;
     // 0 is the main thread; helpers (1..) skip some depths.
     std::size_t helper_index = 0;
+    // This thread's quiet-move history, owned by SearchStorage and kept
+    // across searches; null gives the search a fresh private table.
+    ButterflyHistory* history = nullptr;
 };
 
 // Depth-skipping pattern for helper threads (the classic Lazy SMP tables):
@@ -114,6 +117,7 @@ struct SearchContext {
                   const ThreadSetup& setup = {})
         : limits(search_limits), transposition_table(table),
           evaluator(selected_evaluator), shared_nodes(setup.shared_nodes) {
+        move_ordering.history = setup.history;
         if (evaluator != nullptr && evaluator->nnue_failed()) {
             nnue_failure_seen = true;
         } else if (search_accumulator != nullptr && evaluator != nullptr &&
@@ -459,6 +463,9 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
     chess::Move best_move{};
     bool found_move = false;
     ExchangeCache exchange_cache;
+    // Quiet moves searched so far at this node (history malus on a cutoff).
+    std::array<chess::Move, 64> searched_quiets;
+    int searched_quiet_count = 0;
     for (std::uint16_t index = 0; index < moves.size; ++index) {
         context.move_ordering.hash_move = hash_move;
         pick_next_move(position, moves, context.move_ordering, ply, index,
@@ -535,9 +542,16 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
         if (alpha >= beta) {
             if (quiet) {
                 record_quiet_cutoff(position, move, depth, ply,
-                                    context.move_ordering);
+                                    context.move_ordering,
+                                    searched_quiets.data(),
+                                    searched_quiet_count);
             }
             break;
+        }
+        if (quiet && searched_quiet_count <
+                         static_cast<int>(searched_quiets.size())) {
+            searched_quiets[static_cast<std::size_t>(searched_quiet_count++)] =
+                move;
         }
     }
     if (found_move && context.transposition_table != nullptr &&
@@ -867,6 +881,15 @@ void run_search(chess::Position& position, const SearchLimits& limits,
     result.max_ply = 0;
     result.principal_variation.clear();
     const auto search_start = std::chrono::steady_clock::now();
+    if (setup.history == nullptr) {
+        // Stateless search: a fresh table that lives for this search only.
+        ButterflyHistory private_history{};
+        auto private_setup = setup;
+        private_setup.history = &private_history;
+        run_search(position, limits, result, transposition_table, evaluator,
+                   accumulator, private_setup, slot);
+        return;
+    }
     if (slot != nullptr) {
         auto& context = slot->emplace(limits, transposition_table, evaluator,
                                       accumulator, setup);
@@ -1106,6 +1129,8 @@ struct SearchStorage::HelperThread {
     std::uint64_t accumulator_revision = 0;
     // PV tables, state stacks and move ordering; rebuilt in place per search.
     std::optional<SearchContext> context;
+    // Quiet-move history; persists across searches like the main thread's.
+    ButterflyHistory history{};
 
     HelperThread() {
         position.reserve_history(static_cast<std::size_t>(kMaxPly));
@@ -1113,7 +1138,8 @@ struct SearchStorage::HelperThread {
     }
 };
 
-SearchStorage::SearchStorage() {
+SearchStorage::SearchStorage()
+    : history_(std::make_unique<ButterflyHistory>()) {
     position_.reserve_history(static_cast<std::size_t>(kMaxPly));
     result_.principal_variation.reserve(static_cast<std::size_t>(kMaxPly));
     transposition_table_.resize_megabytes(16);
@@ -1139,7 +1165,7 @@ SearchStorage::EvaluatorState SearchStorage::evaluator_state(
 void SearchStorage::set_evaluator(const eval::Evaluator* evaluator) noexcept {
     const auto state = evaluator_state(evaluator);
     if (evaluator_ != evaluator || evaluator_state_ != state) {
-        transposition_table_.clear();
+        clear_search_state();
     }
     evaluator_ = evaluator;
     evaluator_state_ = state;
@@ -1184,6 +1210,31 @@ void SearchStorage::clear_transposition_table() {
     transposition_table_.clear();
 }
 
+void SearchStorage::clear_history() noexcept {
+    history_->clear();
+    for (auto& helper : helpers_) {
+        helper->history.clear();
+    }
+}
+
+void SearchStorage::age_history() noexcept {
+    if constexpr (kHistoryAging) {
+        history_->age();
+        for (auto& helper : helpers_) {
+            helper->history.age();
+        }
+    }
+}
+
+void SearchStorage::clear_search_state() noexcept {
+    transposition_table_.clear();
+    clear_history();
+}
+
+const ButterflyHistory& SearchStorage::history() const noexcept {
+    return *history_;
+}
+
 std::size_t SearchStorage::transposition_table_capacity() const noexcept {
     return transposition_table_.capacity();
 }
@@ -1197,11 +1248,12 @@ void SearchStorage::prepare_parallel_search() {
     // thread starts: the table is shared and may only change while idle.
     const auto state = evaluator_state(evaluator_);
     if (evaluator_state_ != state) {
-        transposition_table_.clear();
+        clear_search_state();
         evaluator_state_ = state;
     }
     transposition_table_.new_search();
     prepare_accumulator();
+    age_history();
     shared_nodes_.store(0U, std::memory_order_relaxed);
     for (auto& helper : helpers_) {
         helper->position.reserve_history(position_.history().size() +
@@ -1214,7 +1266,7 @@ void SearchStorage::run_parallel_main(const SearchLimits& limits) {
     nnue::Accumulator* accumulator =
         nnue_rebuild_reference_ || !accumulator_ ? nullptr : &*accumulator_;
     run_search(position_, limits, result_, &transposition_table_, evaluator_,
-               accumulator, ThreadSetup{&shared_nodes_, 0U});
+               accumulator, ThreadSetup{&shared_nodes_, 0U, history_.get()});
 }
 
 void SearchStorage::run_helper(std::size_t index,
@@ -1231,7 +1283,8 @@ void SearchStorage::run_helper(std::size_t index,
             : &*helper.accumulator;
     run_search(helper.position, helper.limits, helper.result,
                &transposition_table_, evaluator_, accumulator,
-               ThreadSetup{&shared_nodes_, index + 1U}, &helper.context);
+               ThreadSetup{&shared_nodes_, index + 1U, &helper.history},
+               &helper.context);
 }
 
 void SearchStorage::finish_parallel_search() {
@@ -1242,7 +1295,7 @@ void SearchStorage::finish_parallel_search() {
     // used it); every thread is joined now.
     const auto state = evaluator_state(evaluator_);
     if (evaluator_state_ != state) {
-        transposition_table_.clear();
+        clear_search_state();
         evaluator_state_ = state;
     }
 }
@@ -1256,7 +1309,7 @@ SearchResult search(chess::Position position, const SearchLimits& limits) {
 void search(SearchStorage& storage, const SearchLimits& limits) {
     const auto state = SearchStorage::evaluator_state(storage.evaluator_);
     if (storage.evaluator_state_ != state) {
-        storage.transposition_table_.clear();
+        storage.clear_search_state();
         storage.evaluator_state_ = state;
     }
     storage.transposition_table_.new_search();
@@ -1265,12 +1318,19 @@ void search(SearchStorage& storage, const SearchLimits& limits) {
         storage.nnue_rebuild_reference_ || !storage.accumulator_
             ? nullptr
             : &*storage.accumulator_;
+    storage.age_history();
     run_search(storage.position_, limits, storage.result_,
                &storage.transposition_table_, storage.evaluator_,
-               accumulator);
+               accumulator, ThreadSetup{nullptr, 0U, storage.history_.get()});
     // A session that failed during this search is recorded so the next
     // search does not clear again; its NNUE-era entries were already dropped.
-    storage.evaluator_state_ = SearchStorage::evaluator_state(storage.evaluator_);
+    // History learned under the failed contract is dropped too, so the next
+    // search matches a fresh one (as in finish_parallel_search).
+    const auto after = SearchStorage::evaluator_state(storage.evaluator_);
+    if (after != storage.evaluator_state_) {
+        storage.clear_history();
+    }
+    storage.evaluator_state_ = after;
 }
 
 SearchController::SearchController(
@@ -1354,6 +1414,7 @@ void SearchController::new_game() {
     request_stop();
     wait();
     storage_.clear_transposition_table();
+    storage_.clear_history();
 }
 
 void SearchController::set_threads(std::size_t threads) {

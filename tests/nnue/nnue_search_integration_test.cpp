@@ -869,6 +869,12 @@ void assert_runtime_fallback_is_reported_and_sticky() {
         reference.set_evaluator(&classical);
         search::search(reference, limits);
         reused.set_position(root);
+        // Quiet-move history persists across searches by design; this check
+        // is about the TT/evaluator contract, so compare equal ordering
+        // state. (The failure itself already cleared it for the first call.)
+        if (!compare_nodes) {
+            reused.clear_history();
+        }
         search::search(reused, limits);
         assert(reused.result().score == reference.result().score);
         assert(same_move(reused.result().best_move,
