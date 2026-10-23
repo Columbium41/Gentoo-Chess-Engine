@@ -100,6 +100,8 @@ private:
     NetworkParameters parameters_;
     // Immutable integer form shared by copies; null for float networks.
     std::shared_ptr<const IntegerNetwork> integer_;
+    // linear2 transposed for the second dense layer (see dense_columns).
+    std::vector<float> linear2_columns_;
     std::shared_ptr<const NetworkIdentity> identity_;
     std::uint64_t revision_ = 0;
 };

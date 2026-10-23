@@ -833,3 +833,41 @@ C-256 at startup. Existing build directories keep their cached value.
   `build-default-oct20/` passes CTest 29/29.
 - History-based ideas rejected on October 12–13 (continuation and capture
   history, singular extensions) can now be retried with SPRT.
+
+**Bitboard move generation (October 22).**
+- **Change:** knight, king and pawn attacks come from precomputed tables,
+  sliders from plain-multiply magic bitboards (no PEXT; magics found at
+  startup with fixed seeds, about 25 ms). Legal moves come from a checkers
+  bitboard, check mask and pin lines instead of make/unmake; en passant and
+  positions without exactly one king per side still use make/unmake. Hot
+  `Position` accessors are inline.
+- **Order:** generated move lists keep the old order, so search output is
+  identical (search golden unchanged). New `chess_attack_table` test compares
+  the tables and generator with the old ray walk on about 7,600 positions.
+- **Speed:** identical nodes at about 1.37x NPS (530k → 730k on one M1 core).
+- **Result:** with E-256 on both sides, 147/274/71 (0.577, about +54 Elo)
+  against `build-default-oct20` at 8+0.08, SPRT [0, 5] H1 after 492 games.
+  No crashes, illegal moves, forfeits or fallbacks.
+- `CHESS_STAGED_MOVEGEN` (default 0, staged TT/captures/quiets) is unfinished:
+  it lacks the history malus and the other search switches.
+
+**NNUE inference speed (October 23).**
+- **Change:** accumulator stack slots store only king squares (no per-ply
+  feature-list copy); a per-perspective, per-king-square refresh cache for
+  integer HalfKP networks; the first layer builds its active list from bit
+  masks and, when each half's weight L1 norm × input limit is below 2^32,
+  sums in exact wrapping uint32 lanes; float hidden layers vectorize across
+  rows with unchanged per-row arithmetic.
+- **Result:** every evaluation is bit-identical to before (79,002 values per
+  network for E-256, C-256, D-512, B-512 and `selected`), parity passes with
+  the same figures, and fixed-depth search is about 1.28x faster; with the
+  move generator about 1.75x `build-default-oct20` (405k → 708k NPS under
+  load). Rejected: an int16 accumulator (overflow not provable for E-256),
+  lazy updates (about 1%), integer hidden layers (would change results).
+
+**Concurrent match games (October 22).** `training.match --concurrency N`
+and `training.strength_gate --concurrency N` play N games at once. Game i
+keeps the opening, colours and seed it has at N=1, results join in index
+order, and the SPRT is checked on that ordered prefix, so it stops on the
+same game count as a sequential run. Keep N within the performance cores
+(3 on the M1 while other work runs). See `training/README.md`.

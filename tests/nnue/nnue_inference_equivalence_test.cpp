@@ -14,6 +14,7 @@
 #include "chess/movegen.hpp"
 #include "chess/position.hpp"
 #include "nnue/accumulator.hpp"
+#include "nnue/integer_network.hpp"
 #include "nnue/nnue.hpp"
 
 namespace {
@@ -88,6 +89,37 @@ nnue::NetworkParameters random_quantized_parameters(
     return parameters;
 }
 
+// Integer network whose first-layer half sums exceed INT32_MAX but stay in
+// an interval narrower than 2^32, so the modular_halves path must wrap and
+// recover them. Every accumulator channel stays at least 12000 - 30 * 200
+// = 6000, so each half sum has magnitude above 256 * 1550 * 6000 > 2^31.
+// Even rows sum positive and odd rows negative; the biases bring each
+// hidden value back near the unclamped range.
+nnue::NetworkParameters wrapping_parameters() {
+    auto parameters = random_quantized_parameters(256, nnue::kHiddenSize,
+                                                  200, 1, 37);
+    constexpr float kScale = 1.0e-4F;
+    std::mt19937 rng(41);
+    std::uniform_int_distribution<int> bias(12000, 32767);
+    std::uniform_int_distribution<int> noise(-50, 50);
+    for (auto* values : {&parameters.white_bias, &parameters.black_bias}) {
+        for (auto& value : *values) {
+            value = static_cast<float>(bias(rng)) * kScale;
+        }
+    }
+    const auto inputs = 2U * parameters.accumulator_size;
+    for (std::size_t row = 0; row < parameters.hidden_size; ++row) {
+        const int sign = row % 2U == 0U ? 1 : -1;
+        for (std::size_t column = 0; column < inputs; ++column) {
+            parameters.linear1[row * inputs + column] =
+                static_cast<float>(sign * (1600 + noise(rng))) * kScale;
+        }
+        // About two halves of 256 inputs near the 1.0 clamp times 0.16.
+        parameters.linear1_bias[row] = static_cast<float>(-sign) * 81.0F;
+    }
+    return parameters;
+}
+
 // The same parameters without quantization scales: the float path.
 nnue::NnueNetwork float_twin(const nnue::NnueNetwork& network) {
     auto parameters = network.parameters();
@@ -111,6 +143,45 @@ std::vector<double> snapshot(const nnue::Accumulator& accumulator) {
     }
     assert(!values.empty());
     return values;
+}
+
+// King-move refresh cache: one accumulator reused across many random games
+// (as a search reuses its accumulator), so cache entries are refreshed from
+// unrelated earlier positions. Every update must equal a full rebuild.
+// Returns the number of king moves checked.
+std::size_t refresh_cache_is_exact(const nnue::NnueNetwork& network) {
+    std::mt19937 rng(43);
+    nnue::Accumulator accumulator(network);
+    std::size_t king_moves = 0;
+    for (int game = 0; game < 30; ++game) {
+        auto position = chess::Position::startpos();
+        accumulator.rebuild(position);
+        std::vector<std::pair<chess::Move, chess::StateInfo>> line;
+        for (int ply = 0; ply < 100; ++ply) {
+            const auto moves = chess::generate_legal_moves(position);
+            if (moves.size == 0) {
+                break;
+            }
+            const auto move = moves.moves[rng() % moves.size];
+            chess::StateInfo state;
+            chess::make_move(position, move, state);
+            accumulator.update(position, move, state);
+            line.emplace_back(move, state);
+            if (chess::piece_type(state.moving_piece) ==
+                chess::PieceType::King) {
+                ++king_moves;
+            }
+            assert(accumulator.equals_rebuild(position));
+        }
+        while (!line.empty()) {
+            const auto [move, state] = line.back();
+            line.pop_back();
+            chess::unmake_move(position, move, state);
+            accumulator.restore(position, move, state);
+        }
+        assert(accumulator.equals_rebuild(position));
+    }
+    return king_moves;
 }
 
 // Exact restore: walk random legal games, update on the way down, restore on
@@ -322,12 +393,18 @@ int main() {
 
     // Integer inference (v1-quantized weights) at both widths: exact restore,
     // fast == reference, and agreement with the float path.
+    // The 256 network takes the modular first layer, the 512 one (wider
+    // halves) the chunked one.
     for (const std::size_t size : {std::size_t{256}, std::size_t{512}}) {
-        const auto quantized = nnue::NnueNetwork::from_parameters(
-            random_quantized_parameters(size, nnue::kHiddenSize, 600, 3000,
-                                        23));
+        auto parameters = random_quantized_parameters(size, nnue::kHiddenSize,
+                                                      600, 3000, 23);
+        assert(nnue::IntegerNetwork::build(parameters)->modular_halves ==
+               (size == 256U));
+        const auto quantized =
+            nnue::NnueNetwork::from_parameters(std::move(parameters));
         assert(quantized.uses_integer_inference());
         assert(restore_is_exact(quantized));
+        assert(refresh_cache_is_exact(quantized) > 100U);
         assert_restore_without_snapshot_falls_back(quantized);
         print_stats(size == 256U ? "integer_network_256" : "integer_network_512",
                     assert_fast_matches_reference(quantized, 1000));
@@ -337,11 +414,22 @@ int main() {
     }
     {
         // Full-range linear1 weights force several int32 partial-sum chunks.
-        const auto full_range = nnue::NnueNetwork::from_parameters(
-            random_quantized_parameters(512, 16, 600, 32767, 29));
+        auto parameters = random_quantized_parameters(512, 16, 600, 32767, 29);
+        assert(!nnue::IntegerNetwork::build(parameters)->modular_halves);
+        const auto full_range =
+            nnue::NnueNetwork::from_parameters(std::move(parameters));
         assert(full_range.uses_integer_inference());
         print_stats("integer_network_full_range",
                     assert_fast_matches_reference(full_range, 500));
+    }
+    {
+        // Half sums past INT32_MAX recovered from their value mod 2^32.
+        auto parameters = wrapping_parameters();
+        assert(nnue::IntegerNetwork::build(parameters)->modular_halves);
+        const auto wrapping =
+            nnue::NnueNetwork::from_parameters(std::move(parameters));
+        print_stats("integer_network_wrapping",
+                    assert_fast_matches_reference(wrapping, 500));
     }
     {
         // A value off the int16 grid keeps the float path.

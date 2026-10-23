@@ -29,6 +29,13 @@ namespace nnue {
 // rounded once to float; the remaining layers (32x32 and the output) stay
 // float. Zero inputs (about half after the clamp) are skipped.
 //
+// Fast first-layer form (`modular_halves`): when, for every hidden row and
+// each half of the input (side to move, other side), the row's weight L1
+// norm times input_limit is below 2^32, that half's sum lies in a known
+// interval [half_low, half_low + width] with width < 2^32. Its value mod 2^32
+// (uint32 lanes, wrapping) then determines it exactly, so the sum needs no
+// chunking or int64 lanes. Networks failing the check use the chunked path.
+//
 // Not bit-identical to the float path: that path rounds every float add of
 // the accumulator (so even its incremental and refreshed values differ by
 // float rounding), while these sums are exact. Over the shipped networks the
@@ -49,6 +56,10 @@ struct IntegerNetwork {
     std::array<std::vector<std::int16_t>, 2> transformer;
     // linear1 transposed to [input][kColumn], zero-padded past hidden_size.
     std::vector<std::int16_t> linear1_columns;
+    // See "Fast first-layer form" above; half_low[half][row] is
+    // -input_limit times the sum of the row's negative weights in that half.
+    bool modular_halves = false;
+    std::array<std::array<std::int64_t, kColumn>, 2> half_low{};
 
     // Returns null unless every transformer value is exactly
     // float(int16) * transformer_scale, every linear1 value is exactly

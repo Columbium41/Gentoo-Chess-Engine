@@ -1,6 +1,7 @@
 #include "nnue/accumulator.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cassert>
 #include <cmath>
 #include <cstddef>
@@ -115,6 +116,19 @@ void copy_sub_add_sub(T* out, const T* in, const R* sub, const R* add,
     for (std::size_t channel = 0; channel < size; ++channel) {
         out[channel] = in[channel] - sub[channel] + add[channel] - sub2[channel];
     }
+}
+
+// feature_index without argument checks, for callers whose king square,
+// relative color, piece type (pawn..queen) and square are valid by
+// construction.
+FeatureIndex halfkp_index(chess::Square oriented_king, int relative_color,
+                          chess::PieceType piece_type,
+                          chess::Square oriented_square) noexcept {
+    return static_cast<FeatureIndex>(
+        static_cast<std::size_t>(oriented_king) * (2U * 5U * 64U) +
+        static_cast<std::size_t>(relative_color) * (5U * 64U) +
+        (static_cast<std::size_t>(piece_type) - 1U) * 64U +
+        static_cast<std::size_t>(oriented_square));
 }
 
 // Most feature deltas of one move for one perspective: a promotion capture
@@ -258,7 +272,10 @@ void Accumulator::compute_perspective(std::size_t perspective,
 
 void Accumulator::rebuild_perspective(std::size_t perspective,
                                       const FeatureList& features) {
-    current_features()[perspective] = features;
+    current_kings()[perspective] = features.king_square;
+    if (depth_ == 0U) {
+        root_features_[perspective] = features;
+    }
     if (integer_ != nullptr) {
         compute_perspective(perspective, features,
                             current_values<std::int32_t>(perspective));
@@ -313,17 +330,97 @@ bool Accumulator::same_features(const FeatureList& lhs,
 }
 
 void Accumulator::reserve_snapshots(std::size_t count) {
-    stack_features_.reserve(count);
+    stack_kings_.reserve(count);
     if (integer_ != nullptr) {
         stack_integers_.reserve(count * 2U * accumulator_size_);
     } else {
         stack_values_.reserve(count * 2U * accumulator_size_);
     }
+    allocate_refresh_cache();
+}
+
+void Accumulator::allocate_refresh_cache() {
+    if (integer_ == nullptr || network_ == nullptr ||
+        network_->parameters().feature_count != kFeatureCount ||
+        !refresh_pieces_.empty()) {
+        return;
+    }
+    const auto size = accumulator_size_;
+    refresh_values_.resize(kRefreshSlots * size);
+    refresh_pieces_.assign(kRefreshSlots, RefreshPieces{});
+    for (std::size_t slot = 0; slot < kRefreshSlots; ++slot) {
+        std::copy_n(integer_->bias[slot / 64U].data(), size,
+                    refresh_values_.data() + slot * size);
+    }
+}
+
+// Refreshes `perspective` for its king square in `position`: from the
+// refresh cache when allocated (the result equals compute_perspective, as
+// both are exact integer sums of the same rows), else by a full rebuild.
+void Accumulator::refresh_perspective(std::size_t perspective,
+                                      const chess::Position& position) {
+    if (refresh_pieces_.empty()) {
+        rebuild_perspective(perspective,
+                            collect_features(position,
+                                             perspective == 0U
+                                                 ? chess::Color::White
+                                                 : chess::Color::Black));
+        return;
+    }
+    const auto color =
+        perspective == 0U ? chess::Color::White : chess::Color::Black;
+    const auto king_board = position.pieces(color, chess::PieceType::King);
+    if (king_board == 0U) {
+        throw std::invalid_argument(
+            "NNUE position has no king for a perspective");
+    }
+    const auto king = static_cast<chess::Square>(std::countr_zero(king_board));
+    current_kings()[perspective] = king;
+    const auto oriented_king = color == chess::Color::White ? king
+                                                            : mirror_rank(king);
+    const auto size = accumulator_size_;
+    const auto slot = perspective * 64U + king;
+    std::int32_t* cached = refresh_values_.data() + slot * size;
+    auto& pieces = refresh_pieces_[slot];
+    const std::int16_t* transformer = integer_->transformer[perspective].data();
+    const auto row = [&](chess::Bitboard square_bit, int relative_color,
+                         chess::PieceType type) {
+        auto square =
+            static_cast<chess::Square>(std::countr_zero(square_bit));
+        if (color == chess::Color::Black) {
+            square = mirror_rank(square);
+        }
+        return transformer +
+               static_cast<std::size_t>(halfkp_index(
+                   oriented_king, relative_color, type, square)) *
+                   size;
+    };
+    std::size_t board = 0;
+    for (const auto piece_color : {chess::Color::White, chess::Color::Black}) {
+        const int relative_color = piece_color == color ? 0 : 1;
+        for (auto type = chess::PieceType::Pawn;
+             type <= chess::PieceType::Queen;
+             type = static_cast<chess::PieceType>(
+                 static_cast<int>(type) + 1),
+                  ++board) {
+            const auto now = position.pieces(piece_color, type);
+            for (auto removed = pieces[board] & ~now; removed != 0U;
+                 removed &= removed - 1U) {
+                sub_row(cached, row(removed, relative_color, type), size);
+            }
+            for (auto added = now & ~pieces[board]; added != 0U;
+                 added &= added - 1U) {
+                add_row(cached, row(added, relative_color, type), size);
+            }
+            pieces[board] = now;
+        }
+    }
+    std::copy_n(cached, size, current_values<std::int32_t>(perspective));
 }
 
 void Accumulator::rebuild(const chess::Position& position) {
     require_live_network();
-    if (stack_features_.capacity() == 0U) {
+    if (stack_kings_.capacity() == 0U) {
         reserve_snapshots(kDefaultSnapshotCapacity);
     }
     rebuild_unreserved(position);
@@ -342,6 +439,15 @@ void Accumulator::update(const chess::Position& before, chess::Move move,
                          const chess::Position& after) {
     require_live_network();
     (void)move;
+    if (depth_ > 0U) {
+        // Stack slots keep no feature lists to diff against: rebuild.
+        for (const auto perspective :
+             {chess::Color::White, chess::Color::Black}) {
+            rebuild_perspective(perspective_index(perspective),
+                                collect_features(after, perspective));
+        }
+        return;
+    }
     for (const auto perspective : {chess::Color::White, chess::Color::Black}) {
         const auto index = perspective_index(perspective);
         const auto before_features = collect_features(before, perspective);
@@ -349,7 +455,7 @@ void Accumulator::update(const chess::Position& before, chess::Move move,
 
         // An uninitialized or stale accumulator is made usable before the
         // sparse delta is applied. Normal search callers keep it synchronized.
-        if (!same_features(current_features()[index], before_features)) {
+        if (!same_features(root_features_[index], before_features)) {
             rebuild_perspective(index, before_features);
         }
 
@@ -374,7 +480,7 @@ void Accumulator::update(const chess::Position& before, chess::Move move,
                 add_transformer_row(index, feature, 1.0F);
             }
         }
-        current_features()[index] = after_features;
+        root_features_[index] = after_features;
     }
 }
 
@@ -382,19 +488,19 @@ void Accumulator::update(const chess::Position& after, chess::Move move,
                          const chess::StateInfo& state) {
     require_live_network();
     const auto width = 2U * accumulator_size_;
-    if (depth_ == stack_features_.size()) {
+    if (depth_ == stack_kings_.size()) {
         // First visit to this depth; allocates only beyond the reserved
         // capacity, which search never exceeds.
-        stack_features_.emplace_back();
+        stack_kings_.emplace_back();
         if (integer_ != nullptr) {
             stack_integers_.resize(stack_integers_.size() + width);
         } else {
             stack_values_.resize(stack_values_.size() + width);
         }
     }
-    // The child slot starts from the parent's feature lists; its values are
+    // The child slot starts from the parent's king squares; its values are
     // written from the parent's values plus the delta in apply_move.
-    stack_features_[depth_] = current_features();
+    stack_kings_[depth_] = current_kings();
     ++depth_;
     apply_move(after, move, state, false, true);
 }
@@ -481,14 +587,20 @@ void Accumulator::apply_move(const chess::Position& position,
         const auto index = perspective_index(perspective);
         if (moving_type == chess::PieceType::King &&
             moving_color == perspective) {
-            rebuild_perspective(index, collect_features(position, perspective));
+            // The root keeps sorted feature lists, so it rebuilds them.
+            if (depth_ == 0U) {
+                rebuild_perspective(index,
+                                    collect_features(position, perspective));
+            } else {
+                refresh_perspective(index, position);
+            }
             continue;
         }
 
-        auto& features = current_features()[index];
+        const auto king = current_kings()[index];
         const auto oriented_king = perspective == chess::Color::White
-                                       ? features.king_square
-                                       : mirror_rank(features.king_square);
+                                       ? king
+                                       : mirror_rank(king);
         const auto feature_for = [&](chess::Piece piece, chess::Square square) {
             const auto oriented_square = perspective == chess::Color::White
                                              ? square
@@ -496,22 +608,28 @@ void Accumulator::apply_move(const chess::Position& position,
             const auto relative_color = chess::piece_color(piece) == perspective
                                             ? 0
                                             : 1;
-            return feature_index(oriented_king, relative_color,
-                                 chess::piece_type(piece), oriented_square);
+            return halfkp_index(oriented_king, relative_color,
+                                chess::piece_type(piece), oriented_square);
         };
 
-        // Feature-list edits happen here in move order; the value rows are
-        // applied afterwards in the same order.
-        std::array<FeatureIndex, kMaxDelta> indices{};
-        std::array<bool, kMaxDelta> adds{};
+        // Root feature-list edits (snapshot-less restore only) happen here in
+        // move order; the value rows are applied afterwards in the same
+        // order.
+        FeatureList* features = depth_ == 0U ? &root_features_[index] : nullptr;
+        std::array<FeatureIndex, kMaxDelta> indices;
+        std::array<bool, kMaxDelta> adds;
         std::size_t count = 0;
         const auto add = [&](FeatureIndex feature) {
-            insert_feature(features, feature);
+            if (features != nullptr) {
+                insert_feature(*features, feature);
+            }
             indices[count] = feature;
             adds[count++] = true;
         };
         const auto remove = [&](FeatureIndex feature) {
-            erase_feature(features, feature);
+            if (features != nullptr) {
+                erase_feature(*features, feature);
+            }
             indices[count] = feature;
             adds[count++] = false;
         };
@@ -573,7 +691,9 @@ bool Accumulator::equals_rebuild(const chess::Position& position) const {
     for (const auto perspective : {chess::Color::White, chess::Color::Black}) {
         const auto index = perspective_index(perspective);
         const auto rebuilt_features = collect_features(position, perspective);
-        if (!same_features(current_features()[index], rebuilt_features)) {
+        if (current_kings()[index] != rebuilt_features.king_square ||
+            (depth_ == 0U &&
+             !same_features(root_features_[index], rebuilt_features))) {
             return false;
         }
         const auto size = network_->parameters().accumulator_size;
@@ -615,12 +735,6 @@ std::span<const std::int32_t> Accumulator::integer_values(
     return std::span<const std::int32_t>(
         current_values<std::int32_t>(perspective_index(color)),
         accumulator_size_);
-}
-
-std::span<const FeatureIndex> Accumulator::features(
-    chess::Color color) const noexcept {
-    const auto& list = current_features()[perspective_index(color)];
-    return std::span<const FeatureIndex>(list.indices.data(), list.size);
 }
 
 }  // namespace nnue

@@ -47,8 +47,9 @@ public:
                  const chess::StateInfo& state);
     bool equals_rebuild(const chess::Position& position) const;
     // Preallocates the parent-snapshot stack used by the StateInfo
-    // update/restore pair, so later updates never allocate while the
-    // update depth stays within `count`.
+    // update/restore pair (and, for integer networks, the king-move refresh
+    // cache), so later updates never allocate while the update depth stays
+    // within `count`.
     void reserve_snapshots(std::size_t count);
     bool is_compatible(const NnueNetwork& network) const noexcept;
 
@@ -61,7 +62,6 @@ public:
     // only; empty otherwise).
     std::span<const std::int32_t> integer_values(
         chess::Color color) const noexcept;
-    std::span<const FeatureIndex> features(chess::Color color) const noexcept;
 
 private:
     friend class NnueNetwork;
@@ -74,29 +74,49 @@ private:
     // network.
     std::size_t accumulator_size_ = kDefaultAccumulatorSize;
     using Features = std::array<FeatureList, 2>;
+    // Each perspective's own king square.
+    using Kings = std::array<chess::Square, 2>;
     // Snapshot stack: the root holds the rebuilt state and stack slot
     // [0, depth_) the states after each StateInfo update. A slot stores both
-    // perspectives' feature lists plus 2 * accumulator_size_ contiguous values
+    // perspectives' king squares plus 2 * accumulator_size_ contiguous values
     // (white then black), so its size follows the loaded network: a 256
     // network keeps 2 KiB of values per snapshot, a 512 network uses 4 KiB.
     // Values are float for float networks and int32 for integer networks;
     // only the matching arrays are used. update writes the child slot as
     // parent + delta in one pass; restore just pops, so it is bit-exact and
     // incremental float drift never crosses sibling subtrees.
+    //
+    // Sorted feature lists are kept for the root only (root_features_): the
+    // Position-pair update and the snapshot-less restore edit them, and
+    // equals_rebuild compares them. Stack slots need only the king squares
+    // to form a move's feature delta, so updates copy no feature lists.
     Features root_features_{};
+    Kings root_kings_{};
     std::array<float, 2U * kMaxAccumulatorSize> root_values_{};
     std::array<std::int32_t, 2U * kMaxAccumulatorSize>
         root_integers_{};
-    std::vector<Features> stack_features_;
+    std::vector<Kings> stack_kings_;
     std::vector<float> stack_values_;
     std::vector<std::int32_t> stack_integers_;
     std::size_t depth_ = 0;
 
-    Features& current_features() noexcept {
-        return depth_ == 0U ? root_features_ : stack_features_[depth_ - 1U];
+    // King-move refresh cache, integer networks with the full HalfKP
+    // feature set only (exact sums, so a cached refresh equals a rebuild):
+    // per perspective and own king square, the integer values of the last
+    // refresh there and the 10 non-king piece bitboards they were built
+    // from (color-major, pawn..queen). A refresh adds and removes only the
+    // pieces that differ from the entry, instead of summing about 30 rows.
+    // Entries start as the bias with no pieces. Empty when unused.
+    static constexpr std::size_t kRefreshSlots = 2U * 64U;
+    using RefreshPieces = std::array<chess::Bitboard, 10>;
+    std::vector<std::int32_t> refresh_values_;
+    std::vector<RefreshPieces> refresh_pieces_;
+
+    Kings& current_kings() noexcept {
+        return depth_ == 0U ? root_kings_ : stack_kings_[depth_ - 1U];
     }
-    const Features& current_features() const noexcept {
-        return depth_ == 0U ? root_features_ : stack_features_[depth_ - 1U];
+    const Kings& current_kings() const noexcept {
+        return depth_ == 0U ? root_kings_ : stack_kings_[depth_ - 1U];
     }
     // Both perspectives' values at snapshot `depth` (0 is the root).
     template <class T>
@@ -129,6 +149,9 @@ private:
     void rebuild_unreserved(const chess::Position& position);
     void rebuild_perspective(std::size_t perspective,
                              const FeatureList& features);
+    void allocate_refresh_cache();
+    void refresh_perspective(std::size_t perspective,
+                             const chess::Position& position);
     template <class T>
     void compute_perspective(std::size_t perspective,
                              const FeatureList& features, T* out) const;
