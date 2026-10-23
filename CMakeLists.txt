@@ -38,8 +38,16 @@ set(CHESS_DEFAULT_NNUE_FILE
     CACHE FILEPATH "NNUE network loaded at startup (empty: classical)")
 string(REPLACE "\\" "\\\\" CHESS_DEFAULT_NNUE_LITERAL "${CHESS_DEFAULT_NNUE_FILE}")
 string(REPLACE "\"" "\\\"" CHESS_DEFAULT_NNUE_LITERAL "${CHESS_DEFAULT_NNUE_LITERAL}")
+# Compile-time A/B switch: staged move generation in negamax (TT move,
+# tactical moves, then quiet moves). 0 keeps the full-list search.
+set(CHESS_STAGED_MOVEGEN 0 CACHE STRING
+    "Staged negamax move generation (0 or 1)")
+set(CHESS_ENGINE_SWITCHES "")
+if(NOT CHESS_STAGED_MOVEGEN STREQUAL "0")
+    set(CHESS_ENGINE_SWITCHES "|staged_movegen=${CHESS_STAGED_MOVEGEN}")
+endif()
 string(SHA256 CHESS_ENGINE_BUILD_ID
-    "${CMAKE_CXX_COMPILER_ID}|${CMAKE_CXX_COMPILER_VERSION}|${CMAKE_CXX_COMPILER_TARGET}|${CMAKE_SYSTEM_NAME}|${CMAKE_OSX_ARCHITECTURES}|cxx_std_20|${CMAKE_CXX_FLAGS}|${CMAKE_CXX_FLAGS_${CHESS_ENGINE_BUILD_TYPE_UPPER}}|${CHESS_ENGINE_WARNING_FLAGS}|${CHESS_ENGINE_BUILD_TYPE}|${CHESS_ENGINE_RUNTIME_CONTENTS}|${CHESS_DEFAULT_NNUE_FILE}")
+    "${CMAKE_CXX_COMPILER_ID}|${CMAKE_CXX_COMPILER_VERSION}|${CMAKE_CXX_COMPILER_TARGET}|${CMAKE_SYSTEM_NAME}|${CMAKE_OSX_ARCHITECTURES}|cxx_std_20|${CMAKE_CXX_FLAGS}|${CMAKE_CXX_FLAGS_${CHESS_ENGINE_BUILD_TYPE_UPPER}}|${CHESS_ENGINE_WARNING_FLAGS}|${CHESS_ENGINE_BUILD_TYPE}|${CHESS_ENGINE_RUNTIME_CONTENTS}|${CHESS_DEFAULT_NNUE_FILE}${CHESS_ENGINE_SWITCHES}")
 set(CHESS_ENGINE_GENERATED_INCLUDE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 file(MAKE_DIRECTORY "${CHESS_ENGINE_GENERATED_INCLUDE}/chess")
 file(WRITE "${CHESS_ENGINE_GENERATED_INCLUDE}/chess/build_info.hpp"
@@ -49,6 +57,7 @@ add_library(chess_core STATIC
     src/book/opening_book.cpp
     src/eval/classical_evaluator.cpp
     src/eval/nnue_evaluator.cpp
+    src/chess/attacks.cpp
     src/chess/fen.cpp
     src/chess/movegen.cpp
     src/chess/position.cpp
@@ -65,6 +74,8 @@ add_library(chess_core STATIC
 target_compile_features(chess_core PUBLIC cxx_std_20)
 target_include_directories(chess_core PUBLIC include "${CHESS_ENGINE_GENERATED_INCLUDE}")
 target_link_libraries(chess_core PUBLIC Threads::Threads)
+target_compile_definitions(chess_core PRIVATE
+    CHESS_STAGED_MOVEGEN=${CHESS_STAGED_MOVEGEN})
 
 if(MSVC)
     target_compile_options(chess_core PRIVATE /W4 /permissive-)
@@ -144,6 +155,14 @@ if(BUILD_TESTING)
     target_link_libraries(chess_perft_test PRIVATE chess_core)
 
     add_test(NAME chess_perft COMMAND chess_perft_test)
+
+    add_executable(chess_attack_table_test
+        tests/chess/attack_table_test.cpp
+    )
+    target_compile_features(chess_attack_table_test PRIVATE cxx_std_20)
+    target_link_libraries(chess_attack_table_test PRIVATE chess_core)
+
+    add_test(NAME chess_attack_table COMMAND chess_attack_table_test)
 
     add_executable(chess_legality_equivalence_test
         tests/chess/legality_equivalence_test.cpp
@@ -315,6 +334,7 @@ if(BUILD_TESTING)
         opening_book_test
         chess_fen_test
         chess_perft_test
+        chess_attack_table_test
         chess_legality_equivalence_test
         chess_position_invariant_test
         chess_search_allocation_test

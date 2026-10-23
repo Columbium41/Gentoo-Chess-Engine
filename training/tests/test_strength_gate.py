@@ -447,6 +447,18 @@ class StrengthGateTest(unittest.TestCase):
             self.assertEqual(written["sprt_champion"]["result_path"],
                              str((root / "gate-sprt-champion.json").resolve()))
 
+    def test_run_gate_passes_concurrency_to_every_match_stage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            report, commands = self._run_gate_with_stubs(Path(directory), "H1", concurrency=3)
+            self.assertEqual(len(commands), 5)
+            for command in commands:
+                self.assertEqual(command[command.index("--concurrency") + 1], "3")
+            self.assertEqual(report["config"]["concurrency"], 3)
+        with tempfile.TemporaryDirectory() as directory:
+            report, commands = self._run_gate_with_stubs(Path(directory), "H1")
+            self.assertFalse(any("--concurrency" in command for command in commands))
+            self.assertNotIn("concurrency", report["config"])
+
     def test_run_gate_sprt_stage_h0_rejects(self):
         with tempfile.TemporaryDirectory() as directory:
             report, _ = self._run_gate_with_stubs(Path(directory), "H0")

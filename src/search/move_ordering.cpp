@@ -116,11 +116,11 @@ void order_moves(const chess::Position& position, chess::MoveList& moves,
     }
 }
 
-void pick_next_move(const chess::Position& position, chess::MoveList& moves,
-                    const MoveOrderingState& state, int ply,
-                    std::uint16_t index, ExchangeCache* cache) {
+Score pick_next_move(const chess::Position& position, chess::MoveList& moves,
+                     const MoveOrderingState& state, int ply,
+                     std::uint16_t index, ExchangeCache* cache) {
     if (index >= moves.size) {
-        return;
+        return 0;
     }
 
     auto best_index = index;
@@ -142,6 +142,7 @@ void pick_next_move(const chess::Position& position, chess::MoveList& moves,
             std::swap(cache->known[index], cache->known[best_index]);
         }
     }
+    return best_score;
 }
 
 Score see(const chess::Position& position, const chess::Move& move) {

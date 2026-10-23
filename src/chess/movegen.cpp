@@ -4,224 +4,82 @@
 #include <bit>
 #include <cassert>
 #include <cstddef>
-#include <cstdlib>
 #include <utility>
 
+#include "chess/attacks.hpp"
 #include "chess/bitboard.hpp"
 
 namespace chess {
 
 namespace {
 
-constexpr std::array<std::pair<int, int>, 8> knight_offsets{{
+// Leaper targets in the generator's fixed offset order. Move order is part
+// of search behaviour (ties in move ordering), so every list below keeps the
+// order of the original square-by-square generator.
+struct LeaperTargets {
+    std::array<std::array<Square, 8>, 64> squares{};
+    std::array<std::uint8_t, 64> count{};
+};
+
+constexpr LeaperTargets make_leaper_targets(
+    const std::array<std::pair<int, int>, 8>& offsets) {
+    LeaperTargets targets;
+    for (int square = 0; square < 64; ++square) {
+        const int file = square & 7;
+        const int rank = square >> 3;
+        for (const auto& [file_delta, rank_delta] : offsets) {
+            const int target_file = file + file_delta;
+            const int target_rank = rank + rank_delta;
+            if (target_file >= 0 && target_file < 8 && target_rank >= 0 &&
+                target_rank < 8) {
+                auto& count = targets.count[static_cast<std::size_t>(square)];
+                targets.squares[static_cast<std::size_t>(square)][count] =
+                    static_cast<Square>(target_rank * 8 + target_file);
+                ++count;
+            }
+        }
+    }
+    return targets;
+}
+
+constexpr LeaperTargets knight_targets = make_leaper_targets({{
     {1, 2}, {2, 1}, {2, -1}, {1, -2},
     {-1, -2}, {-2, -1}, {-2, 1}, {-1, 2},
-}};
+}});
 
-constexpr std::array<std::pair<int, int>, 8> king_offsets{{
+constexpr LeaperTargets king_targets = make_leaper_targets({{
     {1, 1}, {1, 0}, {1, -1}, {0, -1},
     {-1, -1}, {-1, 0}, {-1, 1}, {0, 1},
+}});
+
+// Slider direction order of the original generator: bishops walk
+// (1,1), (1,-1), (-1,-1), (-1,1); rooks (1,0), (0,-1), (-1,0), (0,1);
+// queens the bishop directions, then the rook directions.
+constexpr std::array<RayDirection, 4> bishop_directions{{
+    RayDirection::NorthEast, RayDirection::SouthEast,
+    RayDirection::SouthWest, RayDirection::NorthWest,
 }};
 
-constexpr std::array<std::pair<int, int>, 4> bishop_directions{{
-    {1, 1}, {1, -1}, {-1, -1}, {-1, 1},
+constexpr std::array<RayDirection, 4> rook_directions{{
+    RayDirection::East, RayDirection::South,
+    RayDirection::West, RayDirection::North,
 }};
 
-constexpr std::array<std::pair<int, int>, 4> rook_directions{{
-    {1, 0}, {0, -1}, {-1, 0}, {0, 1},
-}};
+constexpr bool ray_increases_square(RayDirection direction) {
+    return direction == RayDirection::North ||
+           direction == RayDirection::East ||
+           direction == RayDirection::NorthEast ||
+           direction == RayDirection::NorthWest;
+}
 
-enum class RayDirection : std::size_t {
-    North,
-    South,
-    East,
-    West,
-    NorthEast,
-    SouthEast,
-    SouthWest,
-    NorthWest,
+// Which moves a generator emits. Tactical moves are captures, en passant,
+// and promotions; quiet moves are the rest (including castling). Each subset
+// keeps the relative order of the full list.
+enum GenType : unsigned {
+    kTactical = 1U,
+    kQuiet = 2U,
+    kAll = kTactical | kQuiet,
 };
-
-constexpr std::array<std::pair<int, int>, 8> ray_offsets{{
-    {0, 1}, {0, -1}, {1, 0}, {-1, 0},
-    {1, 1}, {1, -1}, {-1, -1}, {-1, 1},
-}};
-
-constexpr std::array<bool, 8> ray_increases_square{{
-    true, false, true, false, true, false, false, true,
-}};
-
-struct AttackTables {
-    std::array<std::array<Bitboard, 64>, 2> pawn_attackers{};
-    std::array<Bitboard, 64> knight_attackers{};
-    std::array<Bitboard, 64> king_attackers{};
-    std::array<std::array<Bitboard, 8>, 64> rays{};
-};
-
-bool on_board(int file, int rank) {
-    return file >= 0 && file < 8 && rank >= 0 && rank < 8;
-}
-
-Square make_square(int file, int rank) {
-    assert(on_board(file, rank));
-    return chess::make_square(static_cast<std::uint8_t>(file),
-                              static_cast<std::uint8_t>(rank));
-}
-
-AttackTables make_attack_tables() {
-    AttackTables tables;
-    for (Square square = 0; square < 64U; ++square) {
-        const auto target_file = static_cast<int>(file_of(square));
-        const auto target_rank = static_cast<int>(rank_of(square));
-
-        for (const auto color : {Color::White, Color::Black}) {
-            const auto pawn_direction = color == Color::White ? 1 : -1;
-            const auto pawn_rank = target_rank - pawn_direction;
-            for (const auto file_delta : {-1, 1}) {
-                const auto pawn_file = target_file + file_delta;
-                if (on_board(pawn_file, pawn_rank)) {
-                    tables.pawn_attackers[color_index(color)][square] |=
-                        square_bit(make_square(pawn_file, pawn_rank));
-                }
-            }
-        }
-
-        for (const auto [file_delta, rank_delta] : knight_offsets) {
-            const auto file = target_file + file_delta;
-            const auto rank = target_rank + rank_delta;
-            if (on_board(file, rank)) {
-                tables.knight_attackers[square] |=
-                    square_bit(make_square(file, rank));
-            }
-        }
-
-        for (const auto [file_delta, rank_delta] : king_offsets) {
-            const auto file = target_file + file_delta;
-            const auto rank = target_rank + rank_delta;
-            if (on_board(file, rank)) {
-                tables.king_attackers[square] |=
-                    square_bit(make_square(file, rank));
-            }
-        }
-
-        for (std::size_t direction = 0; direction < ray_offsets.size();
-             ++direction) {
-            int file = target_file + ray_offsets[direction].first;
-            int rank = target_rank + ray_offsets[direction].second;
-            while (on_board(file, rank)) {
-                tables.rays[square][direction] |=
-                    square_bit(make_square(file, rank));
-                file += ray_offsets[direction].first;
-                rank += ray_offsets[direction].second;
-            }
-        }
-    }
-    return tables;
-}
-
-const AttackTables attack_tables = make_attack_tables();
-
-Square nearest_blocker(Bitboard blockers, RayDirection direction) {
-    assert(blockers != 0);
-    const auto index = ray_increases_square[static_cast<std::size_t>(direction)]
-                           ? std::countr_zero(blockers)
-                           : 63 - std::countl_zero(blockers);
-    return static_cast<Square>(index);
-}
-
-// Absolute pins of `side`'s pieces against its own king.
-struct PinInfo {
-    Bitboard pinned = 0;
-    std::array<Bitboard, 64> line{};  // valid only for pinned squares
-};
-
-PinInfo compute_pins(const Position& position, Color side) {
-    PinInfo info;
-    const auto kings = position.pieces(side, PieceType::King);
-    if (kings == 0) {
-        return info;
-    }
-    const auto king = static_cast<Square>(std::countr_zero(kings));
-    const auto enemy = opposite(side);
-    const auto orthogonal = position.pieces(enemy, PieceType::Rook) |
-                            position.pieces(enemy, PieceType::Queen);
-    const auto diagonal = position.pieces(enemy, PieceType::Bishop) |
-                          position.pieces(enemy, PieceType::Queen);
-    const auto occupied = position.occupancy();
-    const auto own = position.occupancy(side);
-    for (std::size_t direction = 0; direction < 8U; ++direction) {
-        const auto sliders = direction < 4U ? orthogonal : diagonal;
-        const auto ray = attack_tables.rays[king][direction];
-        if ((sliders & ray) == 0) {
-            continue;
-        }
-        const auto ray_direction = static_cast<RayDirection>(direction);
-        const auto blockers = occupied & ray;
-        const auto first = nearest_blocker(blockers, ray_direction);
-        if ((own & square_bit(first)) == 0) {
-            continue;
-        }
-        const auto beyond = blockers & ~square_bit(first);
-        if (beyond == 0) {
-            continue;
-        }
-        const auto second = nearest_blocker(beyond, ray_direction);
-        if ((sliders & square_bit(second)) != 0) {
-            info.pinned |= square_bit(first);
-            info.line[first] = ray;
-        }
-    }
-    return info;
-}
-
-// True when a pseudo-legal move is known to be legal without make/unmake,
-// assuming the side to move is not in check. False means "unknown: use the
-// make/unmake test", not "illegal". King moves, castling, and en passant
-// always take the slow path.
-bool legal_without_make(const Position& position, const PinInfo& pins,
-                        Move move) {
-    if (move.flag == MoveFlag::EnPassant || move.flag == MoveFlag::Castle ||
-        piece_type(position.piece_at(move.from)) == PieceType::King) {
-        return false;
-    }
-    if ((pins.pinned & square_bit(move.from)) == 0) {
-        return true;
-    }
-    return (pins.line[move.from] & square_bit(move.to)) != 0;
-}
-
-// Whether a piece of `type`/`color` standing on `from` attacks `target`
-// given `occupied`.
-bool piece_attacks(PieceType type, Color color, Square from, Square target,
-                   Bitboard occupied) {
-    switch (type) {
-    case PieceType::Pawn:
-        return (attack_tables.pawn_attackers[color_index(color)][target] &
-                square_bit(from)) != 0;
-    case PieceType::Knight:
-        return (attack_tables.knight_attackers[target] & square_bit(from)) != 0;
-    case PieceType::King:
-        return (attack_tables.king_attackers[target] & square_bit(from)) != 0;
-    case PieceType::None:
-        return false;
-    default:
-        break;
-    }
-    for (std::size_t direction = 0; direction < 8U; ++direction) {
-        const bool orthogonal = direction < 4U;
-        if ((orthogonal && type == PieceType::Bishop) ||
-            (!orthogonal && type == PieceType::Rook)) {
-            continue;
-        }
-        const auto ray = attack_tables.rays[target][direction];
-        if ((ray & square_bit(from)) == 0) {
-            continue;
-        }
-        return nearest_blocker(occupied & ray,
-                               static_cast<RayDirection>(direction)) == from;
-    }
-    return false;
-}
 
 void push_move(MoveList& list, Move move) {
     assert(list.size < list.moves.size());
@@ -229,10 +87,32 @@ void push_move(MoveList& list, Move move) {
     ++list.size;
 }
 
-bool legal_target(const Position& position, Square target, Color side) {
-    const auto piece = position.piece_at(target);
-    return piece == Piece::Empty ||
-           (piece_color(piece) != side && piece_type(piece) != PieceType::King);
+// Per-position constants shared by the piece generators.
+struct GenerationContext {
+    Color side = Color::White;
+    Bitboard occupied = 0;
+    Bitboard own = 0;
+    Bitboard enemy = 0;
+    // Squares a move may land on: empty or an enemy piece other than the king.
+    Bitboard targets = 0;
+    Bitboard enemy_pawns = 0;
+    int en_passant = -1;
+};
+
+GenerationContext make_generation_context(const Position& position) {
+    GenerationContext context;
+    context.side = position.side_to_move();
+    const auto enemy_color = opposite(context.side);
+    context.own = position.occupancy(context.side);
+    context.enemy = position.occupancy(enemy_color);
+    context.occupied = context.own | context.enemy;
+    context.targets =
+        ~(context.own | position.pieces(enemy_color, PieceType::King));
+    context.enemy_pawns = position.pieces(enemy_color, PieceType::Pawn);
+    if (const auto en_passant = position.en_passant_square()) {
+        context.en_passant = static_cast<int>(*en_passant);
+    }
+    return context;
 }
 
 void add_promotion_moves(MoveList& list, Square from, Square to) {
@@ -242,46 +122,55 @@ void add_promotion_moves(MoveList& list, Square from, Square to) {
     push_move(list, Move{from, to, PieceType::Knight, MoveFlag::Promotion});
 }
 
-void add_pawn_moves(const Position& position, MoveList& list, Square from,
-                    Color side) {
+template <unsigned Gen>
+void add_pawn_moves(const GenerationContext& context, MoveList& list,
+                    Square from) {
     const auto from_file = static_cast<int>(file_of(from));
     const auto from_rank = static_cast<int>(rank_of(from));
-    const auto direction = side == Color::White ? 1 : -1;
-    const auto promotion_rank = side == Color::White ? 7 : 0;
-    const auto start_rank = side == Color::White ? 1 : 6;
+    const bool white = context.side == Color::White;
+    const auto direction = white ? 1 : -1;
+    const auto promotion_rank = white ? 7 : 0;
+    const auto start_rank = white ? 1 : 6;
 
     const auto one_rank = from_rank + direction;
-    if (on_board(from_file, one_rank)) {
-        const auto one_step = make_square(from_file, one_rank);
-        if (position.piece_at(one_step) == Piece::Empty) {
-            if (one_rank == promotion_rank) {
+    if (one_rank < 0 || one_rank > 7) {
+        return;
+    }
+    const auto one_step = make_square(static_cast<std::uint8_t>(from_file),
+                                      static_cast<std::uint8_t>(one_rank));
+    if ((context.occupied & square_bit(one_step)) == 0) {
+        if (one_rank == promotion_rank) {
+            if constexpr ((Gen & kTactical) != 0U) {
                 add_promotion_moves(list, from, one_step);
-            } else {
-                push_move(list, Move{from, one_step, PieceType::None,
-                                     MoveFlag::Quiet});
             }
+        } else if constexpr ((Gen & kQuiet) != 0U) {
+            push_move(list, Move{from, one_step, PieceType::None,
+                                 MoveFlag::Quiet});
+        }
 
-            const auto two_rank = from_rank + 2 * direction;
-            if (from_rank == start_rank && on_board(from_file, two_rank)) {
-                const auto two_step = make_square(from_file, two_rank);
-                if (position.piece_at(two_step) == Piece::Empty) {
-                    push_move(list, Move{from, two_step, PieceType::None,
-                                         MoveFlag::Quiet});
-                }
+        if ((Gen & kQuiet) != 0U && from_rank == start_rank) {
+            const auto two_step = make_square(
+                static_cast<std::uint8_t>(from_file),
+                static_cast<std::uint8_t>(from_rank + 2 * direction));
+            if ((context.occupied & square_bit(two_step)) == 0) {
+                push_move(list, Move{from, two_step, PieceType::None,
+                                     MoveFlag::Quiet});
             }
         }
     }
 
+    if constexpr ((Gen & kTactical) == 0U) {
+        return;
+    }
     for (const auto file_delta : {-1, 1}) {
         const auto target_file = from_file + file_delta;
-        if (!on_board(target_file, one_rank)) {
+        if (target_file < 0 || target_file > 7) {
             continue;
         }
 
-        const auto target = make_square(target_file, one_rank);
-        const auto target_piece = position.piece_at(target);
-        if (target_piece != Piece::Empty && piece_color(target_piece) != side &&
-            piece_type(target_piece) != PieceType::King) {
+        const auto target = make_square(static_cast<std::uint8_t>(target_file),
+                                        static_cast<std::uint8_t>(one_rank));
+        if ((context.enemy & context.targets & square_bit(target)) != 0) {
             if (one_rank == promotion_rank) {
                 add_promotion_moves(list, from, target);
             } else {
@@ -290,64 +179,67 @@ void add_pawn_moves(const Position& position, MoveList& list, Square from,
             }
         }
 
-        const auto captured_rank = one_rank - direction;
-        const auto captured_square = make_square(target_file, captured_rank);
-        if (position.en_passant_square() == target &&
-            position.piece_at(captured_square) ==
-                make_piece(opposite(side), PieceType::Pawn)) {
-            push_move(list, Move{from, target, PieceType::None,
-                                 MoveFlag::EnPassant});
+        if (context.en_passant == static_cast<int>(target)) {
+            const auto captured_square =
+                make_square(static_cast<std::uint8_t>(target_file),
+                            static_cast<std::uint8_t>(from_rank));
+            if ((context.enemy_pawns & square_bit(captured_square)) != 0) {
+                push_move(list, Move{from, target, PieceType::None,
+                                     MoveFlag::EnPassant});
+            }
         }
     }
 }
 
-void add_leaper_moves(const Position& position, MoveList& list, Square from,
-                      Color side,
-                      const std::array<std::pair<int, int>, 8>& offsets) {
-    const auto from_file = static_cast<int>(file_of(from));
-    const auto from_rank = static_cast<int>(rank_of(from));
-    for (const auto [file_delta, rank_delta] : offsets) {
-        const auto target_file = from_file + file_delta;
-        const auto target_rank = from_rank + rank_delta;
-        if (!on_board(target_file, target_rank)) {
+template <unsigned Gen>
+Bitboard generation_targets(const GenerationContext& context) {
+    if constexpr (Gen == kAll) {
+        return context.targets;
+    } else if constexpr (Gen == kTactical) {
+        return context.targets & context.enemy;
+    } else {
+        return ~context.occupied;
+    }
+}
+
+template <unsigned Gen>
+void add_leaper_moves(const GenerationContext& context, MoveList& list,
+                      Square from, const LeaperTargets& leaper) {
+    const auto& squares = leaper.squares[from];
+    const auto targets = generation_targets<Gen>(context);
+    for (std::uint8_t index = 0; index < leaper.count[from]; ++index) {
+        const auto target = squares[index];
+        const auto bit = square_bit(target);
+        if ((targets & bit) == 0) {
             continue;
         }
-        const auto target = make_square(target_file, target_rank);
-        if (!legal_target(position, target, side)) {
-            continue;
-        }
-        const auto flag = position.piece_at(target) == Piece::Empty
-                              ? MoveFlag::Quiet
-                              : MoveFlag::Capture;
+        const auto flag =
+            (context.enemy & bit) != 0 ? MoveFlag::Capture : MoveFlag::Quiet;
         push_move(list, Move{from, target, PieceType::None, flag});
     }
 }
 
-template <std::size_t N>
-void add_sliding_moves(const Position& position, MoveList& list, Square from,
-                       Color side,
-                       const std::array<std::pair<int, int>, N>& directions) {
-    const auto from_file = static_cast<int>(file_of(from));
-    const auto from_rank = static_cast<int>(rank_of(from));
-    for (const auto [file_delta, rank_delta] : directions) {
-        int target_file = from_file + file_delta;
-        int target_rank = from_rank + rank_delta;
-        while (on_board(target_file, target_rank)) {
-            const auto target = make_square(target_file, target_rank);
-            const auto target_piece = position.piece_at(target);
-            if (target_piece == Piece::Empty) {
-                push_move(list, Move{from, target, PieceType::None,
-                                     MoveFlag::Quiet});
+// Moves along each direction in turn, nearest square first: the order of a
+// ray walk that stops at the first blocker.
+template <unsigned Gen>
+void add_sliding_moves(const GenerationContext& context, MoveList& list,
+                       Square from, Bitboard attacks,
+                       const std::array<RayDirection, 4>& directions) {
+    const auto targets = attacks & generation_targets<Gen>(context);
+    for (const auto direction : directions) {
+        auto along = targets & ray(from, direction);
+        while (along != 0) {
+            Square target = 0;
+            if (ray_increases_square(direction)) {
+                target = pop_lsb(along);
             } else {
-                if (piece_color(target_piece) != side &&
-                    piece_type(target_piece) != PieceType::King) {
-                    push_move(list, Move{from, target, PieceType::None,
-                                         MoveFlag::Capture});
-                }
-                break;
+                target = static_cast<Square>(63 - std::countl_zero(along));
+                along &= ~square_bit(target);
             }
-            target_file += file_delta;
-            target_rank += rank_delta;
+            const auto flag = (context.enemy & square_bit(target)) != 0
+                                  ? MoveFlag::Capture
+                                  : MoveFlag::Quiet;
+            push_move(list, Move{from, target, PieceType::None, flag});
         }
     }
 }
@@ -407,43 +299,211 @@ void add_castling_moves(const Position& position, MoveList& list, Color side) {
     }
 }
 
+// Pieces of `by_color` attacking `square` given `occupied`. Leapers and
+// pawns are taken from the position as is; sliders must be in `occupied`.
+Bitboard attackers_to(const Position& position, Square square, Color by_color,
+                      Bitboard occupied) {
+    const auto diagonal = position.pieces(by_color, PieceType::Bishop) |
+                          position.pieces(by_color, PieceType::Queen);
+    const auto orthogonal = position.pieces(by_color, PieceType::Rook) |
+                            position.pieces(by_color, PieceType::Queen);
+    return (pawn_attacks(opposite(by_color), square) &
+            position.pieces(by_color, PieceType::Pawn)) |
+           (knight_attacks(square) &
+            position.pieces(by_color, PieceType::Knight)) |
+           (king_attacks(square) & position.pieces(by_color, PieceType::King)) |
+           (bishop_attacks(square, occupied) & diagonal & occupied) |
+           (rook_attacks(square, occupied) & orthogonal & occupied);
+}
+
+// Exact legality of pseudo-legal moves without make/unmake. A move is legal
+// when the mover's king is not attacked afterwards, the same test as
+// make_move + in_check.
+struct LegalityInfo {
+    // False when the side to move does not have exactly one king; every move
+    // then takes the make/unmake test.
+    bool exact = false;
+    bool in_check = false;
+    Square king = 0;
+    Color enemy = Color::Black;
+    Bitboard occupied = 0;
+    // Non-king moves must land here: everything when not in check, the
+    // checker or a blocking square in single check, nothing in double check.
+    Bitboard check_mask = 0;
+    Bitboard pinned = 0;
+    // For a pinned square: the squares from the king to the pinner
+    // (inclusive of the pinner). Only entries for pinned squares are set.
+    std::array<Bitboard, 64> pin_line;
+};
+
+void compute_legality_info(const Position& position, LegalityInfo& info) {
+    const auto side = position.side_to_move();
+    const auto kings = position.pieces(side, PieceType::King);
+    info.exact = std::has_single_bit(kings);
+    info.pinned = 0;
+    if (!info.exact) {
+        info.in_check = position.in_check(side);
+        return;
+    }
+    info.king = static_cast<Square>(std::countr_zero(kings));
+    info.enemy = opposite(side);
+    info.occupied = position.occupancy();
+
+    const auto checkers =
+        attackers_to(position, info.king, info.enemy, info.occupied);
+    info.in_check = checkers != 0;
+    if (checkers == 0) {
+        info.check_mask = ~Bitboard{0};
+    } else if (std::has_single_bit(checkers)) {
+        const auto checker = static_cast<Square>(std::countr_zero(checkers));
+        info.check_mask = checkers | between(info.king, checker);
+    } else {
+        info.check_mask = 0;
+    }
+
+    // Enemy sliders on an empty-board line with the king pin our piece when
+    // it is the only piece between them.
+    const auto own = position.occupancy(side);
+    auto snipers =
+        (bishop_attacks(info.king, 0) &
+         (position.pieces(info.enemy, PieceType::Bishop) |
+          position.pieces(info.enemy, PieceType::Queen))) |
+        (rook_attacks(info.king, 0) &
+         (position.pieces(info.enemy, PieceType::Rook) |
+          position.pieces(info.enemy, PieceType::Queen)));
+    while (snipers != 0) {
+        const auto sniper = pop_lsb(snipers);
+        const auto path = between(info.king, sniper);
+        const auto blockers = path & info.occupied;
+        if (std::has_single_bit(blockers) && (blockers & own) != 0) {
+            info.pinned |= blockers;
+            info.pin_line[static_cast<std::size_t>(std::countr_zero(blockers))] =
+                path | square_bit(sniper);
+        }
+    }
+}
+
+bool legal_by_make_unmake(Position& position, Move move) {
+    const auto side = position.side_to_move();
+    StateInfo state;
+    make_move(position, move, state);
+    const bool legal = !position.in_check(side);
+    unmake_move(position, move, state);
+    return legal;
+}
+
+bool is_legal(Position& position, const LegalityInfo& info, Move move) {
+    if (!info.exact || move.flag == MoveFlag::EnPassant) {
+        return legal_by_make_unmake(position, move);
+    }
+    if (move.from == info.king) {
+        if (move.flag == MoveFlag::Castle) {
+            // The king lands on `to` and the rook jumps beside it; nothing
+            // is captured.
+            const auto rank = rank_of(move.to);
+            const bool king_side = file_of(move.to) == 6U;
+            const auto rook_from = make_square(king_side ? 7 : 0, rank);
+            const auto rook_to = make_square(king_side ? 5 : 3, rank);
+            const auto occupied =
+                (info.occupied & ~square_bit(move.from) &
+                 ~square_bit(rook_from)) |
+                square_bit(move.to) | square_bit(rook_to);
+            return !is_square_attacked(position, move.to, info.enemy, occupied,
+                                       0);
+        }
+        // A piece captured on `to` never attacks its own square, so only the
+        // king's old square needs removing from the occupancy.
+        return !is_square_attacked(position, move.to, info.enemy,
+                                   info.occupied & ~square_bit(move.from), 0);
+    }
+    const auto to = square_bit(move.to);
+    if ((info.check_mask & to) == 0) {
+        return false;
+    }
+    if ((info.pinned & square_bit(move.from)) != 0) {
+        return (info.pin_line[move.from] & to) != 0;
+    }
+    return true;
+}
+
+template <unsigned Gen>
+void add_piece_moves(const Position& position,
+                     const GenerationContext& context, MoveList& list,
+                     Square square) {
+    switch (piece_type(position.piece_at(square))) {
+    case PieceType::Pawn:
+        add_pawn_moves<Gen>(context, list, square);
+        break;
+    case PieceType::Knight:
+        add_leaper_moves<Gen>(context, list, square, knight_targets);
+        break;
+    case PieceType::Bishop:
+        add_sliding_moves<Gen>(context, list, square,
+                               bishop_attacks(square, context.occupied),
+                               bishop_directions);
+        break;
+    case PieceType::Rook:
+        add_sliding_moves<Gen>(context, list, square,
+                               rook_attacks(square, context.occupied),
+                               rook_directions);
+        break;
+    case PieceType::Queen:
+        add_sliding_moves<Gen>(context, list, square,
+                               bishop_attacks(square, context.occupied),
+                               bishop_directions);
+        add_sliding_moves<Gen>(context, list, square,
+                               rook_attacks(square, context.occupied),
+                               rook_directions);
+        break;
+    case PieceType::King:
+        add_leaper_moves<Gen>(context, list, square, king_targets);
+        break;
+    case PieceType::None:
+        break;
+    }
+}
+
+// Pieces in square order, then castling: the original generator's order.
+template <unsigned Gen>
+void generate_pseudo(const Position& position, MoveList& list) {
+    const auto context = make_generation_context(position);
+    auto pieces = context.own;
+    while (pieces != 0) {
+        add_piece_moves<Gen>(position, context, list, pop_lsb(pieces));
+    }
+    if constexpr ((Gen & kQuiet) != 0U) {
+        add_castling_moves(position, list, context.side);
+    }
+}
+
+template <unsigned Gen>
+MoveList generate_legal(Position& position) {
+    MoveList pseudo;
+    generate_pseudo<Gen>(position, pseudo);
+    LegalityInfo info;
+    compute_legality_info(position, info);
+
+    MoveList legal;
+    for (std::uint16_t index = 0; index < pseudo.size; ++index) {
+        const auto move = pseudo.moves[index];
+        if (is_legal(position, info, move)) {
+            push_move(legal, move);
+        }
+    }
+    return legal;
+}
+
+bool is_tactical(Move move) {
+    return move.flag == MoveFlag::Capture ||
+           move.flag == MoveFlag::EnPassant ||
+           move.flag == MoveFlag::Promotion;
+}
+
 }  // namespace
 
 MoveList generate_pseudo_legal_moves(const Position& position) {
     MoveList pseudo;
-    const auto side = position.side_to_move();
-
-    for (Square square = 0; square < 64U; ++square) {
-        const auto piece = position.piece_at(square);
-        if (piece == Piece::Empty || piece_color(piece) != side) {
-            continue;
-        }
-
-        switch (piece_type(piece)) {
-        case PieceType::Pawn:
-            add_pawn_moves(position, pseudo, square, side);
-            break;
-        case PieceType::Knight:
-            add_leaper_moves(position, pseudo, square, side, knight_offsets);
-            break;
-        case PieceType::Bishop:
-            add_sliding_moves(position, pseudo, square, side, bishop_directions);
-            break;
-        case PieceType::Rook:
-            add_sliding_moves(position, pseudo, square, side, rook_directions);
-            break;
-        case PieceType::Queen:
-            add_sliding_moves(position, pseudo, square, side, bishop_directions);
-            add_sliding_moves(position, pseudo, square, side, rook_directions);
-            break;
-        case PieceType::King:
-            add_leaper_moves(position, pseudo, square, side, king_offsets);
-            break;
-        case PieceType::None:
-            break;
-        }
-    }
-    add_castling_moves(position, pseudo, side);
+    generate_pseudo<kAll>(position, pseudo);
     return pseudo;
 }
 
@@ -452,91 +512,61 @@ bool is_square_attacked(const Position& position, Square square,
                         Bitboard excluded_attackers) {
     assert(square < 64U);
     const auto keep = ~excluded_attackers;
-    if ((attack_tables.pawn_attackers[color_index(by_color)][square] &
+    if ((pawn_attacks(opposite(by_color), square) &
          position.pieces(by_color, PieceType::Pawn) & keep) != 0) {
         return true;
     }
-    if ((attack_tables.knight_attackers[square] &
+    if ((knight_attacks(square) &
          position.pieces(by_color, PieceType::Knight) & keep) != 0) {
         return true;
     }
-    if ((attack_tables.king_attackers[square] &
+    if ((king_attacks(square) &
          position.pieces(by_color, PieceType::King) & keep) != 0) {
         return true;
     }
+    // A slider attacks only as the nearest occupied square on its ray.
+    const auto queens = position.pieces(by_color, PieceType::Queen);
     const auto diagonal_sliders =
-        (position.pieces(by_color, PieceType::Bishop) |
-         position.pieces(by_color, PieceType::Queen)) & keep;
+        (position.pieces(by_color, PieceType::Bishop) | queens) & keep &
+        occupied;
+    if (diagonal_sliders != 0 &&
+        (bishop_attacks(square, occupied) & diagonal_sliders) != 0) {
+        return true;
+    }
     const auto orthogonal_sliders =
-        (position.pieces(by_color, PieceType::Rook) |
-         position.pieces(by_color, PieceType::Queen)) & keep;
-    for (std::size_t direction = 0; direction < 4U; ++direction) {
-        const auto blockers = occupied & attack_tables.rays[square][direction];
-        if (blockers != 0 &&
-            (orthogonal_sliders &
-             square_bit(nearest_blocker(
-                 blockers, static_cast<RayDirection>(direction)))) != 0) {
-            return true;
-        }
-    }
-    for (std::size_t direction = 4; direction < 8U; ++direction) {
-        const auto blockers = occupied & attack_tables.rays[square][direction];
-        if (blockers != 0 &&
-            (diagonal_sliders &
-             square_bit(nearest_blocker(
-                 blockers, static_cast<RayDirection>(direction)))) != 0) {
-            return true;
-        }
-    }
-    return false;
+        (position.pieces(by_color, PieceType::Rook) | queens) & keep &
+        occupied;
+    return orthogonal_sliders != 0 &&
+           (rook_attacks(square, occupied) & orthogonal_sliders) != 0;
 }
 
-// The common case (current occupancy, no exclusions) keeps its own body:
-// routing it through the general overload measurably slowed in_check.
 bool is_square_attacked(const Position& position, Square square,
                         Color by_color) {
     assert(square < 64U);
-
-    if ((attack_tables.pawn_attackers[color_index(by_color)][square] &
+    if ((pawn_attacks(opposite(by_color), square) &
          position.pieces(by_color, PieceType::Pawn)) != 0) {
         return true;
     }
-    if ((attack_tables.knight_attackers[square] &
+    if ((knight_attacks(square) &
          position.pieces(by_color, PieceType::Knight)) != 0) {
         return true;
     }
-    if ((attack_tables.king_attackers[square] &
+    if ((king_attacks(square) &
          position.pieces(by_color, PieceType::King)) != 0) {
         return true;
     }
-
-    const auto diagonal_sliders =
-        position.pieces(by_color, PieceType::Bishop) |
-        position.pieces(by_color, PieceType::Queen);
-    const auto orthogonal_sliders =
-        position.pieces(by_color, PieceType::Rook) |
-        position.pieces(by_color, PieceType::Queen);
     const auto occupied = position.occupancy();
-
-    for (std::size_t direction = 0; direction < 4U; ++direction) {
-        const auto ray_direction = static_cast<RayDirection>(direction);
-        const auto blockers = occupied & attack_tables.rays[square][direction];
-        if (blockers != 0 &&
-            (orthogonal_sliders &
-             square_bit(nearest_blocker(blockers, ray_direction))) != 0) {
-            return true;
-        }
+    const auto queens = position.pieces(by_color, PieceType::Queen);
+    const auto diagonal_sliders =
+        position.pieces(by_color, PieceType::Bishop) | queens;
+    if (diagonal_sliders != 0 &&
+        (bishop_attacks(square, occupied) & diagonal_sliders) != 0) {
+        return true;
     }
-    for (std::size_t direction = 4; direction < 8U; ++direction) {
-        const auto ray_direction = static_cast<RayDirection>(direction);
-        const auto blockers = occupied & attack_tables.rays[square][direction];
-        if (blockers != 0 &&
-            (diagonal_sliders &
-             square_bit(nearest_blocker(blockers, ray_direction))) != 0) {
-            return true;
-        }
-    }
-    return false;
+    const auto orthogonal_sliders =
+        position.pieces(by_color, PieceType::Rook) | queens;
+    return orthogonal_sliders != 0 &&
+           (rook_attacks(square, occupied) & orthogonal_sliders) != 0;
 }
 
 bool gives_check(Position& position, Move move) {
@@ -555,11 +585,21 @@ bool gives_check(Position& position, Move move) {
     if (enemy_kings == 0) {
         return true;  // matches Position::in_check for a missing king
     }
+    const auto king_bit = Bitboard{1} << std::countr_zero(enemy_kings);
     const auto king = static_cast<Square>(std::countr_zero(enemy_kings));
     const auto occupied =
         (position.occupancy() & ~square_bit(move.from)) | square_bit(move.to);
-    const auto type = piece_type(position.piece_at(move.from));
-    if (piece_attacks(type, side, move.to, king, occupied)) {
+    Bitboard direct = 0;
+    switch (piece_type(position.piece_at(move.from))) {
+    case PieceType::Pawn: direct = pawn_attacks(side, move.to); break;
+    case PieceType::Knight: direct = knight_attacks(move.to); break;
+    case PieceType::Bishop: direct = bishop_attacks(move.to, occupied); break;
+    case PieceType::Rook: direct = rook_attacks(move.to, occupied); break;
+    case PieceType::Queen: direct = queen_attacks(move.to, occupied); break;
+    case PieceType::King: direct = king_attacks(move.to); break;
+    case PieceType::None: break;
+    }
+    if ((direct & king_bit) != 0) {
         return true;  // direct check
     }
     // Discovered check: another of our pieces now sees the king. The moved
@@ -580,67 +620,94 @@ bool Position::in_check(Color color) const {
 }
 
 MoveList generate_legal_moves(Position& position) {
-    const auto pseudo = generate_pseudo_legal_moves(position);
-    const auto side = position.side_to_move();
-    const bool in_check = position.in_check(side);
-    PinInfo pins;
-    if (!in_check) {
-        pins = compute_pins(position, side);
-    }
+    return generate_legal<kAll>(position);
+}
 
-    MoveList legal;
+MoveList generate_legal_tactical_moves(Position& position) {
+    return generate_legal<kTactical>(position);
+}
+
+MoveList generate_legal_quiet_moves(Position& position) {
+    return generate_legal<kQuiet>(position);
+}
+
+bool is_legal_move(Position& position, Move move) {
+    if (move.from >= 64U || move.to >= 64U) {
+        return false;
+    }
+    const auto piece = position.piece_at(move.from);
+    if (piece == Piece::Empty ||
+        piece_color(piece) != position.side_to_move()) {
+        return false;
+    }
+    // Generate this one piece's moves (castling for a castle), then apply
+    // the usual legality test to the match.
+    MoveList pseudo;
+    const auto context = make_generation_context(position);
+    if (move.flag == MoveFlag::Castle) {
+        add_castling_moves(position, pseudo, context.side);
+    } else {
+        add_piece_moves<kAll>(position, context, pseudo, move.from);
+    }
     for (std::uint16_t index = 0; index < pseudo.size; ++index) {
-        const auto move = pseudo.moves[index];
-        bool legal_move = !in_check && legal_without_make(position, pins, move);
-        if (!legal_move) {
-            StateInfo state;
-            make_move(position, move, state);
-            legal_move = !position.in_check(side);
-            unmake_move(position, move, state);
-        }
-        if (legal_move) {
-            push_move(legal, move);
+        const auto candidate = pseudo.moves[index];
+        if (candidate.from == move.from && candidate.to == move.to &&
+            candidate.promotion == move.promotion &&
+            candidate.flag == move.flag) {
+            LegalityInfo info;
+            compute_legality_info(position, info);
+            return is_legal(position, info, move);
         }
     }
-    return legal;
+    return false;
 }
 
 MoveList generate_quiescence_moves(Position& position,
                                    bool& has_legal_moves,
                                    bool include_quiet_checks) {
-    const auto side = position.side_to_move();
-    if (position.in_check(side)) {
+    LegalityInfo info;
+    compute_legality_info(position, info);
+    if (info.in_check) {
         const auto legal = generate_legal_moves(position);
         has_legal_moves = legal.size != 0U;
         return legal;
     }
 
+    if (!include_quiet_checks) {
+        // Legal tactical moves in full-list order. Quiet moves are generated
+        // only to find one legal move when there is no tactical one.
+        MoveList pseudo;
+        generate_pseudo<kTactical>(position, pseudo);
+        MoveList tactical;
+        for (std::uint16_t index = 0; index < pseudo.size; ++index) {
+            if (is_legal(position, info, pseudo.moves[index])) {
+                push_move(tactical, pseudo.moves[index]);
+            }
+        }
+        has_legal_moves = tactical.size != 0U;
+        if (!has_legal_moves) {
+            MoveList quiet;
+            generate_pseudo<kQuiet>(position, quiet);
+            for (std::uint16_t index = 0; index < quiet.size; ++index) {
+                if (is_legal(position, info, quiet.moves[index])) {
+                    has_legal_moves = true;
+                    break;
+                }
+            }
+        }
+        return tactical;
+    }
+
     has_legal_moves = false;
     const auto pseudo = generate_pseudo_legal_moves(position);
-    const auto pins = compute_pins(position, side);
     MoveList tactical;
     for (std::uint16_t index = 0; index < pseudo.size; ++index) {
         const auto move = pseudo.moves[index];
-        const auto tactical_move =
-            move.flag == MoveFlag::Capture ||
-            move.flag == MoveFlag::EnPassant ||
-            move.flag == MoveFlag::Promotion;
-        bool legal = legal_without_make(position, pins, move);
-        // Without quiet checks, a quiet move needs the full legality test
-        // only until some legal move is known (for has_legal_moves).
-        if (!legal &&
-            (tactical_move || include_quiet_checks || !has_legal_moves)) {
-            StateInfo state;
-            make_move(position, move, state);
-            legal = !position.in_check(side);
-            unmake_move(position, move, state);
+        if (!is_legal(position, info, move)) {
+            continue;
         }
-        if (legal) {
-            has_legal_moves = true;
-        }
-        const bool checking = include_quiet_checks && legal &&
-                              !tactical_move && gives_check(position, move);
-        if (legal && (tactical_move || checking)) {
+        has_legal_moves = true;
+        if (is_tactical(move) || gives_check(position, move)) {
             push_move(tactical, move);
         }
     }

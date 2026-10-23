@@ -84,9 +84,11 @@ struct ExchangeCache {
     std::array<bool, 256> known{};
 };
 
-void pick_next_move(const chess::Position& position, chess::MoveList& moves,
-                    const MoveOrderingState& state, int ply,
-                    std::uint16_t index, ExchangeCache* cache = nullptr);
+// Moves the best-scored move of moves[index..] to `index` and returns its
+// ordering score (0 when `index` is past the end).
+Score pick_next_move(const chess::Position& position, chess::MoveList& moves,
+                     const MoveOrderingState& state, int ply,
+                     std::uint16_t index, ExchangeCache* cache = nullptr);
 
 // Full swap-list static exchange evaluation of a capture in centipawns
 // (pawn 100, knight 320, bishop 330, rook 500, queen 900), including x-ray

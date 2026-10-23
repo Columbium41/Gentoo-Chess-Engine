@@ -17,6 +17,13 @@
 #include "nnue/accumulator.hpp"
 #include "search/move_ordering.hpp"
 
+// Compile-time A/B switch. 1: negamax searches a legal TT move first, then
+// tactical moves that do not lose material, and generates quiet moves only
+// when neither cut off. Node counts differ from 0 (the full-list search).
+#ifndef CHESS_STAGED_MOVEGEN
+#define CHESS_STAGED_MOVEGEN 0
+#endif
+
 namespace search {
 
 namespace {
@@ -387,10 +394,32 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
     // Generated after the TT probe so hash cutoffs skip move generation.
     // Positions without legal moves are never stored, so a cutoff cannot
     // mask a terminal score.
+#if CHESS_STAGED_MOVEGEN
+    // A legal TT move proves a legal move exists; otherwise tactical moves
+    // are generated, and quiet moves only when there is no tactical one.
+    const bool hash_move_legal =
+        hash_move && chess::is_legal_move(position, *hash_move);
+    chess::MoveList moves;
+    chess::MoveList quiet_moves;
+    bool tactical_generated = false;
+    bool quiets_generated = false;
+    if (!hash_move_legal) {
+        moves = chess::generate_legal_tactical_moves(position);
+        tactical_generated = true;
+        if (moves.size == 0) {
+            quiet_moves = chess::generate_legal_quiet_moves(position);
+            quiets_generated = true;
+            if (quiet_moves.size == 0) {
+                return terminal_score(position, quiet_moves, ply);
+            }
+        }
+    }
+#else
     auto moves = chess::generate_legal_moves(position);
     if (moves.size == 0) {
         return terminal_score(position, moves, ply);
     }
+#endif
     const bool in_check = position.in_check(position.side_to_move());
     Score static_eval = 0;
     bool have_static_eval = false;
@@ -462,6 +491,146 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
     Score best_score = -kInfinity;
     chess::Move best_move{};
     bool found_move = false;
+#if CHESS_STAGED_MOVEGEN
+    // `index` counts moves taken from every stage (pruned ones included), as
+    // the full-list loop's index does. search_move returns true when the
+    // node is finished: a beta cutoff or a stop.
+    std::uint16_t index = 0;
+    const auto search_move = [&](const chess::Move move) -> bool {
+        const auto move_index = index++;
+        const auto quiet = !is_capture(position, move) &&
+                           move.promotion == chess::PieceType::None;
+        const bool reducible =
+            quiet && !in_check && depth >= 3 && move_index >= 3;
+        int reduction = 0;
+        if (reducible) {
+            reduction = kReductions[static_cast<std::size_t>(
+                std::min(depth, 63))][std::min<std::size_t>(move_index, 63U)];
+            if (pv_node) {
+                reduction -= 1;
+            }
+            reduction = std::clamp(reduction, 0, depth - 2);
+        }
+        const bool reduced = reduction > 0;
+        if (have_static_eval && quiet && depth <= 2 &&
+            static_eval + kFutilityMargin * depth <= alpha &&
+            !chess::gives_check(position, move)) {
+            ++context.futility_prunes;
+            return false;
+        }
+        auto& state = context.move_states[static_cast<std::size_t>(ply)];
+        make_search_move(position, move, state, context);
+        auto& child_pv =
+            context.pv_table[static_cast<std::size_t>(ply + 1)];
+        auto& child_length =
+            context.pv_lengths[static_cast<std::size_t>(ply + 1)];
+        Score score = 0;
+        if (move_index == 0) {
+            score = -negamax(position, depth - 1, -beta, -alpha, ply + 1,
+                             context, child_pv, child_length);
+        } else {
+            const auto reduced_depth = depth - 1 - reduction;
+            if (reduced) {
+                ++context.lmr_reductions;
+            }
+            score = -negamax(position, reduced_depth, -alpha - 1, -alpha,
+                             ply + 1, context, child_pv, child_length);
+            if (score > alpha && (reduced || score < beta)) {
+                ++context.pvs_researches;
+                score = -negamax(position, depth - 1, -beta, -alpha,
+                                 ply + 1, context, child_pv, child_length);
+            }
+        }
+        unmake_search_move(position, move, state, context);
+
+        if (context.stopped) {
+            return true;
+        }
+        if (!found_move || score > best_score) {
+            best_score = score;
+            best_move = move;
+            found_move = true;
+        }
+        if (score > alpha) {
+            alpha = score;
+            pv[0] = move;
+            const auto available = kMaxPly - 1;
+            const auto copied = std::min(child_length, available);
+            for (int child_index = 0; child_index < copied; ++child_index) {
+                pv[static_cast<std::size_t>(child_index + 1)] =
+                    child_pv[static_cast<std::size_t>(child_index)];
+            }
+            pv_length = copied + 1;
+        }
+        if (alpha >= beta) {
+            if (quiet) {
+                record_quiet_cutoff(position, move, depth, ply,
+                                    context.move_ordering);
+            }
+            return true;
+        }
+        return false;
+    };
+
+    // Stage 1: the TT move.
+    bool done = hash_move_legal && search_move(*hash_move);
+    // Stage 2: tactical moves in ordering-score order while they do not
+    // lose material (losing captures order below quiet moves).
+    std::uint16_t next = 0;
+    if (!done) {
+        if (!tactical_generated) {
+            moves = chess::generate_legal_tactical_moves(position);
+        }
+        if (hash_move_legal) {
+            std::uint16_t kept = 0;
+            for (std::uint16_t i = 0; i < moves.size; ++i) {
+                if (!same_move(moves.moves[i], *hash_move)) {
+                    moves.moves[kept++] = moves.moves[i];
+                }
+            }
+            moves.size = kept;
+        }
+        ExchangeCache exchange_cache;
+        for (; next < moves.size; ++next) {
+            context.move_ordering.hash_move = hash_move;
+            if (pick_next_move(position, moves, context.move_ordering, ply,
+                               next, &exchange_cache) < 0) {
+                break;
+            }
+            if (search_move(moves.moves[next])) {
+                done = true;
+                break;
+            }
+        }
+    }
+    // Stage 3: the remaining (losing) tactical moves and the quiet moves.
+    if (!done) {
+        if (!quiets_generated) {
+            quiet_moves = chess::generate_legal_quiet_moves(position);
+        }
+        chess::MoveList rest;
+        for (std::uint16_t i = next; i < moves.size; ++i) {
+            rest.moves[rest.size++] = moves.moves[i];
+        }
+        for (std::uint16_t i = 0; i < quiet_moves.size; ++i) {
+            if (!hash_move_legal || !same_move(quiet_moves.moves[i], *hash_move)) {
+                rest.moves[rest.size++] = quiet_moves.moves[i];
+            }
+        }
+        ExchangeCache exchange_cache;
+        for (std::uint16_t i = 0; i < rest.size; ++i) {
+            context.move_ordering.hash_move = hash_move;
+            pick_next_move(position, rest, context.move_ordering, ply, i,
+                           &exchange_cache);
+            if (search_move(rest.moves[i])) {
+                break;
+            }
+        }
+    }
+    if (context.stopped) {
+        return 0;
+    }
+#else
     ExchangeCache exchange_cache;
     // Quiet moves searched so far at this node (history malus on a cutoff).
     std::array<chess::Move, 64> searched_quiets;
@@ -554,6 +723,7 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
                 move;
         }
     }
+#endif
     if (found_move && context.transposition_table != nullptr &&
         tt_reuse_allowed(position)) {
         const auto bound = best_score <= alpha_original

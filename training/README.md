@@ -958,3 +958,28 @@ Recommended settings, both at `--tc 8+0.08` with `--paired-openings`:
 Reaching H1 supports "A is at least about `ELO0` better"; it is a
 sequential-test result, not a rating. An `inconclusive` cap means the
 difference is probably smaller than the upper bound.
+
+### Concurrent games (`--concurrency N`, October 22)
+
+`training.match --concurrency N` (default 1) plays N games at once on worker
+threads, each with its own pair of engine processes; `--threads` still sets
+engine threads. `training.strength_gate --concurrency N` passes it to every
+match stage.
+
+- Openings, colours and seeds are assigned by game index up front, so game i
+  is the same game at any N, and paired openings stay paired. Results are
+  recorded in the JSON and PGN in game-index order.
+- SPRT is checked on the contiguous prefix of finished games, in index order,
+  after each game (each pair with `--paired-openings`), so it stops at the same
+  game count as a sequential run with the same results. Games still running
+  are then killed, and they and any later finished games are discarded;
+  `games_used` is unchanged in meaning.
+- Engine processes of unfinished games are killed on a stop, an exception, or
+  Ctrl-C. Crashes, illegal moves, forfeits and fallbacks are recorded per game
+  as before.
+- With N = 1 the output is unchanged. With N > 1 the match config records
+  `concurrency` (the gate config too).
+- Clocks are still measured per engine move, so CPU contention shows up as
+  lost time. Keep N × `--threads` at or below the performance cores: N = 3–4 on
+  the M1 (4 performance + 4 much slower efficiency cores). Results at higher N
+  are not comparable with sequential time-control results.

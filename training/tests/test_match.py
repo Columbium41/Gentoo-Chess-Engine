@@ -4,8 +4,11 @@ import io
 import importlib.util
 import json
 import math
+import os
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -905,6 +908,207 @@ class SprtTest(unittest.TestCase):
         self.assertEqual(len(played), 4)
         self.assertNotIn("sprt", payload["summary"])
         self.assertNotIn("sprt", payload["config"])
+
+
+class ConcurrencyTest(unittest.TestCase):
+    def run_indexed(self, extra, outcome, games, concurrency):
+        """Run run_match with results fixed by game number, not completion order.
+
+        Each game sleeps by its index so later games often finish first.
+        Returns the payload and the (game number, white_is_a, opening) calls.
+        """
+        runtime = fake_runtime(["e2e4", "e7e5"], outcomes_after=2)
+        real_run_game = match.run_game
+        calls, lock = [], threading.Lock()
+
+        def scripted(chess, engine_module, pgn_module, engine_a, engine_b, number,
+                     white_is_a, args, opening_fen=None, registry=None):
+            time.sleep(0.001 * ((number * 7) % 5))
+            game = real_run_game(chess, engine_module, pgn_module, engine_a, engine_b, number,
+                                 white_is_a, args, opening_fen, registry=registry)
+            a_white = game["white"] == "engine-a"
+            game["result"] = {"D": "1/2-1/2", "A": "1-0" if a_white else "0-1",
+                              "B": "0-1" if a_white else "1-0"}[outcome(number - 1)]
+            with lock:
+                calls.append((number, white_is_a, opening_fen))
+            return game
+
+        old_deps, old_run_game, old_chess = (match.load_dependencies, match.run_game,
+                                             sys.modules.get("chess"))
+        sys.modules["chess"] = runtime[0]
+        match.load_dependencies = lambda: runtime
+        match.run_game = scripted
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                opening = Path(directory) / "openings.epd"
+                opening.write_text("o1; id a;\no2; id b;\no3; id c;\n", encoding="utf-8")
+                output, pgn = Path(directory) / "r.json", Path(directory) / "r.pgn"
+                argv = ["--engine-a", __file__, "--engine-b", __file__, "--games", str(games),
+                        "--seed", "5", "--openings", str(opening), "--output", str(output),
+                        "--pgn", str(pgn), "--concurrency", str(concurrency)] + extra
+                with contextlib.redirect_stdout(io.StringIO()):
+                    match.run_match(match.build_parser().parse_args(argv))
+                payload = json.loads(output.read_text(encoding="utf-8"))
+                payload["pgn_text"] = pgn.read_text(encoding="utf-8")
+        finally:
+            match.load_dependencies, match.run_game = old_deps, old_run_game
+            if old_chess is None:
+                sys.modules.pop("chess", None)
+            else:
+                sys.modules["chess"] = old_chess
+        return payload, calls
+
+    def assert_same_match(self, sequential, concurrent, concurrency):
+        for key in ("games", "summary", "schedule", "pgn_text"):
+            self.assertEqual(sequential[key], concurrent[key], key)
+        self.assertNotIn("concurrency", sequential["config"])
+        self.assertEqual(concurrent["config"].pop("concurrency"), concurrency)
+        for config in (sequential["config"], concurrent["config"]):
+            # Each run has its own temporary openings path.
+            self.assertTrue(config.pop("openings").endswith("openings.epd"))
+        self.assertEqual(sequential["config"], concurrent["config"])
+
+    def test_concurrent_games_keep_sequential_assignments_and_results(self):
+        outcome = lambda i: "ADBDA"[i % 5]
+        for extra in ([], ["--paired-openings"]):
+            with self.subTest(extra=extra):
+                sequential, sequential_calls = self.run_indexed(extra, outcome, 12, 1)
+                concurrent, concurrent_calls = self.run_indexed(extra, outcome, 12, 3)
+                self.assertEqual(sequential_calls, sorted(sequential_calls))
+                self.assertEqual(sorted(concurrent_calls), sequential_calls)
+                self.assertEqual([game["game"] for game in concurrent["games"]],
+                                 list(range(1, 13)))
+                self.assert_same_match(sequential, concurrent, 3)
+
+    def test_sprt_stops_on_the_game_ordered_prefix(self):
+        # Engine A wins except every third game, a draw; the stop point is
+        # reached mid-batch, so later games are in flight or already done.
+        outcome = lambda i: "D" if i % 3 == 2 else "A"
+        for extra in (["--sprt", "0,20"], ["--sprt", "0,20", "--paired-openings"]):
+            with self.subTest(extra=extra):
+                sequential, _ = self.run_indexed(extra, outcome, 400, 1)
+                concurrent, calls = self.run_indexed(extra, outcome, 400, 4)
+                used = sequential["summary"]["sprt"]["games_used"]
+                self.assertEqual(sequential["summary"]["sprt"]["outcome"], "H1")
+                self.assertLess(used, 400)
+                self.assertEqual(concurrent["summary"]["sprt"]["games_used"], used)
+                self.assertEqual(len(concurrent["games"]), used)
+                # Speculative games past the prefix may run but are discarded.
+                self.assertGreaterEqual(len(calls), used)
+                self.assertLessEqual(len(calls), used + 4)
+                self.assert_same_match(sequential, concurrent, 4)
+
+    def test_stop_kills_in_flight_games_and_discards_their_results(self):
+        class Engine:
+            def __init__(self):
+                self.closed = threading.Event()
+            def close(self):
+                self.closed.set()
+
+        engines, lock = [], threading.Lock()
+
+        def play(index, opening_fen, white_is_a, registry):
+            if index == 0:
+                return {"game": 1}
+            engine = Engine()
+            with lock:
+                engines.append(engine)
+            registry.add(engine)
+            if not engine.closed.wait(10):
+                raise AssertionError("in-flight game was not killed")
+            return {"game": index + 1, "killed": True}
+
+        started = time.monotonic()
+        games = match.play_schedule([(None, True)] * 10, play, 3, lambda games: True)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(games, [{"game": 1}])
+        self.assertLessEqual(len(engines), 2)  # nothing past the first batch started
+        self.assertTrue(all(engine.closed.is_set() for engine in engines))
+
+    def test_cancelled_registry_refuses_and_kills_new_engines(self):
+        registry = match.EngineRegistry()
+        registry.kill_all()
+        closed = []
+        engine = types.SimpleNamespace(close=lambda: closed.append(True))
+        with self.assertRaises(match.GameCancelled):
+            registry.add(engine)
+        self.assertEqual(closed, [True])
+
+    def test_game_error_propagates_after_killing_other_games(self):
+        killed = threading.Event()
+
+        def play(index, opening_fen, white_is_a, registry):
+            if index == 1:
+                raise RuntimeError("harness failure")
+            registry.add(types.SimpleNamespace(close=killed.set))
+            killed.wait(10)
+            return {}
+
+        with self.assertRaisesRegex(RuntimeError, "harness failure"):
+            match.play_schedule([(None, True)] * 4, play, 2, lambda games: False)
+        self.assertTrue(killed.is_set())
+
+    def test_interrupt_kills_real_engine_processes(self):
+        try:
+            import chess
+            import chess.engine
+        except ModuleNotFoundError:
+            self.skipTest("python-chess is not installed")
+        script = ("import sys\n"
+                  "for line in sys.stdin:\n"
+                  "    command = line.strip()\n"
+                  "    if command == 'uci': print('id name hang\\nuciok', flush=True)\n"
+                  "    elif command == 'isready': print('readyok', flush=True)\n"
+                  "    elif command == 'quit': break\n")  # never answers "go"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "hang_engine.py"
+            path.write_text(script, encoding="utf-8")
+            pids, lock, ready = [], threading.Lock(), threading.Event()
+
+            def play(index, opening_fen, white_is_a, registry):
+                if index == 0:
+                    ready.wait(10)
+                    return {}
+                engine = chess.engine.SimpleEngine.popen_uci([sys.executable, str(path)], timeout=10)
+                registry.add(engine)
+                with lock:
+                    pids.append(engine.transport.get_pid())
+                    if len(pids) == 2:
+                        ready.set()
+                try:
+                    engine.play(chess.Board(), chess.engine.Limit(time=0.01))
+                except Exception:
+                    pass
+                return {}
+
+            def interrupt(games):
+                raise KeyboardInterrupt
+
+            with self.assertRaises(KeyboardInterrupt):
+                match.play_schedule([(None, True)] * 3, play, 3, interrupt)
+            self.assertEqual(len(pids), 2)
+            deadline = time.monotonic() + 5
+            alive = list(pids)
+            while alive and time.monotonic() < deadline:
+                alive = [pid for pid in alive if _process_alive(pid)]
+                time.sleep(0.02)
+            self.assertEqual(alive, [], "engine processes outlived the interrupted match")
+
+    def test_concurrency_flag_defaults_to_one_and_must_be_positive(self):
+        parse = match.build_parser().parse_args
+        base = ["--engine-a", "a", "--engine-b", "b"]
+        self.assertEqual(parse(base).concurrency, 1)
+        self.assertEqual(parse(base + ["--concurrency", "4"]).concurrency, 4)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parse(base + ["--concurrency", "0"])
+
+
+def _process_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
 
 
 def fake_runtime(moves, initial_fen="startpos", play_error=None, outcomes_after=None,

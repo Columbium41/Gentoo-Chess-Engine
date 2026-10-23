@@ -107,52 +107,8 @@ Position Position::startpos() {
     throw std::logic_error("built-in starting FEN is invalid");
 }
 
-Color Position::side_to_move() const noexcept {
-    return side_to_move_;
-}
-
-Piece Position::piece_at(Square square) const noexcept {
-    assert(square < 64U);
-    return board_[square];
-}
-
-Bitboard Position::pieces(Color color, PieceType type) const noexcept {
-    if (type == PieceType::None) {
-        return 0;
-    }
-    return pieces_[color_index(color)][piece_type_index(type)];
-}
-
-Bitboard Position::occupancy(Color color) const noexcept {
-    return occupancy_[color_index(color)];
-}
-
-Bitboard Position::occupancy() const noexcept {
-    return occupancy_[0] | occupancy_[1];
-}
-
-const std::array<Piece, 64>& Position::board() const noexcept {
-    return board_;
-}
-
-std::uint8_t Position::castling_rights() const noexcept {
-    return castling_rights_;
-}
-
-std::optional<Square> Position::en_passant_square() const noexcept {
-    return en_passant_square_;
-}
-
-std::uint16_t Position::halfmove_clock() const noexcept {
-    return halfmove_clock_;
-}
-
 std::uint16_t Position::fullmove_number() const noexcept {
     return fullmove_number_;
-}
-
-std::uint64_t Position::key() const noexcept {
-    return key_;
 }
 
 const std::vector<std::uint64_t>& Position::history() const noexcept {

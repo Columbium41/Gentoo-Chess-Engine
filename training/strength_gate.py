@@ -337,6 +337,9 @@ def run_gate(args, *, invocation=None, invocation_source="reconstructed"):
     sprt_openings = getattr(args, "champion_sprt_openings", None) or ROOT / "tools/search_ab_openings.epd"
     if sprt_bounds and not getattr(args, "champion", None):
         raise ValueError("--champion-sprt requires --champion")
+    # Default 1 adds no match flag or config key, so gate output is unchanged.
+    concurrency = getattr(args, "concurrency", 1)
+    concurrency_flags = ["--concurrency", str(concurrency)] if concurrency != 1 else []
     inputs = [path for path in (args.candidate, candidate_manifest, args.engine,
                  args.classical_engine, args.champion_engine,
                  getattr(args, "champion", None), getattr(args, "champion_manifest", None),
@@ -403,6 +406,7 @@ def run_gate(args, *, invocation=None, invocation_source="reconstructed"):
                         "short_games": args.short_games, "long_games": args.long_games,
                         "short_depth": args.short_depth, "long_move_time_ms": args.long_move_time_ms,
                         "timeout_ms": args.timeout_ms, "max_plies": args.max_plies, "seed": args.seed,
+                        **({"concurrency": concurrency} if concurrency != 1 else {}),
                         **({"champion_sprt": sprt_config} if sprt_config else {})},
                 seed=args.seed, input_paths={f"input_{i}": Path(path) for i, path in enumerate(inputs)},
                 invocation=invocation, invocation_source=invocation_source,
@@ -443,6 +447,7 @@ def run_gate(args, *, invocation=None, invocation_source="reconstructed"):
                        "long_move_time_ms": args.long_move_time_ms,
                        "timeout_ms": args.timeout_ms, "max_plies": args.max_plies,
                        "seed": args.seed,
+                       **({"concurrency": concurrency} if concurrency != 1 else {}),
                        **({"champion_sprt": sprt_config} if sprt_config else {})},
             "positions": [], "matches": [],
             **({"champion_sprt": sprt_config} if sprt_config else {}),
@@ -495,6 +500,7 @@ def run_gate(args, *, invocation=None, invocation_source="reconstructed"):
                                "--output", str(output)]
                     if stage == "long":
                         command += ["--depth", "99"]
+                    command += concurrency_flags
                     if network_path:
                         command += ["--engine-b-nnue-file", str(network_path),
                                     "--engine-b-nnue-manifest", str(manifest_path)]
@@ -536,7 +542,7 @@ def run_gate(args, *, invocation=None, invocation_source="reconstructed"):
                        "--paired-openings", "--own-book", "false",
                        f"--sprt={sprt_bounds[0]!r},{sprt_bounds[1]!r}",
                        "--sprt-alpha", str(SPRT_ALPHA), "--sprt-beta", str(SPRT_ALPHA),
-                       "--output", str(output)]
+                       "--output", str(output)] + concurrency_flags
             try:
                 payload = match.run_match(match.build_parser().parse_args(command),
                                           invocation=command, invocation_source="captured")
@@ -611,6 +617,10 @@ def main(argv=None):
     parser.add_argument("--timeout-ms", type=match.positive_integer, default=30000)
     parser.add_argument("--max-plies", type=match.positive_integer, default=512)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--concurrency", type=match.positive_integer, default=1, metavar="N",
+                        help="games played at once in every match stage (training.match "
+                             "--concurrency); keep N within the performance cores, 3-4 "
+                             "on an M1")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--champion-record", type=Path)
     parser.add_argument("--champion-sprt", type=match.sprt_bounds, metavar="ELO0,ELO1",

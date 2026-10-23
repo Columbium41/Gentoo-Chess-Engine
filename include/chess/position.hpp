@@ -1,6 +1,8 @@
 #pragma once
 
 #include <array>
+#include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -70,5 +72,51 @@ private:
 void make_move(Position& position, Move move, StateInfo& state);
 void unmake_move(Position& position, Move move, const StateInfo& state);
 bool is_threefold_repetition(const Position& position);
+
+// Hot accessors are defined here so move generation and search inline them.
+inline Color Position::side_to_move() const noexcept {
+    return side_to_move_;
+}
+
+inline Piece Position::piece_at(Square square) const noexcept {
+    assert(square < 64U);
+    return board_[square];
+}
+
+inline Bitboard Position::pieces(Color color, PieceType type) const noexcept {
+    if (type == PieceType::None) {
+        return 0;
+    }
+    return pieces_[color_index(color)]
+                  [static_cast<std::size_t>(type) - 1U];
+}
+
+inline Bitboard Position::occupancy(Color color) const noexcept {
+    return occupancy_[color_index(color)];
+}
+
+inline Bitboard Position::occupancy() const noexcept {
+    return occupancy_[0] | occupancy_[1];
+}
+
+inline const std::array<Piece, 64>& Position::board() const noexcept {
+    return board_;
+}
+
+inline std::uint8_t Position::castling_rights() const noexcept {
+    return castling_rights_;
+}
+
+inline std::optional<Square> Position::en_passant_square() const noexcept {
+    return en_passant_square_;
+}
+
+inline std::uint16_t Position::halfmove_clock() const noexcept {
+    return halfmove_clock_;
+}
+
+inline std::uint64_t Position::key() const noexcept {
+    return key_;
+}
 
 }  // namespace chess

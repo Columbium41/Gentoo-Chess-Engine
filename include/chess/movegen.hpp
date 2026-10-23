@@ -2,6 +2,7 @@
 
 #include <array>
 
+#include "chess/attacks.hpp"
 #include "chess/move.hpp"
 #include "chess/position.hpp"
 
@@ -25,6 +26,14 @@ MoveList generate_quiescence_moves(Position& position,
                                     bool& has_legal_moves);
 MoveList generate_quiescence_moves(Position& position);
 MoveList generate_legal_moves(const Position& position);
+// The legal tactical moves (captures, en passant, promotions) and the legal
+// quiet moves (the rest, including castling), each in the relative order of
+// generate_legal_moves.
+MoveList generate_legal_tactical_moves(Position& position);
+MoveList generate_legal_quiet_moves(Position& position);
+// Whether `move` (for example a transposition-table move) is in
+// generate_legal_moves(position).
+bool is_legal_move(Position& position, Move move);
 bool is_square_attacked(const Position& position, Square square, Color by_color);
 // Attack test against an arbitrary occupancy. Pieces of `by_color` on
 // `excluded_attackers` squares are ignored as attackers (they may still block

@@ -2,6 +2,7 @@
 """Run a small reproducible UCI engine match and save PGNs plus metadata."""
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import math
@@ -9,6 +10,7 @@ import platform
 import random
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -35,6 +37,51 @@ class TimeForfeit(Exception):
 
 class IllegalMove(Exception):
     """Raised when an engine reports a move that cannot be played."""
+
+
+class GameCancelled(Exception):
+    """Raised in a game whose result is no longer needed (SPRT stop or interrupt)."""
+
+
+def _kill_engine(engine):
+    # Killing a python-chess engine's process fails its pending search in the
+    # game thread, and its background loop then closes itself.
+    stop = (getattr(getattr(engine, "transport", None), "kill", None)
+            or getattr(engine, "close", None) or getattr(engine, "quit", None))
+    try:
+        if stop is not None:
+            stop()
+    except Exception:
+        pass
+
+
+class EngineRegistry:
+    """Engine processes of in-flight games, so a stop or interrupt can kill them all."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._engines = []
+        self.cancelled = False
+
+    def add(self, engine):
+        with self._lock:
+            if not self.cancelled:
+                self._engines.append(engine)
+                return
+        _kill_engine(engine)
+        raise GameCancelled("game cancelled before it started")
+
+    def discard(self, engine):
+        with self._lock:
+            if engine in self._engines:
+                self._engines.remove(engine)
+
+    def kill_all(self):
+        with self._lock:
+            self.cancelled = True
+            engines, self._engines = self._engines, []
+        for engine in engines:
+            _kill_engine(engine)
 
 
 def positive_integer(value):
@@ -95,6 +142,15 @@ def build_parser():
     parser.add_argument("--max-plies", type=positive_integer, default=512)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--threads", type=positive_integer, default=1)
+    parser.add_argument("--concurrency", type=positive_integer, default=1, metavar="N",
+                        help="games played at once, each with its own engine pair "
+                             "(default 1). Game i keeps the opening, colours and seed it "
+                             "has at N=1, results are recorded in game order, and SPRT "
+                             "stops on the same game-ordered prefix. Only the side to "
+                             "move searches, so N * --threads should not exceed the "
+                             "performance cores (N = 3-4 on an M1, whose efficiency cores "
+                             "are much slower): oversubscription slows engines and "
+                             "distorts --tc and --move-time-ms results")
     parser.add_argument("--output", type=Path,
                         default=Path("training/match-results.json"))
     parser.add_argument("--pgn", type=Path)
@@ -418,7 +474,7 @@ def paired_opening_statistics(games):
 
 
 def run_game(chess, engine_module, pgn_module, engine_a, engine_b,
-             game_number, white_is_a, args, opening_fen=None):
+             game_number, white_is_a, args, opening_fen=None, registry=None):
     white_path = engine_a if white_is_a else engine_b
     black_path = engine_b if white_is_a else engine_a
     game = pgn_module.Game()
@@ -462,6 +518,8 @@ def run_game(chess, engine_module, pgn_module, engine_a, engine_b,
         white_stream = tempfile.TemporaryFile(mode="w+b")
         diagnostic_streams["engine_a" if white_is_a else "engine_b"] = white_stream
         white_engine = _popen_engine(engine_module, white_path, timeout_seconds, white_stream)
+        if registry is not None:
+            registry.add(white_engine)
         identities["engine_a" if white_is_a else "engine_b"] = engine_identity(white_engine, white_path)
         configure_engine(white_engine, args, "a" if white_is_a else "b")
         if hasattr(white_engine, "ping"):
@@ -475,6 +533,8 @@ def run_game(chess, engine_module, pgn_module, engine_a, engine_b,
         black_stream = tempfile.TemporaryFile(mode="w+b")
         diagnostic_streams["engine_b" if white_is_a else "engine_a"] = black_stream
         black_engine = _popen_engine(engine_module, black_path, timeout_seconds, black_stream)
+        if registry is not None:
+            registry.add(black_engine)
         identities["engine_b" if white_is_a else "engine_a"] = engine_identity(black_engine, black_path)
         configure_engine(black_engine, args, "b" if white_is_a else "a")
         if hasattr(black_engine, "ping"):
@@ -540,6 +600,8 @@ def run_game(chess, engine_module, pgn_module, engine_a, engine_b,
                 engine.quit()
             except Exception:
                 pass
+            if registry is not None:
+                registry.discard(engine)
     engine_diagnostics = {}
     for side, stream in diagnostic_streams.items():
         stream.seek(0)
@@ -640,6 +702,56 @@ def _manifest_provenance_paths(network, manifest_path):
             if isinstance(reference, dict) and reference.get("path")]]
 
 
+def play_schedule(schedule, play, concurrency, finished):
+    """Play ``schedule`` and return the game-ordered prefix of results.
+
+    ``play(index, opening_fen, white_is_a, registry)`` plays one game and
+    ``finished(games)`` says whether the prefix so far is final (SPRT). With
+    ``concurrency`` > 1, games start in index order on worker threads and
+    finish in any order, but results join the prefix strictly by index and
+    ``finished`` is checked after each one, exactly as a sequential run would.
+    When it stops, games still in flight are killed and their results, like
+    any already finished beyond the prefix, are discarded. Any exit kills the
+    engines of every unfinished game.
+    """
+    registry = EngineRegistry()
+    games = []
+    if concurrency == 1:
+        try:
+            for index, (opening_fen, white_is_a) in enumerate(schedule):
+                games.append(play(index, opening_fen, white_is_a, registry))
+                if finished(games):
+                    break  # engines are closed per game, so stopping here is clean
+        except BaseException:
+            registry.kill_all()
+            raise
+        return games
+    executor = concurrent.futures.ThreadPoolExecutor(concurrency, thread_name_prefix="match-game")
+    pending, completed, next_index = {}, {}, 0
+    try:
+        while len(games) < len(schedule):
+            while next_index < len(schedule) and len(pending) < concurrency:
+                opening_fen, white_is_a = schedule[next_index]
+                future = executor.submit(play, next_index, opening_fen, white_is_a, registry)
+                pending[future] = next_index
+                next_index += 1
+            done, _ = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
+            for future in done:
+                completed[pending.pop(future)] = future.result()
+            stop = False
+            while len(games) in completed:
+                games.append(completed.pop(len(games)))
+                if finished(games):
+                    stop = True
+                    break
+            if stop:
+                break
+    finally:
+        registry.kill_all()
+        executor.shutdown(wait=True, cancel_futures=True)
+    return games
+
+
 def run_match(args, *, invocation=None, invocation_source="reconstructed"):
     chess, engine_module, pgn_module = load_dependencies()
     for engine_path in (args.engine_a, args.engine_b):
@@ -685,19 +797,24 @@ def run_match(args, *, invocation=None, invocation_source="reconstructed"):
     else:
         selected_openings = select_openings(openings, args.games, args.seed) if openings else [None] * args.games
         schedule = list(zip(selected_openings, select_color_assignments(args.games, args.seed)))
-    games = []
     sprt = None
     if args.sprt:
         elo0, elo1 = args.sprt
         sprt = {"elo0": elo0, "elo1": elo1, "alpha": args.sprt_alpha, "beta": args.sprt_beta,
                 "model": "pentanomial" if args.paired_openings else "trinomial"}
-    for index, (opening_fen, white_is_a) in enumerate(schedule):
-        games.append(run_game(chess, engine_module, pgn_module, args.engine_a,
-                              args.engine_b, index + 1, white_is_a, args, opening_fen))
-        if sprt and (not args.paired_openings or len(games) % 2 == 0):
-            llr = sprt_llr(sprt_counts(games, args.paired_openings), elo0, elo1)
-            if sprt_decision(llr, args.sprt_alpha, args.sprt_beta)[2] != "inconclusive":
-                break  # engines are closed per game, so stopping here is clean
+
+    def play(index, opening_fen, white_is_a, registry):
+        return run_game(chess, engine_module, pgn_module, args.engine_a, args.engine_b,
+                        index + 1, white_is_a, args, opening_fen, registry=registry)
+
+    def finished(games):
+        if not sprt or (args.paired_openings and len(games) % 2):
+            return False
+        llr = sprt_llr(sprt_counts(games, args.paired_openings), elo0, elo1)
+        return sprt_decision(llr, args.sprt_alpha, args.sprt_beta)[2] != "inconclusive"
+
+    concurrency = getattr(args, "concurrency", 1)
+    games = play_schedule(schedule, play, concurrency, finished)
     schedule = schedule[:len(games)]
     summary = {
         "results": [game["result"] for game in games],
@@ -787,6 +904,7 @@ def run_match(args, *, invocation=None, invocation_source="reconstructed"):
         "max_plies": args.max_plies,
         "seed": args.seed,
         "threads": args.threads,
+        **({"concurrency": concurrency} if concurrency != 1 else {}),
         "engine_a_threads": effective_threads_a,
         "engine_b_threads": effective_threads_b,
         "engine_a_options": dict(args.engine_a_option),
