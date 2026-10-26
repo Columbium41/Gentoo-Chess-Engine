@@ -23,7 +23,7 @@ from .features import feature_indices
 from .format import read_weight_file
 from .model import NnueModel
 from .network_manifest import verify_network_manifest
-from .spec import SUPPORTED_ARCHITECTURES
+from .spec import SUPPORTED_ARCHITECTURES, output_bucket
 from ..artifacts import publish_artifacts, validate_artifact_paths
 from ..run_record import build_run_record
 
@@ -191,6 +191,21 @@ def _helper_build(records: dict[tuple[str, str], dict[str, str]], helper: str,
     }
 
 
+def _check_helper_buckets(records: dict[tuple[str, str], dict[str, str]], helper: str,
+                          buckets: int) -> None:
+    """A helper that reports its loaded bucket count must agree with the payload.
+
+    Helpers built before output buckets do not report it; they can only load v1.
+    """
+    record = records.get(("metadata", "output_buckets"))
+    if record is None:
+        if buckets != 1:
+            raise ValueError(f"{helper} does not report output buckets for a v2 network")
+        return
+    if record["value"] != str(buckets):
+        raise ValueError(f"{helper} loaded {record['value']} output buckets, expected {buckets}")
+
+
 def _details(text: str) -> dict[str, str]:
     result: dict[str, str] = {}
     for item in text.split(";"):
@@ -349,9 +364,20 @@ def _clip(value: float) -> float:
 
 
 def evaluate_exported(header: Any, values: dict[str, Any], board: Any) -> float:
-    """Evaluate only the raw network output, before terminal/draw semantics."""
+    """Evaluate only the raw network output, before terminal/draw semantics.
+
+    A v2 payload uses the dense stack of the position's output bucket.
+    """
     white_features, black_features = feature_indices(board)
     size = header.accumulator_size
+    hidden_size = header.hidden_size
+    buckets = getattr(header, "output_buckets", 1)
+    bucket = output_bucket(len(white_features), buckets)
+    if buckets == 1:
+        output_bias = values["output_bias"]
+    else:
+        output_bias = values["output_bias"][bucket]
+    rows = bucket * hidden_size
 
     def accumulate(bias, weights, features):
         return [
@@ -370,12 +396,15 @@ def evaluate_exported(header: Any, values: dict[str, Any], board: Any) -> float:
             for row in range(rows)
         ]
 
-    hidden = dense(values["linear1"], values["linear1_bias"], inputs,
-                   header.hidden_size, size * 2)
-    second = dense(values["linear2"], values["linear2_bias"], hidden,
-                   header.hidden_size, header.hidden_size)
-    return (values["output_bias"] + sum(weight * value for weight, value in
-                                        zip(values["output"], second))) * header.output_scale
+    hidden = dense(values["linear1"][rows * size * 2:(rows + hidden_size) * size * 2],
+                   values["linear1_bias"][rows:rows + hidden_size], inputs,
+                   hidden_size, size * 2)
+    second = dense(values["linear2"][rows * hidden_size:(rows + hidden_size) * hidden_size],
+                   values["linear2_bias"][rows:rows + hidden_size], hidden,
+                   hidden_size, hidden_size)
+    output = values["output"][rows:rows + hidden_size]
+    return (output_bias + sum(weight * value for weight, value in
+                              zip(output, second))) * header.output_scale
 
 
 def _load_positions() -> tuple[list[dict[str, Any]], str, dict[str, Any]]:
@@ -705,7 +734,8 @@ def _make_model(checkpoint_path: Path):
     if not isinstance(config, dict):
         raise ValueError("selected checkpoint is missing training configuration")
     architecture = tuple(int(config[name]) for name in ("feature_count", "accumulator_size", "hidden_size"))
-    model = NnueModel(*architecture)
+    buckets = int(config.get("output_buckets", 1))
+    model = NnueModel(*architecture, output_buckets=buckets)
     model.load_state_dict(state)
     model.eval()
     return model, architecture, torch
@@ -773,15 +803,20 @@ def run_parity(
         if architecture != (4, 4) and architecture not in SUPPORTED_ARCHITECTURES:
             raise ValueError(f"unsupported parity architecture {architecture}")
         model, model_architecture, torch = _make_model(checkpoint)
-        if model_architecture != (header.feature_count, *architecture):
+        if (model_architecture != (header.feature_count, *architecture) or
+                model.output_buckets != header.output_buckets):
             raise ValueError("selected checkpoint architecture does not match network payload")
+        candidate_architecture = {"feature_count": header.feature_count,
+                                  "accumulator_size": header.accumulator_size,
+                                  "hidden_size": header.hidden_size}
+        if header.output_buckets > 1:
+            # Recorded only for v2, so v1 reports keep their exact shape.
+            candidate_architecture["output_buckets"] = header.output_buckets
         report["candidate"] = {
             "checkpoint": checkpoint_identity,
             "network": network_identity,
             "manifest": manifest_identity,
-            "architecture": {"feature_count": header.feature_count,
-                             "accumulator_size": header.accumulator_size,
-                             "hidden_size": header.hidden_size},
+            "architecture": candidate_architecture,
             "fixture": fixture,
         }
         integration_identity = _identity(integration_binary)
@@ -869,6 +904,7 @@ def run_parity(
                 try:
                     records = parse_helper_tsv(integration_result.stdout)
                     helper_builds["integration"] = _helper_build(records, INTEGRATION_HELPER, network)
+                    _check_helper_buckets(records, INTEGRATION_HELPER, header.output_buckets)
                     measured = _integration_measurements(
                         records, rows, tolerances["float_runtime_units"],
                         tolerances["integer_runtime_units"])
@@ -898,6 +934,7 @@ def run_parity(
                 try:
                     records = parse_helper_tsv(transition_result.stdout)
                     helper_builds["transition"] = _helper_build(records, TRANSITION_HELPER, network)
+                    _check_helper_buckets(records, TRANSITION_HELPER, header.output_buckets)
                     acceptance = _transition_acceptance(records)
                     report["transition"].update(acceptance)
                     report["transition"]["status"] = (

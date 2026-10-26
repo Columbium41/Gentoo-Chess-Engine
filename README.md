@@ -871,3 +871,27 @@ keeps the opening, colours and seed it has at N=1, results join in index
 order, and the SPRT is checked on that ordered prefix, so it stops on the
 same game count as a sequential run. Keep N within the performance cores
 (3 on the M1 while other work runs). See `training/README.md`.
+
+**Rating, output buckets and F-256-b8 default (October 23–25).**
+- **Rating:** `build-default-oct23` (move generation + NNUE speedup, E-256)
+  scored 163/175/62 (0.626) against Stockfish 19 limited to 2700 over 400
+  games at 8+0.08, about 2790 on that scale (A-256 was about 2721).
+- **Output buckets:** weight format v2 stores the bucket count in the u16 v1
+  reserved at header offset 26; each of N buckets has its own dense stack
+  after the accumulator, chosen by `min(N-1, (non_king_pieces+1)*N/32)`.
+  The accumulator tracks the non-king piece count per snapshot; the modular
+  first-layer path is used only if every bucket's rows pass its bound. v1
+  networks are bit-identical (search golden unchanged). Train with
+  `train_packed --output-buckets N`; export, parity and match accept v2.
+- **F-256-b8:** 8 buckets, round 4 data (`data/packed-20261020`), champion
+  recipe. Screen vs E-256 133/261/86 (0.549, SPRT [0, 10] H1 at 480); gate
+  with `--champion-sprt 0,10` **promote** (SPRT 135/204/81, 0.564, H1 at 420
+  games; long 4/13/3 vs E-256, 15/4/1 vs classical; short 1/2/1 and 3/1/0).
+  No crashes, illegal moves, forfeits or fallbacks.
+- **Result weight:** 0.2 did not help (F-256-rw02 0.5275 vs E-256,
+  inconclusive; F-256-b8-rw02 0.456 vs F-256-b8, H0). Keep 0.
+- **Default:** the user made `networks/packed-20261020/F-256-b8.nnue` the
+  default; `build-default-oct25/` passes CTest 31/31.
+- **Search ideas:** capture history 419/1175/406 (0.503) was inconclusive
+  like improving, ProbCut and IIR; continuation history and singular
+  extensions were not run (interrupted).

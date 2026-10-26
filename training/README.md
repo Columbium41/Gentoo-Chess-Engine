@@ -983,3 +983,98 @@ match stage.
   lost time. Keep N × `--threads` at or below the performance cores: N = 3–4 on
   the M1 (4 performance + 4 much slower efficiency cores). Results at higher N
   are not comparable with sequential time-control results.
+
+## Output buckets (v2 network format, October 20)
+
+Output buckets (layer stacks by material) replicate the dense stack per
+material bucket. The HalfKP transformer and accumulator (256 or 512 wide) are
+shared. Each bucket has its own `linear1`, `linear1_bias`, `linear2`,
+`linear2_bias`, `output` and output bias, and a position is evaluated only
+through its bucket's stack:
+
+```text
+bucket = min(N - 1, (popcount(occupied) - 1) * N // 32)
+```
+
+With `N = 8` this is `(popcount(occupied) - 1) // 4`: the start position (32
+pieces) uses bucket 7, and positions with 4 or fewer pieces use bucket 0.
+`popcount(occupied) - 2` is the non-king piece count, which is also the
+HalfKP feature count of either perspective. The C++ accumulator stores it
+per snapshot (a popcount of the occupancy on each update), with no
+allocation in search. At 256/32 one stack is about 17.5k int16 weights (35 KB), so 8
+stacks add about 245 KB to the 42 MB network. Each evaluation still runs a single stack, so engine
+cost per evaluation does not change. Training computes every stack and keeps
+one per row, so the dense layers cost N times more there.
+
+**Format.** v2 uses the v1 header with version `2` and the bucket count
+(2 to 8) in the u16 at byte offset 26, which is reserved in v1. The payload
+order is unchanged. Each dense tensor holds N copies, bucket-major, and the
+output bias is N values. A one-bucket network is always written as v1, and
+v1 files load exactly as before (C++ and `training.nnue.format`). Both the
+float path and the integer path (int32 accumulator, exact integer first
+layer) select the bucket's stack. Integer `linear1` columns and the transposed
+`linear2` are stored per bucket; the modular first-layer form is used only
+when every bucket passes its bound (else the chunked path). For v1 networks
+search output is unchanged (golden `search_equivalence`).
+
+**Training.** `train_packed --output-buckets N` (default 1) computes each
+row's bucket from the packed `board` column (`packed.output_buckets`) and
+routes the row through that stack (`NnueModel(output_buckets=N)`,
+`forward_bags(..., buckets)`). For N > 1 the config records `output_buckets`
+and `output_bucket_formula`. For N = 1 nothing is added: the model, config,
+checkpoint weights, metrics and exported network are byte-identical to
+before. A tiny 64/16 factorizer run gave the same state-dict, validation
+history and `.nnue` SHA-256 as the pre-change code. The factorizer,
+tied perspectives, weight decay, LR decay and the result blend all work
+unchanged. Only `train_packed` exposes the option. The `.nnd` trainer
+(`training.nnue.train`) and the legacy `audit` gradient probe stay
+single-bucket.
+
+**Export and parity.** `training.nnue.export` writes v2 when the checkpoint's
+config has `output_buckets > 1`, and v1 otherwise. A v2 manifest records
+`format.version: 2`, `architecture.output_buckets`, and
+`architecture.output_bucket_formula`. `architecture.layers` describes one
+bucket's stack. v1 manifests do not have these keys, and
+`verify_network_manifest` checks them against the file. `training.nnue.parity`
+evaluates the payload through the position's bucket and passes the bucket
+count to the checkpoint model. The report's `candidate.architecture` gains
+`output_buckets` for v2 only. Both C++ helpers accept v2 and emit a
+`metadata output_buckets` record, which parity checks against the payload.
+Helpers built before this change cannot load v2. Otherwise, a v2 candidate
+passes parity exactly as a v1 one does.
+`training/tests/test_output_buckets.py` smoke-trains a 64/16 network with 8
+buckets on a fixture, exports it, and checks the C++ helpers and full
+`run_parity` (status `passed`, required coverage satisfied).
+
+To train, export, and check parity for a bucketed 256/32 network on
+`data/packed-20261020` with the champion recipe, run the following from one
+Release build of current sources:
+
+```sh
+training/.venv/bin/python -m training.nnue.train_packed data/packed-20261020 \
+  checkpoints/packed-20261020/F-256-b8.pt --epochs 6 --patience 2 \
+  --accumulator-size 256 --hidden-size 32 --factorizer --lr-decay 0.3 \
+  --weight-decay 0.5 --seed 0 --output-buckets 8
+
+training/.venv/bin/python -m training.nnue.export \
+  checkpoints/packed-20261020/F-256-b8.pt \
+  networks/packed-20261020/F-256-b8.nnue networks/packed-20261020/F-256-b8.manifest.json \
+  --transformer-scale 0.0001 --dense-scale 0.0001 --output-scale 100
+
+cmake -S . -B build-buckets -DCMAKE_BUILD_TYPE=Release \
+  -DCHESS_DEFAULT_NNUE_FILE="$PWD/networks/packed-20261018/E-256.nnue"
+cmake --build build-buckets -j 2
+ctest --test-dir build-buckets --output-on-failure
+
+training/.venv/bin/python -m training.nnue.parity \
+  checkpoints/packed-20261020/F-256-b8.pt \
+  networks/packed-20261020/F-256-b8.nnue networks/packed-20261020/F-256-b8.manifest.json \
+  build-buckets/nnue_export_integration_test build-buckets/nnue_transition_test \
+  networks/packed-20261020/F-256-b8-parity.json \
+  --heldout-labels data/nnue-continuations/challenge-descendants.labeled.jsonl \
+  --engine build-buckets/chess_engine
+```
+
+A bucketed candidate is still experimental. It needs the SPRT screen against
+the champion and the gate with `--champion-sprt 0,10`, like any other
+network.

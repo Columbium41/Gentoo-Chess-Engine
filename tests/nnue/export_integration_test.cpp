@@ -280,6 +280,9 @@ int run_reported_parity(const std::filesystem::path& network_path,
          chess::parity_build_info::export_integration_source_sha256, "sha256",
          "pass");
     emit("metadata", "network_path", network_path.string(), "path", "pass");
+    emit("metadata", "output_buckets",
+         std::to_string(nnue::WeightFile::inspect(network_path).output_buckets),
+         "buckets", "pass");
     emit("metadata", "float_tolerance", number(float_tolerance),
          "runtime_units", "pass");
     emit("metadata", "integer_tolerance", number(integer_tolerance),
@@ -386,7 +389,12 @@ void self_test() {
 
 void check_metadata(const std::filesystem::path& path) {
     const auto metadata = nnue::WeightFile::inspect(path);
-    require(metadata.version == nnue::kWeightFileVersion &&
+    const bool v1 = metadata.version == nnue::kWeightFileVersion &&
+                    metadata.output_buckets == 1U;
+    const bool v2 = metadata.version == nnue::kWeightFileBucketedVersion &&
+                    metadata.output_buckets >= 2U &&
+                    metadata.output_buckets <= nnue::kMaxOutputBuckets;
+    require((v1 || v2) &&
                 metadata.header_size == nnue::kWeightFileHeaderSize &&
                 metadata.feature_layout_id == nnue::kHalfKpFeatureLayoutId &&
                 metadata.feature_count == nnue::kFeatureCount &&
@@ -396,7 +404,7 @@ void check_metadata(const std::filesystem::path& path) {
                 metadata.scales.transformer > 0.0F &&
                 metadata.scales.dense > 0.0F && metadata.payload_size > 0U &&
                 metadata.output_scale > 0.0F,
-            "candidate network metadata is not a supported v1 payload");
+            "candidate network metadata is not a supported v1 or v2 payload");
 }
 
 }  // namespace

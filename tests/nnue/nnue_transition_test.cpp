@@ -758,6 +758,8 @@ int main(int argc, char** argv) {
 
         std::cout << "record_type\tkey\tvalue\tunit\tstatus\tdetails\n";
         emit("metadata", "network_path", network_path.string(), "path", "pass");
+        emit("metadata", "output_buckets",
+             std::to_string(metadata.output_buckets), "buckets", "pass");
         emit("metadata", "file_size_bytes",
              std::to_string(std::filesystem::file_size(network_path)), "bytes",
              "pass");

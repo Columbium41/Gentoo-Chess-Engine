@@ -62,6 +62,11 @@ public:
     // only; empty otherwise).
     std::span<const std::int32_t> integer_values(
         chess::Color color) const noexcept;
+    // Non-king pieces (popcount(occupied) - 2) of the position held; selects
+    // the output bucket of a bucketed network.
+    std::size_t non_king_pieces() const noexcept {
+        return depth_ == 0U ? root_pieces_ : stack_pieces_[depth_ - 1U];
+    }
 
 private:
     friend class NnueNetwork;
@@ -96,6 +101,9 @@ private:
     std::array<std::int32_t, 2U * kMaxAccumulatorSize>
         root_integers_{};
     std::vector<Kings> stack_kings_;
+    // Non-king piece count of the root and of each stack slot.
+    std::uint8_t root_pieces_ = 0;
+    std::vector<std::uint8_t> stack_pieces_;
     std::vector<float> stack_values_;
     std::vector<std::int32_t> stack_integers_;
     std::size_t depth_ = 0;
@@ -112,6 +120,9 @@ private:
     std::vector<std::int32_t> refresh_values_;
     std::vector<RefreshPieces> refresh_pieces_;
 
+    std::uint8_t& current_pieces() noexcept {
+        return depth_ == 0U ? root_pieces_ : stack_pieces_[depth_ - 1U];
+    }
     Kings& current_kings() noexcept {
         return depth_ == 0U ? root_kings_ : stack_kings_[depth_ - 1U];
     }

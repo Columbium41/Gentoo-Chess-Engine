@@ -17,6 +17,30 @@ MAX_HIDDEN_SIZE = 32
 # production (non-fixture) networks.
 SUPPORTED_ARCHITECTURES = frozenset({(64, 16), (256, 32), (512, 16), (512, 32)})
 
+# Output buckets (layer stacks by material): the dense stack after the shared
+# accumulator is replicated per bucket. One bucket is the v1 network; more
+# buckets need the v2 weight format (nnue::kMaxOutputBuckets in C++).
+MAX_OUTPUT_BUCKETS = 8
+OUTPUT_BUCKET_FORMULA = "min(buckets - 1, (popcount(occupied) - 1) * buckets // 32)"
+
+
+def output_bucket(non_king_pieces: int, buckets: int) -> int:
+    """Bucket of a position with ``non_king_pieces`` non-king pieces.
+
+    ``non_king_pieces`` is ``popcount(occupied) - 2``, the HalfKP feature
+    count of either perspective. Matches C++ ``nnue::output_bucket``; with 8
+    buckets this is ``(popcount(occupied) - 1) // 4``.
+    """
+    return min(buckets - 1, (non_king_pieces + 1) * buckets // 32)
+
+
+def validate_output_buckets(buckets: int) -> int:
+    if isinstance(buckets, bool) or not isinstance(buckets, int):
+        raise ValueError("output_buckets must be an integer")
+    if not 1 <= buckets <= MAX_OUTPUT_BUCKETS:
+        raise ValueError(f"output_buckets must be in [1, {MAX_OUTPUT_BUCKETS}]")
+    return buckets
+
 
 def describe_architectures(architectures=SUPPORTED_ARCHITECTURES) -> str:
     """Human-readable list such as '64/16, 256/32, 512/16, and 512/32'."""

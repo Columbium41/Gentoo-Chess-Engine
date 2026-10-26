@@ -1,4 +1,9 @@
-"""Export a trained HalfKP checkpoint to the C++ NNUE v1 format."""
+"""Export a trained HalfKP checkpoint to the C++ NNUE v1 format.
+
+A checkpoint trained with output buckets (``output_buckets`` > 1 in its
+training config) is written as v2; every other checkpoint is written as v1,
+byte-identical to before.
+"""
 
 from __future__ import annotations
 
@@ -22,6 +27,7 @@ from .format import (
     write_weight_file,
 )
 from .network_manifest import NETWORK_MANIFEST_KIND, NETWORK_MANIFEST_VERSION
+from .spec import MAX_OUTPUT_BUCKETS, OUTPUT_BUCKET_FORMULA
 
 
 _STATE_KEYS = (
@@ -282,6 +288,11 @@ def _manifest(
             1,
         ],
     }
+    if header.output_buckets > 1:
+        # Recorded only for v2, so v1 manifests are unchanged. `layers` is
+        # one bucket's dense stack.
+        architecture["output_buckets"] = header.output_buckets
+        architecture["output_bucket_formula"] = OUTPUT_BUCKET_FORMULA
     return {
         "manifest_version": NETWORK_MANIFEST_VERSION,
         "kind": NETWORK_MANIFEST_KIND,
@@ -382,14 +393,20 @@ def export_checkpoint(
         raise ValueError("transformer width does not match the accumulator size")
     if len(linear2_shape) != 2 or len(output_shape) != 2:
         raise ValueError("checkpoint dense tensors need two dimensions")
-    hidden_size = linear1_shape[0]
+    config = training["config"]
+    buckets = config.get("output_buckets", 1)
+    if (isinstance(buckets, bool) or not isinstance(buckets, int)
+            or not 1 <= buckets <= MAX_OUTPUT_BUCKETS):
+        raise ValueError(f"training config output_buckets must be in [1, {MAX_OUTPUT_BUCKETS}]")
+    if linear1_shape[0] % buckets:
+        raise ValueError("linear1 rows do not match the output bucket count")
+    hidden_size = linear1_shape[0] // buckets
     if linear1_shape[1] != accumulator_size * 2:
         raise ValueError("linear1 input width does not match the accumulators")
-    if linear2_shape != (hidden_size, hidden_size):
+    if linear2_shape != (buckets * hidden_size, hidden_size):
         raise ValueError("linear2 dimensions do not match linear1")
-    if output_shape != (1, hidden_size):
+    if output_shape != (buckets, hidden_size):
         raise ValueError("output dimensions do not match linear2")
-    config = training["config"]
     for name, expected in (
         ("feature_count", feature_count),
         ("accumulator_size", accumulator_size),
@@ -401,9 +418,9 @@ def export_checkpoint(
         "white_bias": (accumulator_size,),
         "black_bias": (accumulator_size,),
         "black_transformer.weight": transformer_shape,
-        "linear1.bias": (hidden_size,),
-        "linear2.bias": (hidden_size,),
-        "output.bias": (1,),
+        "linear1.bias": (buckets * hidden_size,),
+        "linear2.bias": (buckets * hidden_size,),
+        "output.bias": (buckets,),
     }
     for key, expected in expected_shapes.items():
         if shapes[key] != expected:
@@ -419,7 +436,8 @@ def export_checkpoint(
         "linear2": _flatten(state["linear2.weight"]),
         "linear2_bias": _flatten(state["linear2.bias"]),
         "output": _flatten(state["output.weight"]),
-        "output_bias": _flatten(state["output.bias"])[0],
+        "output_bias": (_flatten(state["output.bias"]) if buckets > 1
+                        else _flatten(state["output.bias"])[0]),
     }
     output.parent.mkdir(parents=True, exist_ok=True)
     manifest.parent.mkdir(parents=True, exist_ok=True)
@@ -433,7 +451,7 @@ def export_checkpoint(
             network_stage, values, feature_count=feature_count,
             accumulator_size=accumulator_size, hidden_size=hidden_size,
             transformer_scale=transformer_scale, dense_scale=dense_scale,
-            output_scale=output_scale,
+            output_scale=output_scale, output_buckets=buckets,
         )
         manifest_fd, manifest_name = tempfile.mkstemp(
             prefix=f".{manifest.name}.", suffix=".tmp", dir=manifest.parent

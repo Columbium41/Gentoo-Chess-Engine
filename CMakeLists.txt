@@ -34,7 +34,7 @@ endif()
 # file is missing the engine reports a diagnostic and plays classical.
 # An empty value makes classical the default.
 set(CHESS_DEFAULT_NNUE_FILE
-    "${CMAKE_CURRENT_SOURCE_DIR}/networks/packed-20261018/E-256.nnue"
+    "${CMAKE_CURRENT_SOURCE_DIR}/networks/packed-20261020/F-256-b8.nnue"
     CACHE FILEPATH "NNUE network loaded at startup (empty: classical)")
 string(REPLACE "\\" "\\\\" CHESS_DEFAULT_NNUE_LITERAL "${CHESS_DEFAULT_NNUE_FILE}")
 string(REPLACE "\"" "\\\"" CHESS_DEFAULT_NNUE_LITERAL "${CHESS_DEFAULT_NNUE_LITERAL}")
@@ -329,6 +329,11 @@ if(BUILD_TESTING)
     add_test(NAME nnue_inference_equivalence
         COMMAND nnue_inference_equivalence_test)
 
+    add_executable(nnue_output_buckets_test
+        tests/nnue/output_buckets_test.cpp)
+    target_link_libraries(nnue_output_buckets_test PRIVATE chess_core)
+    add_test(NAME nnue_output_buckets COMMAND nnue_output_buckets_test)
+
     set(chess_test_targets
         chess_bitboard_test
         opening_book_test
@@ -357,6 +362,7 @@ if(BUILD_TESTING)
         nnue_transition_test
         nnue_search_integration_test
         nnue_inference_equivalence_test
+        nnue_output_buckets_test
     )
     foreach(chess_test_target IN LISTS chess_test_targets)
         if(MSVC)

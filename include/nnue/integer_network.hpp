@@ -47,6 +47,7 @@ struct IntegerNetwork {
 
     std::size_t accumulator_size = 0;
     std::size_t hidden_size = 0;
+    std::size_t output_buckets = 1;
     // transformer_scale * dense_scale in double: one hidden-layer unit.
     double linear1_unit = 0.0;
     std::int16_t input_limit = 0;
@@ -54,12 +55,17 @@ struct IntegerNetwork {
 
     std::array<std::vector<std::int16_t>, 2> bias;
     std::array<std::vector<std::int16_t>, 2> transformer;
-    // linear1 transposed to [input][kColumn], zero-padded past hidden_size.
+    // linear1 transposed to [bucket][input][kColumn], zero-padded past
+    // hidden_size; a v1 network has one bucket. `chunk` covers the largest
+    // weight of every bucket.
     std::vector<std::int16_t> linear1_columns;
-    // See "Fast first-layer form" above; half_low[half][row] is
-    // -input_limit times the sum of the row's negative weights in that half.
+    // See "Fast first-layer form" above; it is used only when every bucket
+    // passes the check. half_low[bucket][half][row] is input_limit times the
+    // sum of the row's negative weights in that half.
     bool modular_halves = false;
-    std::array<std::array<std::int64_t, kColumn>, 2> half_low{};
+    std::array<std::array<std::array<std::int64_t, kColumn>, 2>,
+               kMaxOutputBuckets>
+        half_low{};
 
     // Returns null unless every transformer value is exactly
     // float(int16) * transformer_scale, every linear1 value is exactly

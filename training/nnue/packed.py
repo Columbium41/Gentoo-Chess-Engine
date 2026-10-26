@@ -337,6 +337,13 @@ def halfkp_bags(boards):
     return white, black, offsets
 
 
+def output_buckets(boards, buckets: int) -> np.ndarray:
+    """Per-row output bucket (``spec.output_bucket``) from the packed board column."""
+    boards = np.asarray(boards, dtype=np.uint8)
+    non_king = ((boards != 0) & (boards != 6) & (boards != 12)).sum(axis=1).astype(np.int64)
+    return np.minimum(buckets - 1, (non_king + 1) * buckets // 32)
+
+
 def white_material(boards) -> np.ndarray:
     """White-perspective material (pawn 1, minor 3, rook 5, queen 9) per row."""
     return _MATERIAL[np.asarray(boards, dtype=np.int64)].sum(axis=1)

@@ -96,21 +96,28 @@ void validate_parameters(const NetworkParameters& parameters,
         parameters.hidden_size == 0U || parameters.hidden_size > kHiddenSize) {
         throw std::invalid_argument("NNUE dimensions exceed v1 limits");
     }
+    const auto buckets = parameters.output_buckets;
+    if (buckets == 0U || buckets > kMaxOutputBuckets) {
+        throw std::invalid_argument("NNUE output bucket count is invalid");
+    }
     const auto expected_transformer =
         parameters.feature_count * parameters.accumulator_size;
     const auto expected_linear1 =
-        parameters.hidden_size * parameters.accumulator_size * 2U;
+        buckets * parameters.hidden_size * parameters.accumulator_size * 2U;
     const auto expected_linear2 =
-        parameters.hidden_size * parameters.hidden_size;
+        buckets * parameters.hidden_size * parameters.hidden_size;
+    const auto expected_hidden = buckets * parameters.hidden_size;
+    const auto expected_output_biases = buckets == 1U ? 0U : buckets;
     if (parameters.white_bias.size() != parameters.accumulator_size ||
         parameters.black_bias.size() != parameters.accumulator_size ||
         parameters.white_transformer.size() != expected_transformer ||
         parameters.black_transformer.size() != expected_transformer ||
         parameters.linear1.size() != expected_linear1 ||
-        parameters.linear1_bias.size() != parameters.hidden_size ||
+        parameters.linear1_bias.size() != expected_hidden ||
         parameters.linear2.size() != expected_linear2 ||
-        parameters.linear2_bias.size() != parameters.hidden_size ||
-        parameters.output.size() != parameters.hidden_size) {
+        parameters.linear2_bias.size() != expected_hidden ||
+        parameters.output.size() != expected_hidden ||
+        parameters.bucket_output_bias.size() != expected_output_biases) {
         throw std::invalid_argument("NNUE weight dimensions do not match");
     }
     if (!std::isfinite(parameters.output_scale) ||
@@ -126,24 +133,33 @@ void validate_parameters(const NetworkParameters& parameters,
         !finite(parameters.white_transformer) ||
         !finite(parameters.black_transformer) || !finite(parameters.linear1) ||
         !finite(parameters.linear1_bias) || !finite(parameters.linear2) ||
-        !finite(parameters.linear2_bias) || !finite(parameters.output)) {
+        !finite(parameters.linear2_bias) || !finite(parameters.output) ||
+        !finite(parameters.bucket_output_bias)) {
         throw std::invalid_argument("NNUE weights must be finite");
     }
 }
 
 namespace {
 
-// linear2 transposed to [input][kHiddenSize], then linear2_bias, each
-// zero-padded past hidden_size (the dense_columns layout).
+// Per bucket, linear2 transposed to [input][kHiddenSize], then
+// linear2_bias, each zero-padded past hidden_size (the dense_columns
+// layout); bucket b's block starts at b * (hidden_size + 1) * kHiddenSize.
 std::vector<float> transpose_linear2(const NetworkParameters& parameters) {
     const auto hidden = parameters.hidden_size;
-    std::vector<float> columns((hidden + 1U) * kHiddenSize, 0.0F);
-    for (std::size_t row = 0; row < hidden; ++row) {
-        for (std::size_t column = 0; column < hidden; ++column) {
-            columns[column * kHiddenSize + row] =
-                parameters.linear2[row * hidden + column];
+    const auto block = (hidden + 1U) * kHiddenSize;
+    std::vector<float> columns(parameters.output_buckets * block, 0.0F);
+    for (std::size_t bucket = 0; bucket < parameters.output_buckets;
+         ++bucket) {
+        float* out = columns.data() + bucket * block;
+        const float* weights =
+            parameters.linear2.data() + bucket * hidden * hidden;
+        const float* bias = parameters.linear2_bias.data() + bucket * hidden;
+        for (std::size_t row = 0; row < hidden; ++row) {
+            for (std::size_t column = 0; column < hidden; ++column) {
+                out[column * kHiddenSize + row] = weights[row * hidden + column];
+            }
+            out[hidden * kHiddenSize + row] = bias[row];
         }
-        columns[hidden * kHiddenSize + row] = parameters.linear2_bias[row];
     }
     return columns;
 }
@@ -382,6 +398,7 @@ std::shared_ptr<const IntegerNetwork> IntegerNetwork::build(
     auto network = std::make_shared<IntegerNetwork>();
     network->accumulator_size = parameters.accumulator_size;
     network->hidden_size = parameters.hidden_size;
+    network->output_buckets = parameters.output_buckets;
     network->linear1_unit = static_cast<double>(transformer_scale) *
                             static_cast<double>(dense_scale);
     network->input_limit = static_cast<std::int16_t>(limit);
@@ -401,13 +418,22 @@ std::shared_ptr<const IntegerNetwork> IntegerNetwork::build(
     }
 
     const auto inputs = 2U * parameters.accumulator_size;
-    network->linear1_columns.assign(inputs * kColumn, 0);
+    const auto bucket_weights = parameters.hidden_size * inputs;
+    network->linear1_columns.assign(
+        parameters.output_buckets * inputs * kColumn, 0);
     std::int32_t largest = 0;
-    for (std::size_t row = 0; row < parameters.hidden_size; ++row) {
-        for (std::size_t column = 0; column < inputs; ++column) {
-            const auto weight = linear1[row * inputs + column];
-            network->linear1_columns[column * kColumn + row] = weight;
-            largest = std::max(largest, std::abs(static_cast<std::int32_t>(weight)));
+    for (std::size_t bucket = 0; bucket < parameters.output_buckets;
+         ++bucket) {
+        const auto* weights = linear1.data() + bucket * bucket_weights;
+        auto* columns =
+            network->linear1_columns.data() + bucket * inputs * kColumn;
+        for (std::size_t row = 0; row < parameters.hidden_size; ++row) {
+            for (std::size_t column = 0; column < inputs; ++column) {
+                const auto weight = weights[row * inputs + column];
+                columns[column * kColumn + row] = weight;
+                largest = std::max(
+                    largest, std::abs(static_cast<std::int32_t>(weight)));
+            }
         }
     }
     // Each int32 partial sum takes at most `chunk` products of magnitude
@@ -421,21 +447,27 @@ std::shared_ptr<const IntegerNetwork> IntegerNetwork::build(
                   std::numeric_limits<std::int32_t>::max() / product);
 
     // Each half's sum for a row lies in [-limit * negative, limit * positive]
-    // (inputs are in [0, limit]); the fast form needs that width below 2^32.
+    // (inputs are in [0, limit]); the fast form needs that width below 2^32
+    // for every row of every bucket.
     const auto input_limit = static_cast<std::int64_t>(network->input_limit);
     bool modular = true;
-    for (std::size_t half = 0; half < 2U; ++half) {
-        for (std::size_t row = 0; row < parameters.hidden_size; ++row) {
-            std::int64_t positive = 0;
-            std::int64_t negative = 0;
-            for (std::size_t column = half * parameters.accumulator_size;
-                 column < (half + 1U) * parameters.accumulator_size; ++column) {
-                const std::int64_t weight = linear1[row * inputs + column];
-                (weight > 0 ? positive : negative) += weight;
+    for (std::size_t bucket = 0; bucket < parameters.output_buckets;
+         ++bucket) {
+        const auto* weights = linear1.data() + bucket * bucket_weights;
+        for (std::size_t half = 0; half < 2U; ++half) {
+            for (std::size_t row = 0; row < parameters.hidden_size; ++row) {
+                std::int64_t positive = 0;
+                std::int64_t negative = 0;
+                for (std::size_t column = half * parameters.accumulator_size;
+                     column < (half + 1U) * parameters.accumulator_size;
+                     ++column) {
+                    const std::int64_t weight = weights[row * inputs + column];
+                    (weight > 0 ? positive : negative) += weight;
+                }
+                modular = modular &&
+                          (positive - negative) * input_limit < (1LL << 32);
+                network->half_low[bucket][half][row] = negative * input_limit;
             }
-            modular = modular &&
-                      (positive - negative) * input_limit < (1LL << 32);
-            network->half_low[half][row] = negative * input_limit;
         }
     }
     network->modular_halves = modular;
@@ -444,9 +476,25 @@ std::shared_ptr<const IntegerNetwork> IntegerNetwork::build(
 
 namespace {
 
+float bucket_output_bias(const NetworkParameters& parameters,
+                         std::size_t bucket) noexcept {
+    return parameters.output_buckets == 1U
+               ? parameters.output_bias
+               : parameters.bucket_output_bias[bucket];
+}
+
+// Bucket of the position an accumulator holds (it tracks the non-king
+// piece count, popcount(occupied) - 2, per snapshot).
+std::size_t accumulator_bucket(const NetworkParameters& parameters,
+                               const Accumulator& accumulator) noexcept {
+    return output_bucket(accumulator.non_king_pieces(),
+                         parameters.output_buckets);
+}
+
 // The float path's input layer: clamp(value, 0, 1), side to move first.
 float reference_evaluate_input(const NetworkParameters& parameters,
-                               const float* first, const float* second) {
+                               std::size_t bucket, const float* first,
+                               const float* second) {
     std::array<float, kMaxAccumulatorSize * 2U> input{};
     for (std::size_t index = 0; index < parameters.accumulator_size; ++index) {
         if (!std::isfinite(first[index]) || !std::isfinite(second[index])) {
@@ -459,9 +507,10 @@ float reference_evaluate_input(const NetworkParameters& parameters,
 
     std::array<float, kHiddenSize> hidden{};
     const auto input_size = parameters.accumulator_size * 2U;
+    const auto hidden_offset = bucket * parameters.hidden_size;
     for (std::size_t row = 0; row < parameters.hidden_size; ++row) {
-        float value = parameters.linear1_bias[row];
-        const auto offset = row * input_size;
+        float value = parameters.linear1_bias[hidden_offset + row];
+        const auto offset = (hidden_offset + row) * input_size;
         for (std::size_t column = 0; column < input_size; ++column) {
             value += parameters.linear1[offset + column] * input[column];
         }
@@ -473,8 +522,8 @@ float reference_evaluate_input(const NetworkParameters& parameters,
 
     std::array<float, kHiddenSize> second_hidden{};
     for (std::size_t row = 0; row < parameters.hidden_size; ++row) {
-        float value = parameters.linear2_bias[row];
-        const auto offset = row * parameters.hidden_size;
+        float value = parameters.linear2_bias[hidden_offset + row];
+        const auto offset = (hidden_offset + row) * parameters.hidden_size;
         for (std::size_t column = 0; column < parameters.hidden_size;
              ++column) {
             value += parameters.linear2[offset + column] * hidden[column];
@@ -485,9 +534,10 @@ float reference_evaluate_input(const NetworkParameters& parameters,
         second_hidden[row] = std::clamp(value, 0.0F, 1.0F);
     }
 
-    float output = parameters.output_bias;
+    float output = bucket_output_bias(parameters, bucket);
     for (std::size_t index = 0; index < parameters.hidden_size; ++index) {
-        output += parameters.output[index] * second_hidden[index];
+        output += parameters.output[hidden_offset + index] *
+                  second_hidden[index];
     }
     const auto score = output * parameters.output_scale;
     if (!std::isfinite(score)) {
@@ -500,11 +550,12 @@ float reference_evaluate_accumulator(const NetworkParameters& parameters,
                                      const Accumulator& accumulator,
                                      chess::Color side_to_move) {
     const auto size = parameters.accumulator_size;
+    const auto bucket = accumulator_bucket(parameters, accumulator);
     const auto stm = side_to_move;
     const auto other =
         stm == chess::Color::White ? chess::Color::Black : chess::Color::White;
     if (!accumulator.is_integer()) {
-        return reference_evaluate_input(parameters,
+        return reference_evaluate_input(parameters, bucket,
                                         accumulator.values(stm).data(),
                                         accumulator.values(other).data());
     }
@@ -520,7 +571,8 @@ float reference_evaluate_accumulator(const NetworkParameters& parameters,
         second[index] = static_cast<float>(
             static_cast<double>(second_values[index]) * scale);
     }
-    return reference_evaluate_input(parameters, first.data(), second.data());
+    return reference_evaluate_input(parameters, bucket, first.data(),
+                                    second.data());
 }
 
 // Each dense row is accumulated in kLanes independent partial sums so the
@@ -665,21 +717,25 @@ void check_and_clamp(float* values, std::size_t size, const char* message) {
     }
 }
 
-// Second dense layer and output from the first layer's pre-clamp values;
-// `linear2_columns` is linear2 in dense_columns' transposed layout.
+// Second dense layer and output of `bucket` from the first layer's
+// pre-clamp values; `linear2_columns` is linear2 in dense_columns'
+// transposed layout (every bucket, see transpose_linear2).
 float evaluate_hidden(const NetworkParameters& parameters,
-                      const float* linear2_columns, float* hidden) {
+                      const float* linear2_columns, std::size_t bucket,
+                      float* hidden) {
     const auto hidden_size = parameters.hidden_size;
     check_and_clamp(hidden, hidden_size, "NNUE hidden layer is non-finite");
 
     alignas(64) std::array<float, kHiddenSize> second_hidden;
-    dense_columns(linear2_columns, hidden, hidden_size, second_hidden.data());
+    dense_columns(linear2_columns + bucket * (hidden_size + 1U) * kHiddenSize,
+                  hidden, hidden_size, second_hidden.data());
     check_and_clamp(second_hidden.data(), hidden_size,
                     "NNUE output layer is non-finite");
 
     const float output =
-        dot_row(parameters.output.data(), second_hidden.data(), hidden_size,
-                parameters.output_bias);
+        dot_row(parameters.output.data() + bucket * hidden_size,
+                second_hidden.data(), hidden_size,
+                bucket_output_bias(parameters, bucket));
     const auto score = output * parameters.output_scale;
     if (!std::isfinite(score)) {
         throw std::runtime_error("NNUE inference produced a non-finite score");
@@ -707,10 +763,13 @@ float evaluate_accumulator(const NetworkParameters& parameters,
         input[size + index] = std::clamp(second[index], 0.0F, 1.0F);
     }
 
+    const auto bucket = accumulator_bucket(parameters, accumulator);
+    const auto hidden_offset = bucket * parameters.hidden_size;
     alignas(64) std::array<float, kHiddenSize> hidden;
-    dense(parameters.linear1.data(), parameters.linear1_bias.data(),
-          input.data(), size * 2U, parameters.hidden_size, hidden.data());
-    return evaluate_hidden(parameters, linear2_columns, hidden.data());
+    dense(parameters.linear1.data() + hidden_offset * size * 2U,
+          parameters.linear1_bias.data() + hidden_offset, input.data(),
+          size * 2U, parameters.hidden_size, hidden.data());
+    return evaluate_hidden(parameters, linear2_columns, bucket, hidden.data());
 }
 
 // Inputs per nonzero mask in clamp_inputs.
@@ -864,13 +923,12 @@ void half_sums(const std::int16_t* columns, const std::int16_t* input,
     }
 }
 
-// Exact first-layer sums of `count` active inputs, in int32 partials of at
-// most `chunk` products flushed into int64 totals (each pair product is
-// below 2^31, so no step overflows).
-void chunked_sums(const IntegerNetwork& network, const std::int16_t* input,
-                  const std::uint16_t* active, std::size_t count,
-                  std::int64_t* totals) noexcept {
-    const std::int16_t* columns = network.linear1_columns.data();
+// Exact first-layer sums of `count` active inputs over one bucket's
+// `columns`, in int32 partials of at most `chunk` products flushed into
+// int64 totals (each pair product is below 2^31, so no step overflows).
+void chunked_sums(const IntegerNetwork& network, const std::int16_t* columns,
+                  const std::int16_t* input, const std::uint16_t* active,
+                  std::size_t count, std::int64_t* totals) noexcept {
     constexpr auto kColumn = IntegerNetwork::kColumn;
     for (std::size_t start = 0; start < count; start += network.chunk) {
         const auto end = std::min(count, start + network.chunk);
@@ -919,9 +977,12 @@ float evaluate_integer_accumulator(const NetworkParameters& parameters,
         input.data() + size, size, active.data(), first_count);
 
     constexpr auto kColumn = IntegerNetwork::kColumn;
+    const auto bucket = accumulator_bucket(parameters, accumulator);
+    const std::int16_t* columns =
+        network.linear1_columns.data() + bucket * 2U * size * kColumn;
     std::array<std::int64_t, kColumn> totals{};
     if (network.modular_halves) {
-        const std::int16_t* columns = network.linear1_columns.data();
+        const auto& half_low = network.half_low[bucket];
         alignas(64) std::array<std::uint32_t, kColumn> first;
         alignas(64) std::array<std::uint32_t, kColumn> second;
         half_sums(columns, input.data(), active.data(), first_count,
@@ -931,8 +992,8 @@ float evaluate_integer_accumulator(const NetworkParameters& parameters,
         // A half's true sum s lies in [low, low + width], width < 2^32, so
         // s - low == (s - low) mod 2^32, computed from the wrapped value.
         for (std::size_t row = 0; row < kColumn; ++row) {
-            const auto low0 = network.half_low[0][row];
-            const auto low1 = network.half_low[1][row];
+            const auto low0 = half_low[0][row];
+            const auto low1 = half_low[1][row];
             totals[row] =
                 low0 +
                 static_cast<std::int64_t>(static_cast<std::uint32_t>(
@@ -942,17 +1003,19 @@ float evaluate_integer_accumulator(const NetworkParameters& parameters,
                     second[row] - static_cast<std::uint32_t>(low1)));
         }
     } else {
-        chunked_sums(network, input.data(), active.data(), count,
+        chunked_sums(network, columns, input.data(), active.data(), count,
                      totals.data());
     }
 
+    const float* bias =
+        parameters.linear1_bias.data() + bucket * parameters.hidden_size;
     alignas(64) std::array<float, kHiddenSize> hidden;
     for (std::size_t row = 0; row < parameters.hidden_size; ++row) {
         hidden[row] = static_cast<float>(
-            static_cast<double>(parameters.linear1_bias[row]) +
+            static_cast<double>(bias[row]) +
             static_cast<double>(totals[row]) * network.linear1_unit);
     }
-    return evaluate_hidden(parameters, linear2_columns, hidden.data());
+    return evaluate_hidden(parameters, linear2_columns, bucket, hidden.data());
 }
 
 Score rounded_score(float value) {

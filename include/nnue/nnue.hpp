@@ -25,6 +25,19 @@ inline constexpr std::size_t kMaxAccumulatorSize = 512;
 // Widest supported hidden layer.
 inline constexpr std::size_t kHiddenSize = 32;
 inline constexpr Score kNormalScoreLimit = 10000;
+// Most output buckets (material layer stacks) a v2 network may declare.
+inline constexpr std::size_t kMaxOutputBuckets = 8;
+
+// Output bucket of a position with `non_king_pieces` non-king pieces (the
+// HalfKP feature count of either perspective, i.e. popcount(occupied) - 2):
+// min(buckets - 1, (popcount(occupied) - 1) * buckets / 32). With 8 buckets
+// this is the usual (popcount(occupied) - 1) / 4, so 32 pieces use bucket 7
+// and bare kings bucket 0; a single-bucket (v1) network always uses bucket 0.
+constexpr std::size_t output_bucket(std::size_t non_king_pieces,
+                                    std::size_t buckets) noexcept {
+    const auto bucket = (non_king_pieces + 1U) * buckets / 32U;
+    return bucket < buckets ? bucket : buckets - 1U;
+}
 
 // The model emits normalized evaluator units. output_scale converts those
 // units to the integer runtime score, always from the side-to-move view.
@@ -46,6 +59,18 @@ struct NetworkParameters {
     std::vector<float> linear2_bias;
     std::vector<float> output;
     float output_bias = 0.0F;
+
+    // Output buckets: the dense stack after the shared accumulator (linear1,
+    // linear1_bias, linear2, linear2_bias, output and the output bias) is
+    // replicated per bucket, and evaluation uses the stack of
+    // output_bucket(non-king pieces, output_buckets). Each dense vector above
+    // holds output_buckets copies, bucket-major (bucket b's linear1 starts at
+    // b * hidden_size * 2 * accumulator_size). With one bucket (v1) the
+    // layout is unchanged, output_bias is the output bias and
+    // bucket_output_bias is empty; with more, bucket_output_bias holds one
+    // bias per bucket and output_bias is unused.
+    std::size_t output_buckets = 1;
+    std::vector<float> bucket_output_bias;
 
     // Quantization scales of a v1 weight file (set by WeightFile::load), or
     // 0 when unknown. When every bias/transformer value is exactly

@@ -30,9 +30,11 @@ import torch
 from ..artifacts import validate_artifact_paths
 from ..run_record import build_run_record, continuation_differences
 from .model import model_from_config, validate_training_architecture
-from .packed import NO_RESULT, PHASES, PackedDataset, halfkp_bags, white_material
-from .spec import (ACCUMULATOR_SIZE, FEATURE_COUNT, HIDDEN_SIZE, SUPPORTED_ARCHITECTURES,
-                   describe_architectures)
+from .packed import (NO_RESULT, PHASES, PackedDataset, halfkp_bags, output_buckets,
+                     white_material)
+from .spec import (ACCUMULATOR_SIZE, FEATURE_COUNT, HIDDEN_SIZE, MAX_OUTPUT_BUCKETS,
+                   OUTPUT_BUCKET_FORMULA, SUPPORTED_ARCHITECTURES, describe_architectures,
+                   validate_output_buckets)
 from .train import (DEFAULT_DECISIVE_THRESHOLD, DEFAULT_DECISIVE_WEIGHT, _latest_path,
                     _metrics_path, _publish_torch_and_json, _publish_torch_payloads,
                     _training_loss)
@@ -51,9 +53,13 @@ def _canonical_sha256(value: object) -> str:
 
 def _predict(model, columns):
     white, black, offsets = halfkp_bags(columns["board"])
+    buckets = None
+    if model.output_buckets > 1:
+        # Each row is routed through the stack of its material bucket.
+        buckets = torch.from_numpy(output_buckets(columns["board"], model.output_buckets))
     return model.forward_bags(
         torch.from_numpy(white), torch.from_numpy(black), torch.from_numpy(offsets),
-        torch.from_numpy(columns["side_to_move"].astype(bool))).flatten()
+        torch.from_numpy(columns["side_to_move"].astype(bool)), buckets).flatten()
 
 
 def blended_targets(targets, results, weight: float):
@@ -95,9 +101,9 @@ def train_packed(dataset: Path, checkpoint: Path, *, epochs: int,
                  train_sample_rows: int = DEFAULT_TRAIN_SAMPLE_ROWS,
                  patience: int | None = None, tied_perspectives: bool = False,
                  factorizer: bool = False, weight_decay: float = 0.0,
-                 lr_decay: float = 1.0, resume: bool = False, new_experiment: bool = False,
-                 allow_fixture: bool = False, invocation: list[str] | None = None,
-                 log=None):
+                 lr_decay: float = 1.0, output_buckets: int = 1, resume: bool = False,
+                 new_experiment: bool = False, allow_fixture: bool = False,
+                 invocation: list[str] | None = None, log=None):
     """Train through ``epochs`` epochs, keeping the lowest validation metric."""
     for name, value in (("epochs", epochs), ("batch_size", batch_size),
                         ("train_sample_rows", train_sample_rows)):
@@ -127,6 +133,7 @@ def train_packed(dataset: Path, checkpoint: Path, *, epochs: int,
         raise ValueError("decisive_weight must be finite and at least 1")
     if selection_metric not in {"mse", "mae"}:
         raise ValueError("selection_metric must be mse or mae")
+    validate_output_buckets(output_buckets)
     log = log or (lambda line: None)
 
     dataset = Path(dataset).expanduser().resolve(strict=False)
@@ -162,6 +169,10 @@ def train_packed(dataset: Path, checkpoint: Path, *, epochs: int,
         config["weight_decay"] = weight_decay
     if lr_decay != 1.0:
         config["lr_decay"] = lr_decay
+    if output_buckets != 1:
+        # Absent for one bucket, so single-bucket configs are unchanged.
+        config["output_buckets"] = output_buckets
+        config["output_bucket_formula"] = OUTPUT_BUCKET_FORMULA
     config_hash = _canonical_sha256(config)
     validation_hash = data.file_sha256("validation_index")
     evaluation_config = {"batch_size": batch_size, "metric_version": METRIC_VERSION,
@@ -383,6 +394,11 @@ def main(argv=None) -> int:
     parser.add_argument("--weight-decay", type=float, default=0.0)
     parser.add_argument("--lr-decay", type=float, default=1.0,
                         help="multiply the learning rate by this factor after every epoch")
+    parser.add_argument("--output-buckets", type=int, default=1,
+                        choices=range(1, MAX_OUTPUT_BUCKETS + 1), metavar="N",
+                        help="replicate the dense stack per material bucket "
+                             f"(1 to {MAX_OUTPUT_BUCKETS}; 1 = single v1 stack); "
+                             f"bucket = {OUTPUT_BUCKET_FORMULA}")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--new-experiment", action="store_true")
     args = parser.parse_args(argv)
@@ -401,7 +417,8 @@ def main(argv=None) -> int:
             decisive_threshold=args.decisive_threshold,
             decisive_weight=args.decisive_weight,
             tied_perspectives=args.tied_perspectives, factorizer=args.factorizer,
-            weight_decay=args.weight_decay, lr_decay=args.lr_decay, resume=args.resume,
+            weight_decay=args.weight_decay, lr_decay=args.lr_decay,
+            output_buckets=args.output_buckets, resume=args.resume,
             new_experiment=args.new_experiment,
             invocation=list(sys.argv if argv is None else [sys.argv[0], *argv]),
             log=lambda line: print(line, file=sys.stderr, flush=True))

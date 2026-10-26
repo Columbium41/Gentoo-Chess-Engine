@@ -11,7 +11,7 @@ except ModuleNotFoundError:  # pragma: no cover - exercised by dependency checks
 
 from .spec import (ACCUMULATOR_SIZE, FEATURE_COUNT, FEATURES_PER_KING, HIDDEN_SIZE,
                    MAX_ACCUMULATOR_SIZE, MAX_HIDDEN_SIZE, SUPPORTED_ARCHITECTURES,
-                   describe_architectures)
+                   describe_architectures, validate_output_buckets)
 
 
 _ModuleBase = nn.Module if nn is not None else object
@@ -44,6 +44,13 @@ class NnueModel(_ModuleBase):
     ``white_features`` and ``black_features`` always retain their perspective
     names. ``side_to_move`` selects which accumulator is presented first to
     the dense stack, so the scalar output is from that side's perspective.
+
+    With ``output_buckets = N > 1`` the dense stack is replicated N times:
+    ``linear1`` maps to ``N * hidden`` outputs, ``linear2`` to ``N * hidden``
+    and ``output`` to ``N``, bucket-major, which is exactly the v2 payload
+    layout. Each row uses only the stack of its bucket
+    (``spec.output_bucket`` of its non-king piece count). ``N = 1`` builds the
+    original modules, so initial weights and state dicts are unchanged.
     """
 
     def __init__(
@@ -54,12 +61,16 @@ class NnueModel(_ModuleBase):
         *,
         tied_perspectives: bool = False,
         factorizer: bool = False,
+        output_buckets: int = 1,
     ) -> None:
         if torch is None or nn is None:
             raise RuntimeError("NnueModel requires PyTorch")
         if feature_count < 1 or accumulator_size < 1 or hidden_size < 1:
             raise ValueError("model dimensions must be positive")
+        validate_output_buckets(output_buckets)
         super().__init__()
+        self.hidden_size = hidden_size
+        self.output_buckets = output_buckets
         # The untied path keeps the original construction order so default
         # RNG consumption and initial weights are unchanged.
         self.white_transformer = nn.Embedding(feature_count, accumulator_size)
@@ -72,9 +83,9 @@ class NnueModel(_ModuleBase):
         self.white_bias = nn.Parameter(torch.full((accumulator_size,), 0.5))
         self.black_bias = (self.white_bias if tied_perspectives
                            else nn.Parameter(torch.full((accumulator_size,), 0.5)))
-        self.linear1 = nn.Linear(accumulator_size * 2, hidden_size)
-        self.linear2 = nn.Linear(hidden_size, hidden_size)
-        self.output = nn.Linear(hidden_size, 1)
+        self.linear1 = nn.Linear(accumulator_size * 2, hidden_size * output_buckets)
+        self.linear2 = nn.Linear(hidden_size, hidden_size * output_buckets)
+        self.output = nn.Linear(hidden_size, output_buckets)
         # About 30 active piece features must sum inside the clipped range.
         nn.init.uniform_(self.white_transformer.weight, -0.01, 0.01)
         if not tied_perspectives:
@@ -153,28 +164,53 @@ class NnueModel(_ModuleBase):
             self.black_transformer, self.black_bias, black_features
         )
         first, second = (white, black) if side_to_move else (black, white)
-        return self._dense(first, second)
+        buckets = None
+        if self.output_buckets > 1:
+            counts = torch.tensor([len(row) for row in self._feature_batch(white_features)],
+                                  dtype=torch.long)
+            buckets = self.buckets_from_counts(counts)
+        return self._dense(first, second, buckets)
 
-    def _dense(self, first, second):
+    def buckets_from_counts(self, counts):
+        """Per-row bucket from non-king piece counts (``spec.output_bucket``)."""
+        return torch.clamp((counts.to(torch.long) + 1) * self.output_buckets // 32,
+                           max=self.output_buckets - 1)
+
+    def _dense(self, first, second, buckets=None):
         values = torch.cat((first, second), dim=1)
-        values = self._clipped_relu(self.linear1(values))
-        values = self._clipped_relu(self.linear2(values))
-        return self.output(values)
+        if self.output_buckets == 1:
+            values = self._clipped_relu(self.linear1(values))
+            values = self._clipped_relu(self.linear2(values))
+            return self.output(values)
+        # All stacks are computed and each row keeps its own bucket's slice.
+        rows = torch.arange(values.shape[0], device=values.device)
+        buckets = buckets.to(device=values.device, dtype=torch.long).reshape(-1)
+        shape = (values.shape[0], self.output_buckets, self.hidden_size)
+        values = self._clipped_relu(self.linear1(values).reshape(shape)[rows, buckets])
+        values = self._clipped_relu(self.linear2(values).reshape(shape)[rows, buckets])
+        return self.output(values).gather(1, buckets.reshape(-1, 1))
 
-    def forward_bags(self, white_indices, black_indices, offsets, side_to_move):
+    def forward_bags(self, white_indices, black_indices, offsets, side_to_move,
+                     buckets=None):
         """Batched forward over precomputed ``embedding_bag`` inputs.
 
         Both perspectives share ``offsets`` because they see the same pieces.
         ``side_to_move`` is a boolean tensor (True = white), so one call can
-        mix sides; the result matches ``forward`` row for row.
+        mix sides; the result matches ``forward`` row for row. With output
+        buckets, ``buckets`` gives each row's bucket; when omitted it is
+        derived from the bag sizes (the non-king piece counts).
         """
         white = self._accumulate_bags(self.white_transformer, self.white_bias,
                                       white_indices, offsets)
         black = self._accumulate_bags(self.black_transformer, self.black_bias,
                                       black_indices, offsets)
         white_first = side_to_move.reshape(-1, 1)
+        if self.output_buckets > 1 and buckets is None:
+            ends = torch.cat((offsets[1:], torch.tensor([white_indices.numel()],
+                                                        dtype=offsets.dtype)))
+            buckets = self.buckets_from_counts(ends - offsets)
         return self._dense(torch.where(white_first, white, black),
-                           torch.where(white_first, black, white))
+                           torch.where(white_first, black, white), buckets)
 
 
 def model_from_config(config) -> "NnueModel":
@@ -184,6 +220,7 @@ def model_from_config(config) -> "NnueModel":
         int(config["hidden_size"]),
         tied_perspectives=bool(config.get("tied_perspectives", False)),
         factorizer=bool(config.get("factorizer", False)),
+        output_buckets=int(config.get("output_buckets", 1)),
     )
 
 

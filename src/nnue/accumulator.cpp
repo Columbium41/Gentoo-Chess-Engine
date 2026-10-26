@@ -131,6 +131,12 @@ FeatureIndex halfkp_index(chess::Square oriented_king, int relative_color,
         static_cast<std::size_t>(oriented_square));
 }
 
+// popcount(occupied) - 2: the non-king pieces of a position with both kings.
+std::uint8_t count_non_king_pieces(const chess::Position& position) noexcept {
+    const auto pieces = std::popcount(position.occupancy());
+    return static_cast<std::uint8_t>(pieces >= 2 ? pieces - 2 : 0);
+}
+
 // Most feature deltas of one move for one perspective: a promotion capture
 // removes two features and adds one; castling moves the rook only (the king
 // move rebuilds its own perspective).
@@ -331,6 +337,7 @@ bool Accumulator::same_features(const FeatureList& lhs,
 
 void Accumulator::reserve_snapshots(std::size_t count) {
     stack_kings_.reserve(count);
+    stack_pieces_.reserve(count);
     if (integer_ != nullptr) {
         stack_integers_.reserve(count * 2U * accumulator_size_);
     } else {
@@ -429,6 +436,7 @@ void Accumulator::rebuild(const chess::Position& position) {
 void Accumulator::rebuild_unreserved(const chess::Position& position) {
     require_live_network();
     depth_ = 0;
+    root_pieces_ = count_non_king_pieces(position);
     for (const auto perspective : {chess::Color::White, chess::Color::Black}) {
         const auto index = perspective_index(perspective);
         rebuild_perspective(index, collect_features(position, perspective));
@@ -439,6 +447,7 @@ void Accumulator::update(const chess::Position& before, chess::Move move,
                          const chess::Position& after) {
     require_live_network();
     (void)move;
+    current_pieces() = count_non_king_pieces(after);
     if (depth_ > 0U) {
         // Stack slots keep no feature lists to diff against: rebuild.
         for (const auto perspective :
@@ -492,6 +501,7 @@ void Accumulator::update(const chess::Position& after, chess::Move move,
         // First visit to this depth; allocates only beyond the reserved
         // capacity, which search never exceeds.
         stack_kings_.emplace_back();
+        stack_pieces_.emplace_back();
         if (integer_ != nullptr) {
             stack_integers_.resize(stack_integers_.size() + width);
         } else {
@@ -501,6 +511,7 @@ void Accumulator::update(const chess::Position& after, chess::Move move,
     // The child slot starts from the parent's king squares; its values are
     // written from the parent's values plus the delta in apply_move.
     stack_kings_[depth_] = current_kings();
+    stack_pieces_[depth_] = count_non_king_pieces(after);
     ++depth_;
     apply_move(after, move, state, false, true);
 }
@@ -515,6 +526,7 @@ void Accumulator::restore(const chess::Position& before, chess::Move move,
     }
     // No matching StateInfo update (e.g. after the Position-pair overload):
     // apply the reverse delta.
+    root_pieces_ = count_non_king_pieces(before);
     apply_move(before, move, state, true, false);
 }
 
@@ -682,6 +694,9 @@ void Accumulator::apply_move(const chess::Position& position,
 
 bool Accumulator::equals_rebuild(const chess::Position& position) const {
     if (network_ == nullptr || network_identity_.expired()) {
+        return false;
+    }
+    if (non_king_pieces() != count_non_king_pieces(position)) {
         return false;
     }
     // Computed into locals rather than a copied Accumulator so the check

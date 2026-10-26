@@ -8,6 +8,7 @@ import math
 from pathlib import Path
 
 from .format import validate_runtime_load
+from .spec import OUTPUT_BUCKET_FORMULA
 
 
 NETWORK_MANIFEST_VERSION = 1
@@ -113,6 +114,14 @@ def verify_network_manifest(
                 score_contract.get("uci_cp_conversion") != "none" or not inverse_ok):
             raise ValueError("network manifest score contract is incomplete or inconsistent")
     expected_layers = [header.accumulator_size * 2, header.hidden_size, header.hidden_size, 1]
+    # v2 (output buckets) manifests record the count and formula; v1 ones
+    # have neither key.
+    if header.output_buckets > 1:
+        if (architecture.get("output_buckets") != header.output_buckets or
+                architecture.get("output_bucket_formula") != OUTPUT_BUCKET_FORMULA):
+            raise ValueError("network manifest output buckets do not match network file")
+    elif "output_buckets" in architecture or "output_bucket_formula" in architecture:
+        raise ValueError("network manifest output buckets do not match network file")
     if (weight_format.get("magic") != header.magic.decode("ascii") or
             weight_format.get("version") != header.version or
             weight_format.get("header_size") != header.header_size or
@@ -143,6 +152,8 @@ def verify_network_manifest(
     ):
         if not fixture and config.get(name) != expected:
             raise ValueError(f"network manifest training {name} does not match architecture")
+    if not fixture and config.get("output_buckets", 1) != header.output_buckets:
+        raise ValueError("network manifest training output_buckets does not match architecture")
     run_record = training.get("run_record")
     if run_record is not None and (
         not isinstance(run_record, dict) or run_record.get("run_record_version") != 1 or

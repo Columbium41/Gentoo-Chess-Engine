@@ -145,10 +145,11 @@ std::size_t transformer_count(const NetworkParameters& parameters) {
 }
 
 std::size_t dense_count(const NetworkParameters& parameters) {
-    return parameters.hidden_size * parameters.accumulator_size * 2U +
-           parameters.hidden_size +
-           parameters.hidden_size * parameters.hidden_size +
-           parameters.hidden_size + parameters.hidden_size + 1U;
+    return parameters.output_buckets *
+           (parameters.hidden_size * parameters.accumulator_size * 2U +
+            parameters.hidden_size +
+            parameters.hidden_size * parameters.hidden_size +
+            parameters.hidden_size + parameters.hidden_size + 1U);
 }
 
 void validate_scale(float scale, const char* name) {
@@ -223,7 +224,8 @@ WeightFileMetadata parse_metadata(std::span<const std::uint8_t> bytes,
     std::size_t offset = kWeightFileMagic.size();
     WeightFileMetadata metadata;
     metadata.version = read_u16(header, offset);
-    if (metadata.version != kWeightFileVersion) {
+    if (metadata.version != kWeightFileVersion &&
+        metadata.version != kWeightFileBucketedVersion) {
         malformed(path, "unsupported version");
     }
     metadata.header_size = read_u16(header, offset);
@@ -240,7 +242,10 @@ WeightFileMetadata parse_metadata(std::span<const std::uint8_t> bytes,
     metadata.hidden_size = read_u16(header, offset);
     metadata.transformer_bits = header[offset++];
     metadata.dense_bits = header[offset++];
-    offset += 2U;
+    // Reserved in v1 (ignored there, as before); the bucket count in v2.
+    const auto bucket_field = read_u16(header, offset);
+    metadata.output_buckets =
+        metadata.version == kWeightFileBucketedVersion ? bucket_field : 1U;
     metadata.scales.transformer = read_f32(header, offset);
     metadata.scales.dense = read_f32(header, offset);
     metadata.output_scale = read_f32(header, offset);
@@ -268,6 +273,14 @@ WeightFileMetadata parse_metadata(std::span<const std::uint8_t> bytes,
                             " (supported: 1 to " +
                             std::to_string(kHiddenSize) + ")");
     }
+    if (metadata.version == kWeightFileBucketedVersion &&
+        (metadata.output_buckets < 2U ||
+         metadata.output_buckets > kMaxOutputBuckets)) {
+        malformed(path, "unsupported version 2 output bucket count " +
+                            std::to_string(metadata.output_buckets) +
+                            " (supported: 2 to " +
+                            std::to_string(kMaxOutputBuckets) + ")");
+    }
     if (!std::isfinite(metadata.scales.transformer) ||
         metadata.scales.transformer <= 0.0F ||
         !std::isfinite(metadata.scales.dense) || metadata.scales.dense <= 0.0F ||
@@ -279,6 +292,7 @@ WeightFileMetadata parse_metadata(std::span<const std::uint8_t> bytes,
     dimensions.feature_count = metadata.feature_count;
     dimensions.accumulator_size = metadata.accumulator_size;
     dimensions.hidden_size = metadata.hidden_size;
+    dimensions.output_buckets = metadata.output_buckets;
     const auto expected_payload =
         (transformer_count(dimensions) + dense_count(dimensions)) * 2U;
     if (metadata.payload_size != expected_payload) {
@@ -313,6 +327,7 @@ NetworkParameters WeightFile::load(const std::filesystem::path& path) {
     parameters.feature_count = metadata.feature_count;
     parameters.accumulator_size = metadata.accumulator_size;
     parameters.hidden_size = metadata.hidden_size;
+    parameters.output_buckets = metadata.output_buckets;
     parameters.output_scale = metadata.output_scale;
     parameters.transformer_scale = metadata.scales.transformer;
     parameters.dense_scale = metadata.scales.dense;
@@ -333,23 +348,27 @@ NetworkParameters WeightFile::load(const std::filesystem::path& path) {
     parameters.black_transformer =
         read_values(payload, offset, transformer_size,
                     metadata.scales.transformer);
+    const auto buckets = parameters.output_buckets;
+    const auto hidden = buckets * parameters.hidden_size;
     parameters.linear1 = read_values(
-        payload, offset, parameters.hidden_size * parameters.accumulator_size * 2U,
+        payload, offset, hidden * parameters.accumulator_size * 2U,
         metadata.scales.dense);
     parameters.linear1_bias =
-        read_values(payload, offset, parameters.hidden_size,
-                    metadata.scales.dense);
+        read_values(payload, offset, hidden, metadata.scales.dense);
     parameters.linear2 = read_values(
-        payload, offset, parameters.hidden_size * parameters.hidden_size,
+        payload, offset, hidden * parameters.hidden_size,
         metadata.scales.dense);
     parameters.linear2_bias =
-        read_values(payload, offset, parameters.hidden_size,
-                    metadata.scales.dense);
+        read_values(payload, offset, hidden, metadata.scales.dense);
     parameters.output =
-        read_values(payload, offset, parameters.hidden_size,
-                    metadata.scales.dense);
-    parameters.output_bias =
-        read_scaled_i16(payload, offset, metadata.scales.dense);
+        read_values(payload, offset, hidden, metadata.scales.dense);
+    if (buckets == 1U) {
+        parameters.output_bias =
+            read_scaled_i16(payload, offset, metadata.scales.dense);
+    } else {
+        parameters.bucket_output_bias =
+            read_values(payload, offset, buckets, metadata.scales.dense);
+    }
     if (offset != payload.size()) {
         malformed(path, "payload decoding did not consume all data");
     }
@@ -384,11 +403,17 @@ void WeightFile::save(const std::filesystem::path& path,
     append_values(payload, parameters.linear2, scales.dense);
     append_values(payload, parameters.linear2_bias, scales.dense);
     append_values(payload, parameters.output, scales.dense);
-    append_i16(payload, quantize(parameters.output_bias, scales.dense));
+    const bool bucketed = parameters.output_buckets > 1U;
+    if (bucketed) {
+        append_values(payload, parameters.bucket_output_bias, scales.dense);
+    } else {
+        append_i16(payload, quantize(parameters.output_bias, scales.dense));
+    }
 
     std::vector<std::uint8_t> bytes;
     bytes.insert(bytes.end(), kWeightFileMagic.begin(), kWeightFileMagic.end());
-    append_u16(bytes, kWeightFileVersion);
+    append_u16(bytes,
+               bucketed ? kWeightFileBucketedVersion : kWeightFileVersion);
     append_u16(bytes, kWeightFileHeaderSize);
     append_u32(bytes, kHalfKpFeatureLayoutId);
     append_u32(bytes, static_cast<std::uint32_t>(parameters.feature_count));
@@ -396,7 +421,9 @@ void WeightFile::save(const std::filesystem::path& path,
     append_u16(bytes, static_cast<std::uint16_t>(parameters.hidden_size));
     bytes.push_back(16);
     bytes.push_back(16);
-    append_u16(bytes, 0);
+    append_u16(bytes, bucketed ? static_cast<std::uint16_t>(
+                                     parameters.output_buckets)
+                               : std::uint16_t{0});
     append_f32(bytes, scales.transformer);
     append_f32(bytes, scales.dense);
     append_f32(bytes, parameters.output_scale);
