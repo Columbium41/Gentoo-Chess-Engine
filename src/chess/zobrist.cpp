@@ -1,5 +1,7 @@
 #include "chess/zobrist.hpp"
 
+#include <bit>
+
 #include "chess/position.hpp"
 
 namespace chess {
@@ -63,6 +65,21 @@ std::uint64_t compute_zobrist(const Position& position) {
     }
     if (position.side_to_move() == Color::Black) {
         key ^= keys.side_to_move;
+    }
+    return key;
+}
+
+std::uint64_t compute_pawn_zobrist(const Position& position) {
+    const auto& keys = zobrist_keys();
+    std::uint64_t key = 0;
+    constexpr auto pawn = static_cast<std::size_t>(PieceType::Pawn) - 1U;
+    for (const auto color : {Color::White, Color::Black}) {
+        auto pawns = position.pieces(color, PieceType::Pawn);
+        while (pawns != 0U) {
+            const auto square = static_cast<Square>(std::countr_zero(pawns));
+            pawns &= pawns - 1U;
+            key ^= keys.pieces[color_index(color)][pawn][square];
+        }
     }
     return key;
 }

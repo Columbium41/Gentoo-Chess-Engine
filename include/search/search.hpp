@@ -13,6 +13,7 @@
 #include "chess/position.hpp"
 #include "eval/evaluator.hpp"
 #include "nnue/accumulator.hpp"
+#include "search/correction_history.hpp"
 #include "search/move_ordering.hpp"
 #include "search/search_limits.hpp"
 #include "search/transposition_table.hpp"
@@ -38,6 +39,28 @@ struct SearchResult {
     std::uint32_t lmr_reductions = 0;
     std::uint32_t futility_prunes = 0;
     std::uint32_t razor_prunes = 0;
+    // Diagnostics only (not part of search_equivalence goldens): null-move
+    // fail-highs that ran a verification search, quiet moves skipped by late
+    // move pruning, and moves skipped by main-search SEE pruning.
+    std::uint32_t null_move_verifications = 0;
+    std::uint32_t late_move_prunes = 0;
+    std::uint32_t see_prunes = 0;
+    // Diagnostics only (not part of search_equivalence goldens): reduced
+    // captures/promotions, and LMR fail-high re-searches whose depth was
+    // raised (deeper) or lowered (shallower) by one ply.
+    std::uint32_t lmr_capture_reductions = 0;
+    std::uint32_t lmr_deeper_researches = 0;
+    std::uint32_t lmr_shallower_researches = 0;
+    // Diagnostics only (not part of search_equivalence goldens): quiet moves
+    // skipped by continuation-history pruning; singular-extension tests
+    // (excluded-move searches) and their outcomes: single (+1) and double
+    // (+2) extensions, multi-cut returns, and negative (-1) extensions.
+    std::uint32_t history_prunes = 0;
+    std::uint32_t singular_searches = 0;
+    std::uint32_t singular_extensions = 0;
+    std::uint32_t double_extensions = 0;
+    std::uint32_t multi_cuts = 0;
+    std::uint32_t negative_extensions = 0;
     // Diagnostics only (not part of search_equivalence goldens): quiescence
     // nodes, those entered in check, the deepest quiescence ply, and the
     // deepest ply reached by any node (selective depth).
@@ -49,6 +72,45 @@ struct SearchResult {
 };
 
 SearchResult search(chess::Position position, const SearchLimits& limits);
+
+// Late-move reduction inputs for one move (exposed for tests).
+struct LateMoveReductionInput {
+    int depth = 0;
+    // 0-based position of the move in the node's ordered move list.
+    int move_index = 0;
+    // Not a capture and not a promotion.
+    bool quiet = true;
+    // Expected cut node (see negamax in search.cpp).
+    bool cut_node = false;
+    // The node is, or its TT entry says it was, on the principal variation.
+    bool tt_pv = false;
+    bool improving = false;
+    // The node's TT move is a capture (quiet moves only).
+    bool tt_move_capture = false;
+    // The move is one of this ply's killers (quiet moves only).
+    bool killer = false;
+    // Combined quiet history of the move (butterfly + continuation, see
+    // quiet_history), in [-kQuietHistoryMax, kQuietHistoryMax] (quiet moves
+    // only).
+    int history = 0;
+    bool gives_check = false;
+};
+
+// Plies to reduce an eligible late move by, in [0, depth - 2]. Computed in
+// 1/1024-ply units and rounded to the nearest ply:
+//   base = log table (quiet) or log table - 1 (capture/promotion)
+//   + cut_node - tt_pv + !improving - gives_check
+//   quiet only: + tt_move_capture - killer - history / (kQuietHistoryMax / 2)
+// so a move at the combined history bound recovers two plies.
+int late_move_reduction(const LateMoveReductionInput& input) noexcept;
+
+// Exposed for tests: runs one zero-window (beta - 1, beta) search node at ply
+// 1 of `position` at `depth` with `excluded` skipped, exactly as a
+// singular-extension search runs it, against `table` (fresh history tables,
+// classical evaluation). Returns the node's score.
+Score excluded_move_search(const chess::Position& position,
+                           chess::Move excluded, int depth, Score beta,
+                           TranspositionTable& table);
 
 // Upper bound for SearchController::set_threads (the UCI Threads maximum).
 inline constexpr std::size_t kMaxSearchThreads = 64;
@@ -66,11 +128,16 @@ public:
     void set_evaluator(const eval::Evaluator* evaluator) noexcept;
     void resize_transposition_table(std::size_t megabytes);
     void clear_transposition_table();
-    // Quiet-move history persists across searches (halved at the start of
-    // each one when kHistoryAging is on); clear_history resets the main and
-    // helper tables (ucinewgame). Call only while no search is running.
+    // Butterfly, continuation and capture history persist across searches
+    // (halved at the start of each one when kHistoryAging is on), and pawn
+    // correction history persists unchanged; clear_history resets all of
+    // them for the main and helper threads (ucinewgame). Call only while no
+    // search is running.
     void clear_history() noexcept;
     const ButterflyHistory& history() const noexcept;
+    const ContinuationHistory& continuation_history() const noexcept;
+    const CaptureHistory& capture_history() const noexcept;
+    const PawnCorrectionHistory& correction_history() const noexcept;
     std::size_t transposition_table_capacity() const noexcept;
     const SearchResult& result() const noexcept;
     // Search threads used by SearchController (1 = the main thread only).
@@ -83,11 +150,16 @@ private:
     chess::Position position_;
     SearchResult result_;
     TranspositionTable transposition_table_;
-    // Main-thread quiet-move history (helpers own theirs).
+    // Main-thread quiet-move, continuation and capture history (helpers own
+    // theirs).
     std::unique_ptr<ButterflyHistory> history_;
+    std::unique_ptr<ContinuationHistory> continuation_history_;
+    std::unique_ptr<CaptureHistory> capture_history_;
+    // Main-thread pawn correction history (helpers own theirs).
+    std::unique_ptr<PawnCorrectionHistory> correction_history_;
     void age_history() noexcept;
     // An evaluator-contract change resets everything a search carries over:
-    // the TT and every thread's quiet-move history.
+    // the TT and every thread's move-ordering and correction history.
     void clear_search_state() noexcept;
     // TT scores are valid only for one evaluator contract: the evaluator
     // object, its generation (setter/assignment), the installed network's
@@ -156,6 +228,9 @@ public:
     // The main thread's quiet-move history; read only while idle.
     const ButterflyHistory& history() const noexcept {
         return storage_.history();
+    }
+    const PawnCorrectionHistory& correction_history() const noexcept {
+        return storage_.correction_history();
     }
     void request_stop();
     void wait();

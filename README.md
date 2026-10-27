@@ -895,3 +895,22 @@ same game count as a sequential run. Keep N within the performance cores
 - **Search ideas:** capture history 419/1175/406 (0.503) was inconclusive
   like improving, ProbCut and IIR; continuation history and singular
   extensions were not run (interrupted).
+
+**Search rework (October 26–27).** Four stages, each implemented in its own
+worktree and tested by SPRT [0, 5] at 8+0.08 (paired openings, F-256-b8 on
+both sides, `--concurrency 3`) against the stage before it:
+
+| Stage | Contents | Result |
+|---|---|---|
+| 1 Foundation | Per-ply search stack; static eval in the TT (low 16 key bits, data-mixed check word); sticky ttPv bit; incremental pawn key and per-thread pawn correction history; TT score refines the pruning eval; `improving` in reverse futility | 400/1223/377 (0.506) vs `build-default-oct25`, inconclusive |
+| 2 Pruning | Reverse futility to depth 8 (`90·(d − improving)`), futility by LMR depth, late move pruning (non-PV), main-search SEE pruning, null move `R = 3 + d/3 + min((eval − β)/200, 3)` with zugzwang verification at depth ≥ 12 | 152/233/29 (0.649) vs stage 1, H1 at 414 |
+| 3 LMR | Cut-node flag; LMR for captures; history, killer, check, improving, ttPv and TT-capture adjustments; deeper/shallower re-search | 360/1255/385 (0.494) vs stage 2, inconclusive |
+| 4 History and singular | Continuation history (1, 2, 4 plies) in ordering, LMR and history pruning; capture history; singular extensions with double/negative extensions and multi-cut | 157/335/64 (0.584) vs stage 3, H1 at 556 |
+
+Stages 1–4 scored 172/208/34 (0.667, H1 at 414) against stage 2, so stage 3
+stays. The merged build `build-default-oct27/` (CTest 31/31, byte-identical
+to the tested stage 4 binary) scored 211/186/17 (0.734, about +177 Elo, H1 at
+414) against `build-default-oct25`. No crashes, illegal moves, forfeits or
+fallbacks in any match. The search golden was regenerated; tactical fixtures
+keep their best moves. Self-play gains usually shrink against other
+opponents; the rating against Stockfish has not been re-measured.

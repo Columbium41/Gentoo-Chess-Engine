@@ -94,6 +94,7 @@ Position Position::copy_without_history() const {
     copy.halfmove_clock_ = halfmove_clock_;
     copy.fullmove_number_ = fullmove_number_;
     copy.key_ = key_;
+    copy.pawn_key_ = pawn_key_;
     return copy;
 }
 
@@ -169,6 +170,7 @@ void Position::set_key(std::uint64_t key) noexcept {
 
 void Position::rebuild_key() {
     key_ = compute_zobrist(*this);
+    pawn_key_ = compute_pawn_zobrist(*this);
 }
 
 void Position::reserve_history(std::size_t capacity) {
@@ -195,6 +197,7 @@ void make_move(Position& position, Move move, StateInfo& state) {
     state.fullmove_number = position.fullmove_number_;
     state.side_to_move = position.side_to_move_;
     state.key = position.key_;
+    state.pawn_key = position.pawn_key_;
     state.history_size = position.history_.size();
     state.repetition_start = position.repetition_start_;
 
@@ -206,6 +209,10 @@ void make_move(Position& position, Move move, StateInfo& state) {
     key ^= keys.castling[position.castling_rights_];
     xor_en_passant_key(key, position.en_passant_square_);
     xor_piece_key(key, state.moving_piece, move.from);
+    auto pawn_key = position.pawn_key_;
+    if (piece_type(state.moving_piece) == PieceType::Pawn) {
+        xor_piece_key(pawn_key, state.moving_piece, move.from);
+    }
 
     position.clear_square(move.from);
 
@@ -222,6 +229,10 @@ void make_move(Position& position, Move move, StateInfo& state) {
     }
     if (state.captured_piece != Piece::Empty) {
         xor_piece_key(key, state.captured_piece, state.captured_square);
+        if (piece_type(state.captured_piece) == PieceType::Pawn) {
+            xor_piece_key(pawn_key, state.captured_piece,
+                          state.captured_square);
+        }
         position.clear_square(state.captured_square);
     }
 
@@ -232,6 +243,10 @@ void make_move(Position& position, Move move, StateInfo& state) {
     }
     position.set_piece(move.to, placed_piece);
     xor_piece_key(key, placed_piece, move.to);
+    if (piece_type(placed_piece) == PieceType::Pawn) {
+        xor_piece_key(pawn_key, placed_piece, move.to);
+    }
+    position.pawn_key_ = pawn_key;
 
     if (move.flag == MoveFlag::Castle) {
         const auto rook_from = rook_from_for_castle(position.side_to_move_, move.to);
@@ -315,6 +330,7 @@ void unmake_move(Position& position, Move move, const StateInfo& state) {
     position.fullmove_number_ = state.fullmove_number;
     position.side_to_move_ = state.side_to_move;
     position.key_ = state.key;
+    position.pawn_key_ = state.pawn_key;
     position.history_.resize(state.history_size);
     position.repetition_start_ = state.repetition_start;
 }

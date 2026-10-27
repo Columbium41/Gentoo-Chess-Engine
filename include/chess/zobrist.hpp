@@ -16,5 +16,7 @@ struct ZobristKeys {
 
 const ZobristKeys& zobrist_keys();
 std::uint64_t compute_zobrist(const Position& position);
+// XOR of the piece keys of every pawn on the board.
+std::uint64_t compute_pawn_zobrist(const Position& position);
 
 }  // namespace chess

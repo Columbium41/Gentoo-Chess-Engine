@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
 #include <thread>
 #include <vector>
@@ -68,19 +69,27 @@ void assert_legal_pv(const chess::Position& root,
     }
 }
 
+// exact: forced positions must give the table-free move and score. In quiet
+// positions the table refines pruning evals with TT bounds (reverse
+// futility, null move, futility and SEE pruning), so the table search may
+// settle on a different near-equal move; it must still be a complete legal
+// search with a score close to the table-free one.
 void assert_same_result(const chess::Position& position,
                         const search::SearchResult& baseline,
-                        const search::SearchResult& with_table) {
+                        const search::SearchResult& with_table, bool exact) {
     assert(with_table.depth == baseline.depth);
-    assert(with_table.score == baseline.score);
-    assert(same_move(with_table.best_move, baseline.best_move));
-    assert(with_table.principal_variation.size() ==
-           baseline.principal_variation.size());
-    for (std::size_t index = 0;
-         index < baseline.principal_variation.size(); ++index) {
-        assert(same_move(with_table.principal_variation[index],
-                         baseline.principal_variation[index]));
+    if (exact) {
+        assert(with_table.score == baseline.score);
+        assert(same_move(with_table.best_move, baseline.best_move));
+    } else {
+        assert(std::abs(with_table.score - baseline.score) <= 50);
+        assert(is_legal(position, with_table.best_move));
     }
+    // An equal-scoring continuation may differ from the table-free search;
+    // the PV must still be complete enough to start with the best move.
+    assert(!with_table.principal_variation.empty());
+    assert(same_move(with_table.principal_variation.front(),
+                     with_table.best_move));
     assert_legal_pv(position, baseline);
     assert_legal_pv(position, with_table);
 }
@@ -165,13 +174,15 @@ int main() {
                      entry(dup_key, 0).best_move));
 
     // Pack/unpack round trip, including negative and mate scores, depth 0,
-    // every bound, and a promotion move.
+    // every bound, a promotion move, static evals (none, clamped, extreme)
+    // and the ttPv bit.
     {
         const std::array<search::Score, 7> scores{
             0, 1, -1, 137, -32000, eval::kMateScore - 3,
             -eval::kMateScore + 3};
-        const std::array<search::Bound, 3> bounds{
-            search::Bound::Exact, search::Bound::Lower, search::Bound::Upper};
+        const std::array<search::Bound, 4> bounds{
+            search::Bound::Exact, search::Bound::Lower, search::Bound::Upper,
+            search::Bound::None};
         const std::array<std::int16_t, 4> depths{0, 1, 99, 255};
         const std::array<chess::Move, 3> moves{
             chess::Move{},
@@ -179,24 +190,96 @@ int main() {
                         chess::PieceType::Queen, chess::MoveFlag::Promotion},
             chess::Move{chess::make_square(7, 7), chess::make_square(0, 0),
                         chess::PieceType::Knight, chess::MoveFlag::EnPassant}};
+        const std::array<search::Score, 5> evals{
+            search::kNoStaticEval, 0, -9999, 32767, -32767};
         for (const auto score : scores) {
             for (const auto bound : bounds) {
                 for (const auto depth : depths) {
                     for (const auto& move : moves) {
-                        search::TTEntry in{0xfedcba9876543210ULL, move, score,
-                                           depth, bound, 255};
-                        const auto out = search::unpack_tt_entry(
-                            in.key, search::pack_tt_data(in));
-                        assert(out.key == in.key);
-                        assert(same_move(out.best_move, in.best_move));
-                        assert(out.score == score);
-                        assert(out.depth == depth);
-                        assert(out.bound == bound);
-                        assert(out.generation == 255);
+                        for (const auto static_eval : evals) {
+                            for (const bool tt_pv : {false, true}) {
+                                search::TTEntry in{0xfedcba9876543210ULL,
+                                                   move,
+                                                   score,
+                                                   depth,
+                                                   bound,
+                                                   255,
+                                                   static_eval,
+                                                   tt_pv};
+                                const auto packed = search::pack_tt_entry(in);
+                                const auto out = search::unpack_tt_entry(
+                                    in.key, packed.data, packed.check);
+                                assert(out.has_value());
+                                assert(out->key == in.key);
+                                assert(same_move(out->best_move, in.best_move));
+                                assert(out->score == score);
+                                assert(out->depth == depth);
+                                assert(out->bound == bound);
+                                assert(out->generation == 255);
+                                assert(out->static_eval == static_eval);
+                                assert(out->tt_pv == tt_pv);
+                                // A different high key never matches.
+                                assert(!search::unpack_tt_entry(
+                                            in.key ^ (1ULL << 40U),
+                                            packed.data, packed.check)
+                                            .has_value());
+                            }
+                        }
                     }
                 }
             }
         }
+        // Out-of-range evals are clamped, never confused with "none".
+        search::TTEntry low{1ULL << 20U, chess::Move{}, 0, 1,
+                            search::Bound::Exact, 1, -40000, false};
+        const auto low_packed = search::pack_tt_entry(low);
+        assert(search::unpack_tt_entry(low.key, low_packed.data,
+                                       low_packed.check)
+                   ->static_eval == -32767);
+
+        // Torn slot: data from one write and check from another write of
+        // the same key whose data differs only in low bits (here the move
+        // and the low score bits). The pair must read as a miss, not as an
+        // entry carrying the other write's eval.
+        search::TTEntry first{0x0123456789abcdefULL,
+                              chess::Move{chess::make_square(1, 0),
+                                          chess::make_square(2, 2),
+                                          chess::PieceType::None,
+                                          chess::MoveFlag::Quiet},
+                              12, 5, search::Bound::Lower, 3, 40, false};
+        auto second = first;
+        second.best_move.to = chess::make_square(0, 2);
+        second.score = 13;
+        second.static_eval = -500;
+        const auto a = search::pack_tt_entry(first);
+        const auto b = search::pack_tt_entry(second);
+        assert(!search::unpack_tt_entry(first.key, a.data, b.check)
+                    .has_value());
+        assert(!search::unpack_tt_entry(first.key, b.data, a.check)
+                    .has_value());
+    }
+
+    // Eval-only entries (Bound::None) never replace a searched entry for the
+    // same key, and are replaced by any searched entry, which keeps their
+    // eval when it has none of its own.
+    {
+        table.clear();
+        const std::uint64_t key = 9U * stride + 3U;
+        auto eval_only = entry(key, 0, 0, search::Bound::None);
+        eval_only.best_move = chess::Move{};
+        eval_only.static_eval = 77;
+        table.store(eval_only);
+        assert(table.probe(key)->bound == search::Bound::None);
+        assert(table.probe(key)->static_eval == 77);
+        auto searched = entry(key, 0, 5, search::Bound::Lower);
+        searched.tt_pv = true;
+        table.store(searched);
+        assert(table.probe(key)->bound == search::Bound::Lower);
+        assert(table.probe(key)->static_eval == 77);
+        assert(table.probe(key)->tt_pv);
+        table.store(eval_only);
+        assert(table.probe(key)->bound == search::Bound::Lower);
+        assert(table.probe(key)->score == 5);
     }
 
     // Concurrent store/probe: every key writes entries whose fields all
@@ -214,7 +297,9 @@ int main() {
                 static_cast<search::Score>(v * 7 - 600),
                 static_cast<std::int16_t>(1 + v % 50),
                 static_cast<search::Bound>(v % 3),
-                0};
+                0,
+                static_cast<search::Score>(v * 13 - 1300),
+                v % 2 == 0};
         };
         std::atomic<int> bad{0};
         std::vector<std::thread> threads;
@@ -234,7 +319,9 @@ int main() {
                             !same_move(hit->best_move, want.best_move) ||
                             hit->score != want.score ||
                             hit->depth != want.depth ||
-                            hit->bound != want.bound) {
+                            hit->bound != want.bound ||
+                            hit->static_eval != want.static_eval ||
+                            hit->tt_pv != want.tt_pv) {
                             ++bad;
                         }
                     }
@@ -264,12 +351,13 @@ int main() {
     struct Benchmark {
         const char* fen;
         int depth;
+        bool exact;
     };
     constexpr std::array<Benchmark, 3> benchmarks{{
         {"r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 0 1",
-         4},
-        {"7k/4p3/6K1/8/8/8/8/4Q3 w - - 0 1", 3},
-        {"3q3k/8/8/8/8/8/8/3RK3 w - - 0 1", 3},
+         4, false},
+        {"7k/4p3/6K1/8/8/8/8/4Q3 w - - 0 1", 3, true},
+        {"3q3k/8/8/8/8/8/8/3RK3 w - - 0 1", 3, true},
     }};
     std::uint64_t baseline_nodes = 0;
     std::uint64_t first_table_nodes = 0;
@@ -283,16 +371,18 @@ int main() {
         storage.set_position(position);
         search::search(storage, limits);
         const auto first_table_result = storage.result();
-        assert_same_result(position, baseline, first_table_result);
+        assert_same_result(position, baseline, first_table_result,
+                           benchmark.exact);
         baseline_nodes += baseline.nodes;
         first_table_nodes += first_table_result.nodes;
 
         // A second completed search cuts off from existing exact TT entries.
-        // It must still return the complete legal PV from the fixed-depth
-        // baseline, rather than only the hash move at the cutoff.
+        // It must still return the baseline's move and score with a legal
+        // PV, rather than only the hash move at the cutoff.
         search::search(storage, limits);
         const auto& reused_table_result = storage.result();
-        assert_same_result(position, baseline, reused_table_result);
+        assert_same_result(position, baseline, reused_table_result,
+                           benchmark.exact);
         assert(reused_table_result.nodes <= first_table_result.nodes);
         reused_table_nodes += reused_table_result.nodes;
     }

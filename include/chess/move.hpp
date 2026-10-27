@@ -33,6 +33,7 @@ struct StateInfo {
     std::uint16_t fullmove_number = 1;
     Color side_to_move = Color::White;
     std::uint64_t key = 0;
+    std::uint64_t pawn_key = 0;
     std::size_t history_size = 0;
     std::size_t repetition_start = 0;
 };

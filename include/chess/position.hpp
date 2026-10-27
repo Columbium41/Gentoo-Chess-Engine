@@ -33,6 +33,9 @@ public:
     std::uint16_t halfmove_clock() const noexcept;
     std::uint16_t fullmove_number() const noexcept;
     std::uint64_t key() const noexcept;
+    // Zobrist key of the pawns alone (both colours; no side to move,
+    // castling or en passant), maintained incrementally by make/unmake.
+    std::uint64_t pawn_key() const noexcept;
     const std::vector<std::uint64_t>& history() const noexcept;
 
     std::string fen() const;
@@ -46,6 +49,7 @@ public:
     void set_halfmove_clock(std::uint16_t clock) noexcept;
     void set_fullmove_number(std::uint16_t number) noexcept;
     void set_key(std::uint64_t key) noexcept;
+    // Recomputes both the full key and the pawn key from the board.
     void rebuild_key();
     void reserve_history(std::size_t capacity);
     void initialize_history();
@@ -65,6 +69,7 @@ private:
     std::uint16_t halfmove_clock_ = 0;
     std::uint16_t fullmove_number_ = 1;
     std::uint64_t key_ = 0;
+    std::uint64_t pawn_key_ = 0;
     std::vector<std::uint64_t> history_;
     std::size_t repetition_start_ = 0;
 };
@@ -117,6 +122,10 @@ inline std::uint16_t Position::halfmove_clock() const noexcept {
 
 inline std::uint64_t Position::key() const noexcept {
     return key_;
+}
+
+inline std::uint64_t Position::pawn_key() const noexcept {
+    return pawn_key_;
 }
 
 }  // namespace chess

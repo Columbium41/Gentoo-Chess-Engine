@@ -137,7 +137,6 @@ int main() {
     // out-of-window paths while the EPD assertions protect tactical results.
     assert(total_pvs_researches > 0U);
     assert(total_aspiration_researches > 0U);
-    assert(total_null_move_cutoffs > 0U);
     assert(total_futility_prunes > 0U);
     assert(total_razor_prunes > 0U);
     assert(total_nodes < 50'000U);
@@ -151,4 +150,64 @@ int main() {
         std::get<chess::Position>(quiet_position_result), quiet_limits);
     assert(quiet_result.lmr_reductions > 0U);
     assert(!quiet_result.principal_variation.empty());
+
+    // Stage 2 pruning at a middlegame depth: null move (eval >= beta,
+    // R = 3 + depth/3 + min((eval - beta)/200, 3)), late move pruning,
+    // main-search SEE pruning and futility by predicted LMR depth all fire,
+    // and the result stays a complete legal search.
+    {
+        const auto parsed = chess::parse_fen(
+            "r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - "
+            "0 1");
+        assert(std::holds_alternative<chess::Position>(parsed));
+        const auto& position = std::get<chess::Position>(parsed);
+        search::SearchLimits limits;
+        limits.depth = 8;
+        const auto result = search::search(position, limits);
+        assert(result.depth == 8);
+        assert(result.null_move_cutoffs > 0U);
+        assert(result.late_move_prunes > 0U);
+        assert(result.see_prunes > 0U);
+        assert(result.futility_prunes > 0U);
+        assert(!result.principal_variation.empty());
+        assert_legal_pv(position, result);
+    }
+
+    // Null-move verification (depth >= 12): the zugzwang-prone endgame
+    // 1. Rf1! still has a pass available to White (the rook), so deep
+    // null-move fail-highs are re-searched without null moves.
+    {
+        const auto parsed =
+            chess::parse_fen("8/8/p1p5/1p5p/1P5p/8/PPP2K1p/4R1rk w - - 0 1");
+        assert(std::holds_alternative<chess::Position>(parsed));
+        const auto& position = std::get<chess::Position>(parsed);
+        search::SearchLimits limits;
+        limits.depth = 16;
+        const auto result = search::search(position, limits);
+        assert(result.null_move_verifications > 0U);
+        assert(uci_move(result.best_move) == "e1f1");
+        assert_legal_pv(position, result);
+    }
+
+    // Stage 3 late-move reductions at a middlegame depth: captures are
+    // reduced too, and reduced fail-highs are re-searched one ply deeper or
+    // shallower depending on how far they beat the best score.
+    {
+        const auto parsed = chess::parse_fen(
+            "r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - "
+            "0 1");
+        assert(std::holds_alternative<chess::Position>(parsed));
+        const auto& position = std::get<chess::Position>(parsed);
+        search::SearchLimits limits;
+        limits.depth = 10;
+        const auto result = search::search(position, limits);
+        assert(result.depth == 10);
+        assert(result.lmr_reductions > 0U);
+        assert(result.lmr_capture_reductions > 0U);
+        assert(result.lmr_capture_reductions < result.lmr_reductions);
+        assert(result.lmr_deeper_researches > 0U);
+        assert(result.lmr_shallower_researches > 0U);
+        assert(!result.principal_variation.empty());
+        assert_legal_pv(position, result);
+    }
 }

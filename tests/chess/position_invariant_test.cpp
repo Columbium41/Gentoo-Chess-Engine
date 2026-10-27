@@ -245,9 +245,71 @@ void assert_quiescence_generation() {
     assert(!stalemate_has_legal_moves);
 }
 
+// Walks every legal line to `depth` plies and checks that the incremental
+// pawn key equals a from-scratch recomputation after each make and unmake.
+// Returns the number of moves that changed the pawn key.
+std::uint64_t walk_pawn_keys(chess::Position& position, int depth) {
+    assert(position.pawn_key() == chess::compute_pawn_zobrist(position));
+    if (depth == 0) {
+        return 0;
+    }
+    std::uint64_t changed = 0;
+    const auto moves = chess::generate_legal_moves(position);
+    for (std::uint16_t index = 0; index < moves.size; ++index) {
+        const auto before = position.pawn_key();
+        const auto full_before = position.key();
+        chess::StateInfo state;
+        chess::make_move(position, moves.moves[index], state);
+        assert(position.pawn_key() == chess::compute_pawn_zobrist(position));
+        assert(position.key() == chess::compute_zobrist(position));
+        if (position.pawn_key() != before) {
+            ++changed;
+        }
+        changed += walk_pawn_keys(position, depth - 1);
+        chess::unmake_move(position, moves.moves[index], state);
+        assert(position.pawn_key() == before);
+        assert(position.key() == full_before);
+    }
+    return changed;
+}
+
+void assert_pawn_key_is_incremental() {
+    // Castling both ways, en passant, promotions (also capturing ones), and
+    // captures of pawns by pieces and of pieces by pawns.
+    const char* fens[] = {
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        "8/8/8/3pP3/8/8/8/4K2k w - d6 0 1",
+        "r3k2r/1P4P1/8/2pP4/8/8/1p4p1/R3K2R w KQkq c6 0 1",
+        "n1n1k3/1P6/8/8/8/8/6p1/4K2R b K - 0 1",
+    };
+    for (const auto* fen : fens) {
+        auto position = position_from_fen(fen);
+        assert(position.pawn_key() == chess::compute_pawn_zobrist(position));
+        const auto changed = walk_pawn_keys(position, 3);
+        assert(changed > 0U);
+    }
+
+    // Pieces other than pawns never touch the pawn key; a pawn-free board
+    // has key zero, and colour matters.
+    assert(position_from_fen("4k3/8/8/8/8/8/8/R3K3 w Q - 0 1").pawn_key() ==
+           0U);
+    assert(position_from_fen("4k3/8/8/8/4P3/8/8/4K3 w - - 0 1").pawn_key() !=
+           position_from_fen("4k3/8/8/8/4p3/8/8/4K3 w - - 0 1").pawn_key());
+    auto start = chess::Position::startpos();
+    const auto start_pawns = start.pawn_key();
+    const chess::Move knight{chess::make_square(6, 0), chess::make_square(5, 2),
+                             chess::PieceType::None, chess::MoveFlag::Quiet};
+    chess::StateInfo state;
+    chess::make_move(start, knight, state);
+    assert(start.pawn_key() == start_pawns);
+    // copy_without_history keeps the pawn key.
+    assert(start.copy_without_history().pawn_key() == start_pawns);
+}
+
 }  // namespace
 
 int main() {
+    assert_pawn_key_is_incremental();
     assert_round_trip(
         "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1");
     assert_round_trip("8/8/8/3pP3/8/8/8/4K2k w - d6 0 1");

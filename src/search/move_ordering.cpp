@@ -84,10 +84,15 @@ Score move_order_score(const chess::Position& position,
                 cache->known[slot] = true;
             }
         }
+        const int history = capture_history(position, move, state);
         if (exchange >= 0) {
-            return 100'000'000 + exchange;
+            return 100'000'000 +
+                   kCaptureVictimWeight * (captured_value(position, move) +
+                                           promotion_gain(move)) +
+                   history / kCaptureHistoryOrderDivisor;
         }
-        return -10'000'000 + exchange;
+        return -10'000'000 + exchange +
+               history / (4 * kCaptureHistoryOrderDivisor);
     }
     if (move.promotion != chess::PieceType::None) {
         return 95'000'000 + promotion_gain(move);
@@ -100,14 +105,52 @@ Score move_order_score(const chess::Position& position,
             return 89'000'000;
         }
     }
-    if (state.history == nullptr) {
-        return 0;
+    return quiet_history(position, move, state);
+}
+
+std::size_t captured_type_index(const chess::Position& position,
+                                const chess::Move& move) {
+    if (move.flag == chess::MoveFlag::EnPassant) {
+        return static_cast<std::size_t>(chess::PieceType::Pawn);
     }
-    return state.history->table[chess::color_index(position.side_to_move())]
-                               [move.from][move.to];
+    return static_cast<std::size_t>(
+        chess::piece_type(position.piece_at(move.to)));
+}
+
+std::int16_t& capture_entry(CaptureHistory& history,
+                            const chess::Position& position,
+                            const chess::Move& move) {
+    return history.table[static_cast<std::size_t>(position.piece_at(move.from))]
+                        [move.to][captured_type_index(position, move)];
 }
 
 }  // namespace
+
+int quiet_history(const chess::Position& position, const chess::Move& move,
+                  const MoveOrderingState& state) noexcept {
+    int score = 0;
+    if (state.history != nullptr) {
+        score = state.history->table[chess::color_index(
+            position.side_to_move())][move.from][move.to];
+    }
+    const auto piece = static_cast<std::size_t>(position.piece_at(move.from));
+    for (std::size_t index = 0; index < kContinuationPlies; ++index) {
+        if (const auto* row = state.continuation[index]) {
+            const int value = (*row)[piece][move.to];
+            // The 4-ply continuation counts half.
+            score += index == 2 ? value / 2 : value;
+        }
+    }
+    return score;
+}
+
+int capture_history(const chess::Position& position, const chess::Move& move,
+                    const MoveOrderingState& state) noexcept {
+    if (state.capture_history == nullptr) {
+        return 0;
+    }
+    return capture_entry(*state.capture_history, position, move);
+}
 
 void order_moves(const chess::Position& position, chess::MoveList& moves,
                  const MoveOrderingState& state, int ply) {
@@ -236,15 +279,44 @@ void record_quiet_cutoff(const chess::Position& position,
     auto& table =
         state.history->table[chess::color_index(position.side_to_move())];
     const auto bonus = history_bonus(depth);
-    apply_history_bonus(table[move.from][move.to], bonus);
+    const auto update = [&](const chess::Move& quiet, int amount) {
+        apply_history_bonus(table[quiet.from][quiet.to], amount);
+        const auto piece =
+            static_cast<std::size_t>(position.piece_at(quiet.from));
+        for (auto* row : state.continuation) {
+            if (row != nullptr) {
+                apply_history_bonus((*row)[piece][quiet.to], amount);
+            }
+        }
+    };
+    update(move, bonus);
     if constexpr (kHistoryMalus) {
         for (int index = 0; index < searched_quiet_count; ++index) {
-            const auto& quiet = searched_quiets[index];
-            apply_history_bonus(table[quiet.from][quiet.to], -bonus);
+            update(searched_quiets[index], -bonus);
         }
     } else {
         (void)searched_quiets;
         (void)searched_quiet_count;
+    }
+}
+
+void record_capture_cutoff(const chess::Position& position,
+                           const chess::Move* cutoff, int depth,
+                           MoveOrderingState& state,
+                           const chess::Move* searched_captures,
+                           int searched_capture_count) {
+    if (state.capture_history == nullptr) {
+        return;
+    }
+    const auto bonus = history_bonus(depth);
+    if (cutoff != nullptr) {
+        apply_history_bonus(
+            capture_entry(*state.capture_history, position, *cutoff), bonus);
+    }
+    for (int index = 0; index < searched_capture_count; ++index) {
+        apply_history_bonus(capture_entry(*state.capture_history, position,
+                                          searched_captures[index]),
+                            -bonus);
     }
 }
 
@@ -260,6 +332,50 @@ void ButterflyHistory::age() noexcept {
     for (auto& side : table) {
         for (auto& from : side) {
             for (auto& entry : from) {
+                entry = static_cast<std::int16_t>(entry / 2);
+            }
+        }
+    }
+}
+
+}  // namespace search
+
+namespace search {
+
+void ContinuationHistory::clear() noexcept {
+    for (auto& piece : table) {
+        for (auto& row : piece) {
+            for (auto& entries : row) {
+                entries.fill(0);
+            }
+        }
+    }
+}
+
+void ContinuationHistory::age() noexcept {
+    for (auto& piece : table) {
+        for (auto& row : piece) {
+            for (auto& entries : row) {
+                for (auto& entry : entries) {
+                    entry = static_cast<std::int16_t>(entry / 2);
+                }
+            }
+        }
+    }
+}
+
+void CaptureHistory::clear() noexcept {
+    for (auto& piece : table) {
+        for (auto& to : piece) {
+            to.fill(0);
+        }
+    }
+}
+
+void CaptureHistory::age() noexcept {
+    for (auto& piece : table) {
+        for (auto& to : piece) {
+            for (auto& entry : to) {
                 entry = static_cast<std::int16_t>(entry / 2);
             }
         }
