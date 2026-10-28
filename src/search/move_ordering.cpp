@@ -89,10 +89,10 @@ Score move_order_score(const chess::Position& position,
             return 100'000'000 +
                    kCaptureVictimWeight * (captured_value(position, move) +
                                            promotion_gain(move)) +
-                   history / kCaptureHistoryOrderDivisor;
+                   history / SEARCH_PARAM(CaptHistOrderDivisor);
         }
         return -10'000'000 + exchange +
-               history / (4 * kCaptureHistoryOrderDivisor);
+               history / (4 * SEARCH_PARAM(CaptHistOrderDivisor));
     }
     if (move.promotion != chess::PieceType::None) {
         return 95'000'000 + promotion_gain(move);
@@ -279,6 +279,7 @@ void record_quiet_cutoff(const chess::Position& position,
     auto& table =
         state.history->table[chess::color_index(position.side_to_move())];
     const auto bonus = history_bonus(depth);
+    const auto malus = history_malus(depth);
     const auto update = [&](const chess::Move& quiet, int amount) {
         apply_history_bonus(table[quiet.from][quiet.to], amount);
         const auto piece =
@@ -292,9 +293,10 @@ void record_quiet_cutoff(const chess::Position& position,
     update(move, bonus);
     if constexpr (kHistoryMalus) {
         for (int index = 0; index < searched_quiet_count; ++index) {
-            update(searched_quiets[index], -bonus);
+            update(searched_quiets[index], -malus);
         }
     } else {
+        (void)malus;
         (void)searched_quiets;
         (void)searched_quiet_count;
     }
@@ -309,6 +311,7 @@ void record_capture_cutoff(const chess::Position& position,
         return;
     }
     const auto bonus = history_bonus(depth);
+    const auto malus = history_malus(depth);
     if (cutoff != nullptr) {
         apply_history_bonus(
             capture_entry(*state.capture_history, position, *cutoff), bonus);
@@ -316,7 +319,7 @@ void record_capture_cutoff(const chess::Position& position,
     for (int index = 0; index < searched_capture_count; ++index) {
         apply_history_bonus(capture_entry(*state.capture_history, position,
                                           searched_captures[index]),
-                            -bonus);
+                            -malus);
     }
 }
 

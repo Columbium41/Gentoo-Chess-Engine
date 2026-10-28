@@ -914,3 +914,70 @@ to the tested stage 4 binary) scored 211/186/17 (0.734, about +177 Elo, H1 at
 fallbacks in any match. The search golden was regenerated; tactical fixtures
 keep their best moves. Self-play gains usually shrink against other
 opponents; the rating against Stockfish has not been re-measured.
+
+SPSA (October 27): search constants live in an X-macro registry
+(`include/search/search_params.hpp`); `-DCHESS_SEARCH_TUNE=ON` exposes them as
+UCI spin options, and `training/spsa.py` runs Fishtest-style SPSA. The default
+build plays identically to `build-default-oct27`. Pass 1 tuned 18 pruning,
+null-move, LMR and singular constants over 1500 iterations (9000 games at
+5+0.05). Most moved by 1–5%; null move became `R = 2 + d/4 + ...` (was
+`3 + d/3`). The tuned build scored 219/771/142 (0.534, about +24 Elo, SPRT
+[0, 5] H1 at 1132 games) against `build-default-oct27`, with no crashes or
+illegal moves, and its values are now the defaults. The search golden was
+regenerated (best moves unchanged).
+
+## NNUE SIMD (October 27)
+
+**Change.** Explicit SIMD kernels for integer NNUE inference
+(`include/nnue/simd.hpp`): NEON on AArch64, AVX2 when the compiler targets
+it (x86-64 builds need `-mavx2` or `-march=x86-64-v3` in
+`CMAKE_CXX_FLAGS`), and the existing scalar code otherwise.
+`-DCHESS_NNUE_SIMD=OFF` forces the scalar path (and adds `nnue_simd=0` to
+the build identity).
+- **Accumulator:** one fused pass computes parent − removed rows + added
+  rows for a move, a king-move cache refresh and a rebuild, with 64 int32
+  channels in registers.
+- **First layer:** the clamp builds the active-input list with its values
+  compacted (NEON `tbl`, SSSE3 `pshufb`). NEON then multiply-adds eight
+  columns per load by lane (`smlal` by lane); AVX2 interleaves column pairs
+  for `vpmaddwd`.
+- **Hidden layers:** the float 32-wide layers keep their scalar expressions
+  but get a compile-time width, so the compiler unrolls them. This applies
+  to both builds.
+- **Unchanged:** the accumulator stays int32. int16 storage is still not
+  provably safe; see the October 23 note.
+
+**Bit identity.** Every kernel is exact integer arithmetic (int32 sums, or
+first-layer sums mod 2^32), so any order gives the scalar result, and the
+float layers are the same code in both builds.
+- New `nnue_simd` test:
+  - Each kernel is compared with int64 references on random and extreme
+    inputs at every size tail.
+  - Whole networks are walked: random games on one reused accumulator
+    (StateInfo update/restore with backtracking, king-move cache refreshes,
+    the Position-pair update and the snapshot-less restore). At every node,
+    the int32 accumulator must equal bias + rows recomputed independently,
+    and the first layer must equal an exact int64 recomputation, for both
+    sides to move.
+  - Networks: F-256-b8, E-256 and D-512, plus synthetic 256, 8-bucket,
+    512-chunked and 108-wide networks.
+  - Evaluation digests are equal between the NEON and scalar builds, and
+    between the AVX2 and scalar x86-64 builds.
+- Fixed-depth search output (every info line, nodes, scores, PVs, best
+  moves) is byte-identical between the pre-change build, the scalar build
+  and the NEON build. This was checked on 10 positions for F-256-b8, E-256
+  and D-512, and between the x86-64 AVX2 and scalar builds under Rosetta.
+
+**Speed** (M1, measured while a training job loaded the machine, so noise
+is high; interleaved runs, medians):
+
+| Measure | SIMD vs scalar |
+|---|---|
+| NNUE update + evaluate per search-like child, CPU time | 0.90x (F-256-b8), 0.84x (E-256), 0.90x (D-512) |
+| Share of search samples in NNUE (`sample`) | 34.4% → 30.7%, i.e. about 15% less NNUE time |
+| Fixed-depth search NPS, 6 positions × 5 runs | +3.1% wall, +1.6% CPU-time, +3.3% nodes per cycle |
+
+Per-position noise was ±5–30%. The scalar build is within noise of the
+pre-change build. `nnue_simd_test --bench NETWORK` repeats the
+micro-benchmark. AVX2 was compiled and run only under Rosetta; it was not
+timed on x86 hardware.

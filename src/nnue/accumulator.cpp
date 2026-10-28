@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "nnue/integer_network.hpp"
+#include "nnue/simd.hpp"
 
 namespace nnue {
 
@@ -267,12 +268,23 @@ void Accumulator::compute_perspective(std::size_t perspective,
         const std::int16_t* transformer =
             integer_->transformer[perspective].data();
         std::copy_n(bias, size, out);
+#if CHESS_NNUE_SIMD_KERNELS
+        std::array<const std::int16_t*, kMaxActiveFeatures> rows;
+        for (std::size_t index = 0; index < features.size; ++index) {
+            const auto feature = features.indices[index];
+            validate_feature_index(parameters, feature);
+            rows[index] = transformer + static_cast<std::size_t>(feature) * size;
+        }
+        simd::update_rows(out, out, nullptr, 0U, rows.data(), features.size,
+                          size);
+#else
         for (std::size_t index = 0; index < features.size; ++index) {
             const auto feature = features.indices[index];
             validate_feature_index(parameters, feature);
             add_row(out, transformer + static_cast<std::size_t>(feature) * size,
                     size);
         }
+#endif
     }
 }
 
@@ -403,6 +415,27 @@ void Accumulator::refresh_perspective(std::size_t perspective,
                    size;
     };
     std::size_t board = 0;
+#if CHESS_NNUE_SIMD_KERNELS
+    // The differing rows are collected and applied in one pass. A position
+    // has at most 62 non-king pieces, so neither list exceeds 64 entries.
+    std::array<const std::int16_t*, kMaxActiveFeatures> removed_rows;
+    std::array<const std::int16_t*, kMaxActiveFeatures> added_rows;
+    std::size_t removed_count = 0;
+    std::size_t added_count = 0;
+    const auto remove_row = [&](const std::int16_t* weights) {
+        removed_rows[removed_count++] = weights;
+    };
+    const auto add_cached_row = [&](const std::int16_t* weights) {
+        added_rows[added_count++] = weights;
+    };
+#else
+    const auto remove_row = [&](const std::int16_t* weights) {
+        sub_row(cached, weights, size);
+    };
+    const auto add_cached_row = [&](const std::int16_t* weights) {
+        add_row(cached, weights, size);
+    };
+#endif
     for (const auto piece_color : {chess::Color::White, chess::Color::Black}) {
         const int relative_color = piece_color == color ? 0 : 1;
         for (auto type = chess::PieceType::Pawn;
@@ -413,16 +446,23 @@ void Accumulator::refresh_perspective(std::size_t perspective,
             const auto now = position.pieces(piece_color, type);
             for (auto removed = pieces[board] & ~now; removed != 0U;
                  removed &= removed - 1U) {
-                sub_row(cached, row(removed, relative_color, type), size);
+                remove_row(row(removed, relative_color, type));
             }
             for (auto added = now & ~pieces[board]; added != 0U;
                  added &= added - 1U) {
-                add_row(cached, row(added, relative_color, type), size);
+                add_cached_row(row(added, relative_color, type));
             }
             pieces[board] = now;
         }
     }
-    std::copy_n(cached, size, current_values<std::int32_t>(perspective));
+    auto* values = current_values<std::int32_t>(perspective);
+#if CHESS_NNUE_SIMD_KERNELS
+    simd::update_rows(values, cached, removed_rows.data(), removed_count,
+                      added_rows.data(), added_count, size);
+    std::copy_n(values, size, cached);
+#else
+    std::copy_n(cached, size, values);
+#endif
 }
 
 void Accumulator::rebuild(const chess::Position& position) {
@@ -554,6 +594,27 @@ void Accumulator::apply_delta(std::size_t perspective,
     }
 
     T* out = current_values<T>(perspective);
+#if CHESS_NNUE_SIMD_KERNELS
+    if constexpr (!std::is_same_v<T, float>) {
+        // One fused pass: out = source - removed rows + added rows.
+        std::array<const Row*, kMaxDelta> subs{};
+        std::array<const Row*, kMaxDelta> add_rows{};
+        std::size_t sub_count = 0;
+        std::size_t add_count = 0;
+        for (std::size_t index = 0; index < count; ++index) {
+            if (adds[index]) {
+                add_rows[add_count++] = rows[index];
+            } else {
+                subs[sub_count++] = rows[index];
+            }
+        }
+        const T* in =
+            from_parent ? block<T>(depth_ - 1U) + perspective * size : out;
+        simd::update_rows(out, in, subs.data(), sub_count, add_rows.data(),
+                          add_count, size);
+        return;
+    }
+#endif
     std::size_t op = 0;
     if (from_parent) {
         const T* in = block<T>(depth_ - 1U) + perspective * size;

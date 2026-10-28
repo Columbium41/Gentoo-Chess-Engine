@@ -9,6 +9,7 @@
 
 #include "chess/movegen.hpp"
 #include "eval/evaluator.hpp"
+#include "search/search_params.hpp"
 
 namespace search {
 
@@ -35,20 +36,33 @@ constexpr int kMaxMoveOrderingPly = 128;
 // which keeps the integer result in range as well. Entries therefore always
 // fit in int16_t, and the product h * |bonus| (at most 2^28) fits in int.
 inline constexpr int kHistoryMax = 16384;
-inline constexpr int kHistoryMaxBonus = 1200;
+// Default of the tunable HistBonusMax parameter (search_params.hpp).
+inline constexpr int kHistoryMaxBonus = params::defaults::HistBonusMax;
 // Penalize quiet moves searched before a quiet beta cutoff at the same node.
 // (A malus was rejected on October 10 with the old unbounded table.)
 inline constexpr bool kHistoryMalus = CHESS_HISTORY_MALUS;
 // Halve every entry at the start of each search instead of clearing it.
 inline constexpr bool kHistoryAging = CHESS_HISTORY_AGING;
 
-static_assert(kHistoryMaxBonus <= kHistoryMax);
+static_assert(params::kSpecs[static_cast<std::size_t>(params::Id::HistBonusMax)]
+                  .max <= kHistoryMax);
+static_assert(params::kSpecs[static_cast<std::size_t>(params::Id::HistMalusMax)]
+                  .max <= kHistoryMax);
 static_assert(kHistoryMax <= std::numeric_limits<std::int16_t>::max());
 static_assert(static_cast<long long>(kHistoryMax) * kHistoryMax <=
               std::numeric_limits<int>::max());
 
-constexpr int history_bonus(int depth) {
-    return std::min(16 * depth * depth + 32 * depth, kHistoryMaxBonus);
+CHESS_PARAM_CONSTEXPR int history_bonus(int depth) {
+    return std::min(SEARCH_PARAM(HistBonusQuad) * depth * depth +
+                        SEARCH_PARAM(HistBonusLinear) * depth,
+                    SEARCH_PARAM(HistBonusMax));
+}
+
+// Magnitude of the malus given to moves searched before a cutoff move.
+CHESS_PARAM_CONSTEXPR int history_malus(int depth) {
+    return std::min(SEARCH_PARAM(HistMalusQuad) * depth * depth +
+                        SEARCH_PARAM(HistMalusLinear) * depth,
+                    SEARCH_PARAM(HistMalusMax));
 }
 
 // One gravity update; |bonus| must not exceed kHistoryMax.
@@ -115,7 +129,9 @@ inline constexpr int kQuietHistoryMax = 7 * kHistoryMax / 2;
 // kBadCaptureBase + exchange + capture history / kCaptureHistoryOrderDivisor
 // / 4, so they stay below every quiet move.
 inline constexpr int kCaptureVictimWeight = 16;
-inline constexpr int kCaptureHistoryOrderDivisor = 4;
+// Default of the tunable CaptHistOrderDivisor parameter.
+inline constexpr int kCaptureHistoryOrderDivisor =
+    params::defaults::CaptHistOrderDivisor;
 
 struct MoveOrderingState {
     std::optional<chess::Move> hash_move;

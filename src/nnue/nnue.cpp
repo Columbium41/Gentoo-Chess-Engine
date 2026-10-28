@@ -14,10 +14,12 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 #include "nnue/accumulator.hpp"
 #include "nnue/integer_network.hpp"
+#include "nnue/simd.hpp"
 #include "nnue/weight_file.hpp"
 
 namespace nnue {
@@ -583,10 +585,16 @@ constexpr std::size_t kLanes = 16;
 
 using Lanes = std::array<float, kLanes>;
 
+// Sizes below are std::size_t, or std::integral_constant for the fixed
+// hidden width: the same expressions in the same order either way (so the
+// same results), but constant trip counts let the compiler unroll and
+// vectorize the narrow hidden layers fully.
+using HiddenWidth = std::integral_constant<std::size_t, kHiddenSize>;
+
 // bias + tail columns (serial) + lane partial sums (in lane order).
+template <class Size>
 float finish_row(float bias, const float* weights, const float* input,
-                 std::size_t column, std::size_t size,
-                 const Lanes& lanes) noexcept {
+                 std::size_t column, Size size, const Lanes& lanes) noexcept {
     float value = bias;
     for (; column < size; ++column) {
         value += weights[column] * input[column];
@@ -597,7 +605,8 @@ float finish_row(float bias, const float* weights, const float* input,
     return value;
 }
 
-float dot_row(const float* weights, const float* input, std::size_t size,
+template <class Size>
+float dot_row(const float* weights, const float* input, Size size,
               float bias) noexcept {
     Lanes lanes{};
     std::size_t column = 0;
@@ -668,7 +677,8 @@ void dense(const float* weights, const float* bias, const float* input,
 // loop order differs: lane by lane, with every step one vector operation
 // across rows, instead of a serial lane reduction per row that bounded
 // dense() on these narrow layers.
-void dense_columns(const float* columns, const float* input, std::size_t size,
+template <class Size>
+void dense_columns(const float* columns, const float* input, Size size,
                    float* out) noexcept {
     constexpr auto kWidth = kHiddenSize;
     const std::size_t chunked = size - size % kLanes;
@@ -701,12 +711,14 @@ void dense_columns(const float* columns, const float* input, std::size_t size,
 // Throws `message` unless every value is finite, then clamps each to
 // [0, 1] exactly as std::clamp does. The check and the clamp are separate
 // branch-free passes, so both vectorize; std::clamp next to an early-exit
-// check compiled to two data-dependent branches per value.
-void check_and_clamp(float* values, std::size_t size, const char* message) {
+// check compiled to two data-dependent branches per value. The check uses a
+// non-short-circuit &, which also vectorizes.
+template <class Size>
+void check_and_clamp(float* values, Size size, const char* message) {
     bool finite = true;
     for (std::size_t index = 0; index < size; ++index) {
-        finite = finite &&
-                 std::fabs(values[index]) <= std::numeric_limits<float>::max();
+        finite &=
+            std::fabs(values[index]) <= std::numeric_limits<float>::max();
     }
     if (!finite) {
         throw std::runtime_error(message);
@@ -719,11 +731,12 @@ void check_and_clamp(float* values, std::size_t size, const char* message) {
 
 // Second dense layer and output of `bucket` from the first layer's
 // pre-clamp values; `linear2_columns` is linear2 in dense_columns'
-// transposed layout (every bucket, see transpose_linear2).
-float evaluate_hidden(const NetworkParameters& parameters,
-                      const float* linear2_columns, std::size_t bucket,
-                      float* hidden) {
-    const auto hidden_size = parameters.hidden_size;
+// transposed layout (every bucket, see transpose_linear2). `hidden_size`
+// is parameters.hidden_size.
+template <class Size>
+float evaluate_hidden_layers(const NetworkParameters& parameters,
+                             const float* linear2_columns, std::size_t bucket,
+                             float* hidden, Size hidden_size) {
     check_and_clamp(hidden, hidden_size, "NNUE hidden layer is non-finite");
 
     alignas(64) std::array<float, kHiddenSize> second_hidden;
@@ -741,6 +754,17 @@ float evaluate_hidden(const NetworkParameters& parameters,
         throw std::runtime_error("NNUE inference produced a non-finite score");
     }
     return score;
+}
+
+float evaluate_hidden(const NetworkParameters& parameters,
+                      const float* linear2_columns, std::size_t bucket,
+                      float* hidden) {
+    if (parameters.hidden_size == kHiddenSize) {
+        return evaluate_hidden_layers(parameters, linear2_columns, bucket,
+                                      hidden, HiddenWidth{});
+    }
+    return evaluate_hidden_layers(parameters, linear2_columns, bucket, hidden,
+                                  parameters.hidden_size);
 }
 
 float evaluate_accumulator(const NetworkParameters& parameters,
@@ -772,32 +796,9 @@ float evaluate_accumulator(const NetworkParameters& parameters,
     return evaluate_hidden(parameters, linear2_columns, bucket, hidden.data());
 }
 
-// Inputs per nonzero mask in clamp_inputs.
-constexpr std::size_t kMaskBlock = 8;
-
-// For every 8-bit mask, the positions of its set bits in increasing order
-// (unused entries zero) and their count.
-struct ActiveTable {
-    std::array<std::array<std::uint16_t, kMaskBlock>, 256> positions{};
-    std::array<std::uint8_t, 256> counts{};
-};
-
-constexpr ActiveTable make_active_table() noexcept {
-    ActiveTable table;
-    for (std::size_t mask = 0; mask < 256U; ++mask) {
-        std::size_t count = 0;
-        for (std::size_t bit = 0; bit < kMaskBlock; ++bit) {
-            if ((mask >> bit) & 1U) {
-                table.positions[mask][count++] =
-                    static_cast<std::uint16_t>(bit);
-            }
-        }
-        table.counts[mask] = static_cast<std::uint8_t>(count);
-    }
-    return table;
-}
-
-constexpr ActiveTable kActiveTable = make_active_table();
+#if !CHESS_NNUE_SIMD_KERNELS
+using detail::kActiveTable;
+using detail::kMaskBlock;
 
 // Bit `lane` set when x[lane] != 0, for 8 inputs in [0, 32767]. SWAR on two
 // little-endian 64-bit words: adding 0x7FFF to a 16-bit lane sets its top
@@ -952,43 +953,66 @@ void chunked_sums(const IntegerNetwork& network, const std::int16_t* columns,
     }
 }
 
+#endif  // !CHESS_NNUE_SIMD_KERNELS
+
+}  // namespace
+
+static_assert(IntegerNetwork::kColumn == simd::kColumnRows);
+
 // Integer first layer: clamp the int32 accumulator into int16 inputs, skip
 // the zero inputs (about half after the clamp), and add each active input's
 // int16 weight column into exact integer sums, by halves mod 2^32 when the
-// network allows it (IntegerNetwork::modular_halves), else chunked.
-float evaluate_integer_accumulator(const NetworkParameters& parameters,
-                                   const float* linear2_columns,
-                                   const IntegerNetwork& network,
-                                   const Accumulator& accumulator,
-                                   chess::Color side_to_move) {
-    const auto size = network.accumulator_size;
-    const auto white = accumulator.integer_values(chess::Color::White);
-    const auto black = accumulator.integer_values(chess::Color::Black);
-    const bool white_first = side_to_move == chess::Color::White;
-    alignas(64) std::array<std::int16_t, kMaxAccumulatorSize * 2U> input;
-    // Indices of the nonzero inputs, with clamp_inputs' slack.
-    alignas(64) std::array<std::uint16_t, kMaxAccumulatorSize * 2U + kMaskBlock>
-        active;
-    const std::size_t first_count = clamp_inputs(
-        (white_first ? white : black).data(), size, network.input_limit,
-        input.data(), 0U, active.data(), 0U);
-    const std::size_t count = clamp_inputs(
-        (white_first ? black : white).data(), size, network.input_limit,
-        input.data() + size, size, active.data(), first_count);
-
+// network allows it (IntegerNetwork::modular_halves), else chunked. The SIMD
+// kernels (nnue/simd.hpp) compute the same exact sums from a compact list of
+// the active inputs' values.
+void first_layer_sums(const IntegerNetwork& network, std::size_t bucket,
+                      const std::int32_t* first, const std::int32_t* second,
+                      std::int64_t* totals) noexcept {
     constexpr auto kColumn = IntegerNetwork::kColumn;
-    const auto bucket = accumulator_bucket(parameters, accumulator);
+    const auto size = network.accumulator_size;
     const std::int16_t* columns =
         network.linear1_columns.data() + bucket * 2U * size * kColumn;
-    std::array<std::int64_t, kColumn> totals{};
+    // Indices of the nonzero inputs, with clamp_inputs' slack.
+    alignas(64) std::array<std::uint16_t,
+                           kMaxAccumulatorSize * 2U + detail::kMaskBlock>
+        active;
+#if CHESS_NNUE_SIMD_KERNELS
+    // The active inputs' values, parallel to `active`.
+    alignas(64) std::array<std::int16_t,
+                           kMaxAccumulatorSize * 2U + detail::kMaskBlock>
+        values;
+    const std::size_t first_count =
+        simd::clamp_inputs(first, size, network.input_limit, 0U,
+                           active.data(), values.data(), 0U);
+    const std::size_t count =
+        simd::clamp_inputs(second, size, network.input_limit, size,
+                           active.data(), values.data(), first_count);
+    const auto sums = [&](std::size_t start, std::size_t end,
+                          std::uint32_t* out) {
+        simd::sparse_columns(columns, active.data() + start,
+                             values.data() + start, end - start, out);
+    };
+#else
+    alignas(64) std::array<std::int16_t, kMaxAccumulatorSize * 2U> input;
+    const std::size_t first_count =
+        clamp_inputs(first, size, network.input_limit, input.data(), 0U,
+                     active.data(), 0U);
+    const std::size_t count =
+        clamp_inputs(second, size, network.input_limit, input.data() + size,
+                     size, active.data(), first_count);
+    const auto sums = [&](std::size_t start, std::size_t end,
+                          std::uint32_t* out) {
+        half_sums(columns, input.data(), active.data() + start, end - start,
+                  out);
+    };
+#endif
+
     if (network.modular_halves) {
         const auto& half_low = network.half_low[bucket];
-        alignas(64) std::array<std::uint32_t, kColumn> first;
-        alignas(64) std::array<std::uint32_t, kColumn> second;
-        half_sums(columns, input.data(), active.data(), first_count,
-                  first.data());
-        half_sums(columns, input.data(), active.data() + first_count,
-                  count - first_count, second.data());
+        alignas(64) std::array<std::uint32_t, kColumn> first_sums;
+        alignas(64) std::array<std::uint32_t, kColumn> second_sums;
+        sums(0U, first_count, first_sums.data());
+        sums(first_count, count, second_sums.data());
         // A half's true sum s lies in [low, low + width], width < 2^32, so
         // s - low == (s - low) mod 2^32, computed from the wrapped value.
         for (std::size_t row = 0; row < kColumn; ++row) {
@@ -997,15 +1021,43 @@ float evaluate_integer_accumulator(const NetworkParameters& parameters,
             totals[row] =
                 low0 +
                 static_cast<std::int64_t>(static_cast<std::uint32_t>(
-                    first[row] - static_cast<std::uint32_t>(low0))) +
+                    first_sums[row] - static_cast<std::uint32_t>(low0))) +
                 low1 +
                 static_cast<std::int64_t>(static_cast<std::uint32_t>(
-                    second[row] - static_cast<std::uint32_t>(low1)));
+                    second_sums[row] - static_cast<std::uint32_t>(low1)));
         }
-    } else {
-        chunked_sums(network, columns, input.data(), active.data(), count,
-                     totals.data());
+        return;
     }
+    std::fill_n(totals, kColumn, std::int64_t{0});
+#if CHESS_NNUE_SIMD_KERNELS
+    // Each chunk's exact sum fits int32, so its value mod 2^32 is exact.
+    for (std::size_t start = 0; start < count; start += network.chunk) {
+        alignas(64) std::array<std::uint32_t, kColumn> partial;
+        sums(start, std::min(count, start + network.chunk), partial.data());
+        for (std::size_t row = 0; row < kColumn; ++row) {
+            totals[row] += static_cast<std::int32_t>(partial[row]);
+        }
+    }
+#else
+    chunked_sums(network, columns, input.data(), active.data(), count, totals);
+#endif
+}
+
+namespace {
+
+// Integer first layer and float hidden layers of one accumulator.
+float evaluate_integer_accumulator(const NetworkParameters& parameters,
+                                   const float* linear2_columns,
+                                   const IntegerNetwork& network,
+                                   const Accumulator& accumulator,
+                                   chess::Color side_to_move) {
+    const auto white = accumulator.integer_values(chess::Color::White);
+    const auto black = accumulator.integer_values(chess::Color::Black);
+    const bool white_first = side_to_move == chess::Color::White;
+    const auto bucket = accumulator_bucket(parameters, accumulator);
+    std::array<std::int64_t, IntegerNetwork::kColumn> totals;
+    first_layer_sums(network, bucket, (white_first ? white : black).data(),
+                     (white_first ? black : white).data(), totals.data());
 
     const float* bias =
         parameters.linear1_bias.data() + bucket * parameters.hidden_size;

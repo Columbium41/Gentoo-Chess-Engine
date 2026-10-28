@@ -207,7 +207,8 @@ class NnueModel(_ModuleBase):
         white_first = side_to_move.reshape(-1, 1)
         if self.output_buckets > 1 and buckets is None:
             ends = torch.cat((offsets[1:], torch.tensor([white_indices.numel()],
-                                                        dtype=offsets.dtype)))
+                                                        dtype=offsets.dtype,
+                                                        device=offsets.device)))
             buckets = self.buckets_from_counts(ends - offsets)
         return self._dense(torch.where(white_first, white, black),
                            torch.where(white_first, black, white), buckets)

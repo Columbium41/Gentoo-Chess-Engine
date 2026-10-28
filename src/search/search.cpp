@@ -16,6 +16,7 @@
 #include "chess/zobrist.hpp"
 #include "nnue/accumulator.hpp"
 #include "search/move_ordering.hpp"
+#include "search/search_params.hpp"
 
 // Compile-time A/B switch. 1: negamax searches a legal TT move first, then
 // tactical moves that do not lose material, and generates quiet moves only
@@ -31,24 +32,19 @@ namespace {
 constexpr Score kInfinity = eval::kMateScore + 1000;
 constexpr int kMaxSearchDepth = 64;
 constexpr int kMaxPly = 128;
-// Null move: R = kNullMoveBaseReduction + depth / kNullMoveDepthDivisor +
-// min((eval - beta) / kNullMoveEvalDivisor, kNullMoveEvalBonusMax). A
-// fail-high at depth >= kNullMoveVerificationDepth is verified by a reduced
-// search with null moves disabled for the first 3/4 of its plies.
+// Tunable constants are read with SEARCH_PARAM(name) (search_params.hpp);
+// their defaults are the values given in parentheses below.
+// Null move: R = NmpBase (3) + depth / NmpDepthDivisor (3) +
+// min((eval - beta) / NmpEvalDivisor (200), NmpEvalMax (3)). A fail-high at
+// depth >= NmpVerifyDepth (12) is verified by a reduced search with null
+// moves disabled for the first 3/4 of its plies.
 constexpr int kNullMoveMinDepth = 3;
-constexpr int kNullMoveBaseReduction = 3;
-constexpr int kNullMoveDepthDivisor = 3;
-constexpr Score kNullMoveEvalDivisor = 200;
-constexpr int kNullMoveEvalBonusMax = 3;
-constexpr int kNullMoveVerificationDepth = 12;
-constexpr Score kRazorMargin = 200;
 #if CHESS_STAGED_MOVEGEN
 // Old depth <= 2 futility; kept for the staged move generator path only.
 constexpr Score kFutilityMargin = 100;
 #endif
-// Reverse futility: depth <= 8, margin 90 * (depth - improving).
-constexpr Score kReverseFutilityMargin = 90;
-constexpr int kReverseFutilityDepth = 8;
+// Reverse futility: depth <= RfpDepth (8), margin RfpMargin (90) *
+// (depth - improving). Razoring: depth <= 2, RazorMargin (200) * depth.
 // Move-loop pruning (full-list path only), by predicted LMR depth
 // lmr_depth = max(0, depth - 1 - reduction):
 // - futility: quiet non-checks with lmr_depth <= 8 and
@@ -57,41 +53,32 @@ constexpr int kReverseFutilityDepth = 8;
 //   (2 - improving), depth <= 8, non-PV nodes;
 // - SEE: quiet non-checks below -25 * lmr_depth^2, captures, promotions and
 //   checking quiets below -90 * depth, depth <= 8.
+// (Parameters: FutilityMaxDepth, FutilityBase, FutilityPerDepth, LmpBase,
+// LmpDepth, SeeQuietMargin, SeeCaptureMargin.)
 #if !CHESS_STAGED_MOVEGEN
-constexpr int kMoveFutilityMaxLmrDepth = 8;
-constexpr Score kMoveFutilityBase = 100;
-constexpr Score kMoveFutilityPerDepth = 100;
-constexpr int kLateMovePruningDepth = 8;
 constexpr int kSeePruningDepth = 8;
-constexpr Score kSeeQuietMargin = 25;
-constexpr Score kSeeCaptureMargin = 90;
-// Capture SEE pruning threshold moves by capture history / this divisor
-// (at most 256 centipawns either way).
-constexpr int kSeeCaptureHistoryDivisor = 64;
+// Capture SEE pruning threshold moves by capture history /
+// SeeCaptureHistDivisor (64: at most 256 centipawns either way).
 // Continuation-history pruning: quiet non-checks with lmr_depth <=
 // kHistoryPruningMaxLmrDepth whose 1- and 2-ply continuation history sum is
-// below -kHistoryPruningMargin * depth.
+// below -HistPruneMargin (2000) * depth.
 constexpr int kHistoryPruningMaxLmrDepth = 3;
-constexpr int kHistoryPruningMargin = 2000;
 #endif
 #if !CHESS_STAGED_MOVEGEN
 // Singular extensions (full-list path only): a TT move with a lower or
-// exact bound at depth >= kSingularMinDepth, stored at least depth -
+// exact bound at depth >= SingularMinDepth (6), stored at least depth -
 // kSingularTTDepthMargin deep, is tested by a search of every other move at
 // (depth - 1) / 2 against
-// singular_beta = tt_score - kSingularMarginPerDepth * depth. Below it the
+// singular_beta = tt_score - SingularMargin (16) * depth / 16. Below it the
 // TT move is extended by one ply, or two at non-PV nodes when the score is
-// more than kSingularDoubleMargin below and fewer than
+// more than SingularDoubleMargin (20) below and fewer than
 // kMaxDoubleExtensions double extensions are on the line. Only nodes with
 // ply < kSingularMaxPlyPerRootDepth * root depth are tested.
-constexpr int kSingularMinDepth = 6;
 constexpr int kSingularTTDepthMargin = 3;
-constexpr Score kSingularMarginPerDepth = 1;
-constexpr Score kSingularDoubleMargin = 20;
 constexpr int kMaxDoubleExtensions = 6;
 constexpr int kSingularMaxPlyPerRootDepth = 2;
 #endif
-constexpr Score kAspirationWindow = 16;
+// The initial aspiration half-window is AspWindow (16).
 constexpr std::uint64_t kDeadlineCheckInterval = 1024;
 // Lazy SMP: each thread adds its node count to the shared total in batches.
 constexpr std::uint64_t kNodeFlushInterval = 1024;
@@ -103,41 +90,57 @@ constexpr Score kDecisiveScore = eval::kMateScore - 1000;
 
 using PrincipalVariation = std::array<chess::Move, kMaxPly>;
 
-// Late-move reductions grow with log(depth) * log(move index).
-std::array<std::array<int, 64>, 64> make_reductions() {
-    std::array<std::array<int, 64>, 64> table{};
+// Late-move reductions grow with log(depth) * log(move index):
+// LmrBase / 100 + log(depth) * log(index) / (LmrDivisor / 100); the
+// defaults 75 and 225 give exactly 0.75 and 2.25.
+using ReductionTable = std::array<std::array<int, 64>, 64>;
+ReductionTable make_reductions(int base_percent, int divisor_percent) {
+    const double base = base_percent / 100.0;
+    const double divisor = divisor_percent / 100.0;
+    ReductionTable table{};
     for (int depth = 1; depth < 64; ++depth) {
         for (int index = 1; index < 64; ++index) {
             table[static_cast<std::size_t>(depth)]
                  [static_cast<std::size_t>(index)] = static_cast<int>(
-                0.75 + std::log(depth) * std::log(index) / 2.25);
+                base + std::log(depth) * std::log(index) / divisor);
         }
     }
     return table;
 }
-const auto kReductions = make_reductions();
+#if CHESS_SEARCH_TUNE
+// Rebuilt by params::apply_pending() (between searches) when LmrBase or
+// LmrDivisor change.
+ReductionTable g_reductions = make_reductions(params::defaults::LmrBase,
+                                              params::defaults::LmrDivisor);
+const ReductionTable& kReductions = g_reductions;
+#else
+const auto kReductions = make_reductions(params::defaults::LmrBase,
+                                         params::defaults::LmrDivisor);
+#endif
 
 // Late-move reductions are summed in 1/1024-ply units (see
 // late_move_reduction in search.hpp).
 constexpr int kLmrUnit = 1024;
-// Combined quiet history / 28 units: the bound (3.5 * 16384) is worth two
-// plies.
-constexpr int kLmrHistoryDivisor = 28;
-static_assert(kQuietHistoryMax / kLmrHistoryDivisor == 2 * kLmrUnit);
-// Reduced captures and promotions start one ply below the quiet table.
-constexpr int kLmrCaptureDiscount = 1;
-// Deeper/shallower LMR re-search: after a reduced fail-high, the full-depth
-// re-search goes one ply deeper when the reduced score beat the best score
-// by more than kLmrDeeperBase + kLmrDeeperPerDepth * new_depth, and one ply
-// shallower when it did not beat it by kLmrShallowerMargin. Full-list path
-// only (the staged path keeps the stage 2 reductions and re-search).
-#if !CHESS_STAGED_MOVEGEN
-constexpr Score kLmrDeeperBase = 40;
-constexpr Score kLmrDeeperPerDepth = 2;
-constexpr Score kLmrShallowerMargin = 8;
-#endif
+// Combined quiet history / LmrHistoryDivisor units: with the default 28 the
+// bound (3.5 * 16384) is worth two plies.
+static_assert(kQuietHistoryMax / params::defaults::LmrHistoryDivisor ==
+              2 * kLmrUnit);
+// Reduced captures and promotions start LmrCapture (one ply) below the quiet
+// table. Deeper/shallower LMR re-search: after a reduced fail-high, the
+// full-depth re-search goes one ply deeper when the reduced score beat the
+// best score by more than DeeperBase (40) + DeeperPerDepth (2) * new_depth,
+// and one ply shallower when it did not beat it by ShallowerMargin (8).
+// Full-list path only (the staged path keeps the stage 2 reductions and
+// re-search).
 
 }  // namespace
+
+void params::rebuild_reduction_table() {
+#if CHESS_SEARCH_TUNE
+    g_reductions = make_reductions(SEARCH_PARAM(LmrBase),
+                                   SEARCH_PARAM(LmrDivisor));
+#endif
+}
 
 int late_move_reduction(const LateMoveReductionInput& input) noexcept {
     const int depth = input.depth;
@@ -148,17 +151,21 @@ int late_move_reduction(const LateMoveReductionInput& input) noexcept {
                 kReductions[static_cast<std::size_t>(std::min(depth, 63))]
                            [static_cast<std::size_t>(
                                std::clamp(input.move_index, 0, 63))];
-    int adjust = (input.cut_node ? 1 : 0) - (input.tt_pv ? 1 : 0) +
-                 (input.improving ? 0 : 1) - (input.gives_check ? 1 : 0);
+    // Adjustments in 1/1024 ply (kLmrUnit).
+    int adjust = (input.cut_node ? SEARCH_PARAM(LmrCutNode) : 0) -
+                 (input.tt_pv ? SEARCH_PARAM(LmrTtPv) : 0) +
+                 (input.improving ? 0 : SEARCH_PARAM(LmrNotImproving)) -
+                 (input.gives_check ? SEARCH_PARAM(LmrGivesCheck) : 0);
     if (input.quiet) {
-        adjust += (input.tt_move_capture ? 1 : 0) - (input.killer ? 1 : 0);
+        adjust += (input.tt_move_capture ? SEARCH_PARAM(LmrTtCapture) : 0) -
+                  (input.killer ? SEARCH_PARAM(LmrKiller) : 0);
         units -= std::clamp(input.history, -kQuietHistoryMax,
                             kQuietHistoryMax) /
-                 kLmrHistoryDivisor;
+                 SEARCH_PARAM(LmrHistoryDivisor);
     } else {
-        adjust -= kLmrCaptureDiscount;
+        adjust -= SEARCH_PARAM(LmrCapture);
     }
-    units += kLmrUnit * adjust;
+    units += adjust;
     // Round to the nearest ply (units < 0 clamps to no reduction anyway).
     const int plies = units <= 0 ? 0 : (units + kLmrUnit / 2) / kLmrUnit;
     return std::clamp(plies, 0, depth - 2);
@@ -700,11 +707,11 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
     // above beta is trusted without searching. The margin is one depth step
     // smaller when improving; the score returned is halfway to beta.
     if (!pv_node && !in_check && !excluded_node &&
-        depth <= kReverseFutilityDepth &&
+        depth <= SEARCH_PARAM(RfpDepth) &&
         beta > -kDecisiveScore && beta < kDecisiveScore &&
         pruning_eval < kDecisiveScore && pruning_eval >= beta) {
         const int margin_depth = depth - (improving ? 1 : 0);
-        if (pruning_eval - kReverseFutilityMargin * margin_depth >= beta) {
+        if (pruning_eval - SEARCH_PARAM(RfpMargin) * margin_depth >= beta) {
             return (pruning_eval + beta) / 2;
         }
     }
@@ -727,9 +734,9 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
             context.pv_lengths[static_cast<std::size_t>(ply + 1)];
         // A reduced depth below 1 falls through to quiescence.
         const int null_reduction =
-            kNullMoveBaseReduction + depth / kNullMoveDepthDivisor +
-            std::min((pruning_eval - beta) / kNullMoveEvalDivisor,
-                     kNullMoveEvalBonusMax);
+            SEARCH_PARAM(NmpBase) + depth / SEARCH_PARAM(NmpDepthDivisor) +
+            std::min((pruning_eval - beta) / SEARCH_PARAM(NmpEvalDivisor),
+                     SEARCH_PARAM(NmpEvalMax));
         const auto null_score = -negamax(
             position, depth - 1 - null_reduction, -beta, -beta + 1,
             ply + 1, context, null_pv, null_pv_length, !cut_node, false);
@@ -741,7 +748,7 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
             // An unproven mate from a pass is not returned as a mate.
             const auto cutoff_score =
                 null_score >= kDecisiveScore ? beta : null_score;
-            if (depth < kNullMoveVerificationDepth ||
+            if (depth < SEARCH_PARAM(NmpVerifyDepth) ||
                 context.nmp_min_ply != 0) {
                 ++context.null_move_cutoffs;
                 return cutoff_score;
@@ -776,7 +783,7 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
     // and the first two plies always search every candidate, and razoring first
     // searches tactical moves in quiescence.
     if (prunable_node && !excluded_node && depth <= 2) {
-        if (pruning_eval + kRazorMargin * depth <= alpha) {
+        if (pruning_eval + SEARCH_PARAM(RazorMargin) * depth <= alpha) {
             auto& razor_pv =
                 context.pv_table[static_cast<std::size_t>(ply + 1)];
             auto& razor_length =
@@ -958,7 +965,8 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
     // (pawn endings are too zugzwang- and tempo-sensitive).
     const bool move_pruning_allowed =
         !in_check && !excluded_node && has_non_pawn_material(position);
-    const int lmp_count = (3 + depth * depth) / (2 - (improving ? 1 : 0));
+    const int lmp_count =
+        (SEARCH_PARAM(LmpBase) + depth * depth) / (2 - (improving ? 1 : 0));
     const bool tt_move_capture =
         hash_move && is_capture(position, *hash_move);
     const auto& killers =
@@ -989,7 +997,7 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
                 // reaches the depth's budget, the remaining quiet moves are
                 // skipped. At PV nodes it changed the shallow tactical
                 // fixtures' best moves.
-                if (!pv_node && depth <= kLateMovePruningDepth &&
+                if (!pv_node && depth <= SEARCH_PARAM(LmpDepth) &&
                     index + 1 >= lmp_count) {
                     // This move is still considered; the later quiet moves
                     // are dropped from the list (with their exchange cache
@@ -1024,16 +1032,16 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
                             continuation += (*row)[piece][move.to];
                         }
                     }
-                    if (continuation < -kHistoryPruningMargin * depth &&
+                    if (continuation < -SEARCH_PARAM(HistPruneMargin) * depth &&
                         !chess::gives_check(position, move)) {
                         ++context.history_prunes;
                         continue;
                     }
                 }
                 // gives_check only for moves that would otherwise be pruned.
-                if (lmr_depth <= kMoveFutilityMaxLmrDepth &&
-                    pruning_eval + kMoveFutilityBase +
-                            kMoveFutilityPerDepth * lmr_depth <=
+                if (lmr_depth <= SEARCH_PARAM(FutilityMaxDepth) &&
+                    pruning_eval + SEARCH_PARAM(FutilityBase) +
+                            SEARCH_PARAM(FutilityPerDepth) * lmr_depth <=
                         alpha &&
                     !chess::gives_check(position, move)) {
                     ++context.futility_prunes;
@@ -1049,8 +1057,9 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
                         position.occupancy() & ~chess::square_bit(move.from),
                         0)) {
                     const auto exchange = see(position, move);
-                    if (exchange < -kSeeCaptureMargin * depth ||
-                        (exchange < -kSeeQuietMargin * lmr_depth * lmr_depth &&
+                    if (exchange < -SEARCH_PARAM(SeeCaptureMargin) * depth ||
+                        (exchange < -SEARCH_PARAM(SeeQuietMargin) * lmr_depth *
+                                        lmr_depth &&
                          !chess::gives_check(position, move))) {
                         ++context.see_prunes;
                         continue;
@@ -1058,10 +1067,10 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
                 }
             } else if (depth <= kSeePruningDepth &&
                        see(position, move) <
-                           -kSeeCaptureMargin * depth -
+                           -SEARCH_PARAM(SeeCaptureMargin) * depth -
                                capture_history(position, move,
                                                context.move_ordering) /
-                                   kSeeCaptureHistoryDivisor) {
+                                   SEARCH_PARAM(SeeCaptureHistDivisor)) {
                 ++context.see_prunes;
                 continue;
             }
@@ -1075,7 +1084,7 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
         // shallower.
         int extension = 0;
         if (!excluded_node && hash_move && same_move(move, *hash_move) &&
-            depth >= kSingularMinDepth && tt_entry &&
+            depth >= SEARCH_PARAM(SingularMinDepth) && tt_entry &&
             (tt_entry->bound == Bound::Lower ||
              tt_entry->bound == Bound::Exact) &&
             tt_entry->depth >= depth - kSingularTTDepthMargin &&
@@ -1083,7 +1092,7 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
             const auto tt_score = score_from_tt(tt_entry->score, ply);
             if (tt_score > -kDecisiveScore && tt_score < kDecisiveScore) {
                 const Score singular_beta =
-                    tt_score - kSingularMarginPerDepth * depth;
+                    tt_score - SEARCH_PARAM(SingularMargin) * depth / 16;
                 ++context.singular_searches;
                 frame.excluded_move = move;
                 const auto singular_score =
@@ -1103,7 +1112,8 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
                 if (singular_score < singular_beta) {
                     extension = 1;
                     if (!pv_node &&
-                        singular_score < singular_beta - kSingularDoubleMargin &&
+                        singular_score <
+                            singular_beta - SEARCH_PARAM(SingularDoubleMargin) &&
                         parent_double_extensions < kMaxDoubleExtensions) {
                         extension = 2;
                         ++context.double_extensions;
@@ -1176,11 +1186,11 @@ Score negamax(chess::Position& position, int depth, Score alpha, Score beta,
                     // Deeper/shallower re-search: trust a reduced score far
                     // above the best so far with one more ply, and one that
                     // barely beat it with one less.
-                    if (score > best_score + kLmrDeeperBase +
-                                    kLmrDeeperPerDepth * new_depth) {
+                    if (score > best_score + SEARCH_PARAM(DeeperBase) +
+                                    SEARCH_PARAM(DeeperPerDepth) * new_depth) {
                         ++new_depth;
                         ++context.lmr_deeper_researches;
-                    } else if (score < best_score + kLmrShallowerMargin) {
+                    } else if (score < best_score + SEARCH_PARAM(ShallowerMargin)) {
                         --new_depth;
                         ++context.lmr_shallower_researches;
                     }
@@ -1735,10 +1745,10 @@ void iterate(chess::Position& position, const SearchLimits& limits,
         Score beta = kInfinity;
         if (depth > 1 && best_score > -eval::kMateScore + kMaxPly &&
             best_score < eval::kMateScore - kMaxPly) {
-            alpha = std::max(-kInfinity, best_score - kAspirationWindow);
-            beta = std::min(kInfinity, best_score + kAspirationWindow);
+            alpha = std::max(-kInfinity, best_score - SEARCH_PARAM(AspWindow));
+            beta = std::min(kInfinity, best_score + SEARCH_PARAM(AspWindow));
         }
-        Score delta = kAspirationWindow;
+        Score delta = SEARCH_PARAM(AspWindow);
         bool partial_accepted = false;
         const chess::Move previous_best = result.best_move;
         for (;;) {

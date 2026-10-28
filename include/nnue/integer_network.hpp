@@ -75,4 +75,14 @@ struct IntegerNetwork {
         const NetworkParameters& parameters);
 };
 
+// Exact first-layer sums of `bucket` (before linear1_bias, in units of
+// linear1_unit) for accumulator values `first` (side to move) and `second`,
+// each accumulator_size long: totals[r] = sum over inputs i of
+// linear1[r][i] * clamp(value_i, 0, input_limit), r < kColumn (rows past
+// hidden_size are zero). Evaluation uses it; the SIMD kernels and the scalar
+// path compute it exactly, so their results are equal.
+void first_layer_sums(const IntegerNetwork& network, std::size_t bucket,
+                      const std::int32_t* first, const std::int32_t* second,
+                      std::int64_t* totals) noexcept;
+
 }  // namespace nnue

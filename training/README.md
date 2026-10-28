@@ -1078,3 +1078,209 @@ training/.venv/bin/python -m training.nnue.parity \
 A bucketed candidate is still experimental. It needs the SPRT screen against
 the champion and the gate with `--champion-sprt 0,10`, like any other
 network.
+
+## SPSA search tuning (`training.spsa`, October 27)
+
+The search constants live in one registry, `CHESS_SEARCH_PARAMS` in
+`include/search/search_params.hpp` (name, default, min, max, SPSA `c_end`,
+`r_end`). The default build compiles them as constants (search output is
+bit-identical to the hard-coded version). A tuning build,
+`cmake -DCHESS_SEARCH_TUNE=ON`, lists each as a UCI `spin` option, applies
+`setoption` values at the next `go` (never mid-search, so Lazy SMP threads
+share one set), and answers the non-standard `tuneparams` command with the
+parameter list as one JSON line.
+
+`training.spsa` runs Fishtest-style SPSA (alpha 0.602, gamma 0.101,
+A = 0.1 * iterations, per-parameter `c_end`/`r_end`): each iteration plays
+`--pairs-per-iteration` paired-opening game pairs (`tools/search_ab_openings.epd`)
+between theta+c*delta and theta-c*delta through `training.match.run_game`
+and `play_schedule` (`--concurrency`, `--tc`, `--nnue-file`/`--nnue-manifest`;
+without `--nnue-file` both engines play classical). `--state` is rewritten
+after every iteration and resumes a run; `--output` holds the rounded values;
+`--only A,B` tunes a subset; `--emit-cpp FILE` prints registry lines for the
+tuned values. Tuned values are only a candidate: verify them with an SPRT
+match on a default build before changing the registry defaults.
+
+```sh
+cmake -S . -B build-tune -DCMAKE_BUILD_TYPE=Release -DCHESS_SEARCH_TUNE=ON
+cmake --build build-tune -j 2
+python -m training.spsa --engine build-tune/chess_engine \
+  --nnue-file networks/packed-20261020/F-256-b8.nnue \
+  --iterations 3000 --pairs-per-iteration 3 --tc 5+0.05 --concurrency 3 \
+  --state spsa-state.json --output spsa-out.json
+python -m training.spsa --emit-cpp spsa-out.json
+```
+
+## Stockfish binpack import (October 27)
+
+Training data: Stockfish developers, official-stockfish/master-binpacks on
+Hugging Face, ODbL 1.0
+(<https://huggingface.co/datasets/official-stockfish/master-binpacks>). A
+dataset built from it is a derived database under the ODbL; its manifest
+carries the attribution, and it stays under `data/` (untracked).
+
+`training.import_binpack` turns a Stockfish `.binpack` file (a byte prefix is
+fine) into a packed dataset that `training.nnue.train_packed` reads
+unchanged. Decoding runs in the C++ helper `binpack_convert`
+(`tools/binpack/`, standard library only, built by the default CMake
+targets). Every position and move is rebuilt with the engine's `Position`
+and legal move generation; a move that is not legal marks the chunk corrupt.
+
+**Sources.** The reader is a clean-room implementation written from the
+format description in nodchip/Stockfish `docs/binpack.md` and the
+MIT-licensed reference implementation by Tomasz Sobczyk,
+<https://github.com/Sopel97/nnue_data_compress> (`compress_file.cpp`,
+`chess/Position.h`, `chess/Chess.h`), whose structure it follows. No code
+from Stockfish, nnue-pytorch, the `sfbinpack` crate, or other GPL readers
+was read or used.
+
+**Format notes.** The file is a sequence of independent chunks (`BINP`,
+little-endian u32 size, payload). A payload holds chains: a 32-byte stem
+(24-byte compressed position, 16-bit move, score, ply plus result, rule-50
+counter; big endian), a u16 ply count, then per ply a move coded as a piece
+index and a destination index (each in the minimum number of bits) and a
+4-bit variable-length score delta. En-passant squares count only when a
+legal en-passant capture exists, which is also how they enter the Zobrist
+key here. A truncated final chunk (the end of a prefix download) is skipped
+with a stderr note.
+
+**Filters** (flags, defaults in brackets; order: filters, sampling, dedupe):
+
+- side to move in check is dropped [on; `--keep-in-check`];
+- the recorded move is a capture, en passant included [on;
+  `--keep-capture-moves`]. The binpack move is the move the generator played
+  (with `pv2` data occasionally the second PV), standing in for the
+  `training.filter_quiet` best move;
+- game ply below `--min-ply` [16: UHO book positions end at ply 16];
+- `|score|` above `--max-abs-score` internal units [10000: drops mates and
+  the 32002 "no score" value];
+- seeded sampling `--sample-rate p --seed s` [1.0]. The data is ordered in
+  long game chains, so sample across the file rather than taking a prefix;
+  `--max-positions` then stops the run;
+- Zobrist dedupe, first occurrence in file order, and `--exclude-packed DIR
+  ...` drops positions already in other packed datasets (cross-source
+  dedupe).
+
+**Labels.** Scores are Stockfish internal units from the side to move:
+`score_cp = internal * 100 / 328` (`--internal-per-pawn`), then
+`target = tanh(score_cp / 800)` as in `training.teacher`. The game result is
+stored from the side to move and goes to the `result` column as is. Rows use
+source 5. Why 328: Stockfish's `NormalizeToPawnValue` was 328 in 2023
+until commit a901474b (January 2024, 328 to 345); it makes 100 cp a 50% win
+chance, the convention of our Stockfish teacher labels. It is
+not the conversion in force when this data was made (the dataset is tagged
+Stockfish 14, 2021; then UCI cp were `internal * 100 / 208`, `PawnValueEg`,
+and commit ad2aa8c0 of November 2022 reports a 50% win chance at 115 cp in
+June 2021, about 239 internal). Measured on the data itself, the win rate
+crosses 50% at about 285 internal units in the first chunk and 301 in a
+chunk at 2.5 GiB, so 328 is the closest of the published constants.
+
+**Split.** Binpacks carry no game id. A game is a run of chains whose ply
+keeps increasing and whose result from White's side stays the same; its id
+is the file offset of its first stem (in the first chunk every game starts at
+ply 16, and most stems join the previous game after a gap of 1-5 plies). A game
+goes to validation when `blake2b(seed, "<file stem>:<offset>")` falls below
+`--validation-fraction`, so a game never spans both splits.
+
+**Provenance.** `packed.manifest.json` has the usual columns, hashes, and
+records, a `shards` entry for the input (path, SHA-256, size, byte range),
+and `binpack_provenance`: attribution, license, format sources, converter
+binary and source hashes, the converter's counts, and label statistics. The
+publish step is shared with `training.nnue.packed` (`publish_packed`).
+
+```sh
+cmake --build build-binpack -j 2 --target binpack_convert
+BINPACK_CONVERT=build-binpack/binpack_convert training/.venv/bin/python \
+  -m training.import_binpack data/stockfish-binpacks/nodes5000pv2_UHO.head5g.binpack \
+  data/packed-binpack-20261027 --sample-rate 0.14 --seed 0 --max-positions 200000000
+```
+
+**Fixture results (first 2 MiB).** One complete chunk (the second is
+truncated and skipped): 10,056 chains, about 3,704 games, 385,000 positions.
+All 385,000 positions and moves were cross-checked with python-chess
+(valid positions, legal moves, every chain step reproduces the next
+position, Zobrist keys equal `sample_positions.zobrist_key`). Defaults kept
+281,629 (dropped: 64,382 capture moves, 35,466 in check, 3,523 duplicates,
+none for ply or score). Results: 73,390 wins, 135,142 draws, 73,097 losses;
+internal score percentiles 1/50/99 = -2048/0/2096. Decoding runs at about
+1.2-1.5M positions/s on one M1 core (about 25 minutes for the 5 GiB prefix's
+roughly 2 billion positions).
+
+`training/tests/test_import_binpack.py` builds binpacks by hand (no network)
+and checks rows, labels, filters, dedupe, truncation, and corrupt chunks; with
+`BINPACK_FIXTURE=<prefix file>` it also cross-checks real data against
+python-chess. `tests/binpack/binpack_test.cpp` (CTest `binpack`) checks the
+bit reader, sign folding, castling, en passant, and promotions on
+hand-encoded chains.
+
+## Apple GPU training (`--device`, October 27)
+
+`training.nnue.train_packed --device {cpu,mps,auto}` selects where training
+runs. The default `cpu` is bit-for-bit unchanged: same config (no `device`
+key), weights, optimizer state, and history as before. `auto` picks `mps`
+when it is available. Off the CPU:
+
+- the config records `"device": "mps"`, so a checkpoint resumes only on the
+  device it was trained on;
+- initial weights still come from the CPU generator, so every device starts
+  from the same network;
+- AdamW/Adam use the fused kernel (30 ms to 13 ms per step on mps);
+- checkpoints hold CPU tensors, so export, parity, and the gate load them
+  unchanged;
+- deterministic algorithms are off, because the mps `embedding_bag` backward
+  (`scatter_reduce`) has no deterministic kernel. Two mps runs with the same
+  seed differ by at most 4e-7 in any weight and by about 1e-9 in validation
+  MSE.
+
+No op falls back to the CPU, and `PYTORCH_ENABLE_MPS_FALLBACK` is not needed.
+On every device a thread pool (`--loader-threads`, default 16) gathers each
+batch's rows from the memory-mapped columns. A prefetch thread builds the
+HalfKP bags while the previous batch trains. Neither changes results.
+
+**Profile (256/32, 8 buckets, factorizer).** The old loop gathered rows with
+one thread. On a board file that is not in the page cache, that gather took
+382 ms of a 450 ms CPU step at batch 4096, so one thread reads only about
+10k rows/s. A 200M-row dataset (12.8 GB of boards) never fits in the page
+cache on a 16 GB machine. With 16 threads, cold gathers reach 110-170k
+rows/s. On mps at batch 16384, compute takes 37 ms forward, 54 ms backward
+(mostly `embedding_bag`, which beat gather plus `index_add` by 6x and a
+padded gather by 14x), and 13 ms for the step. Loading is fully hidden
+behind it.
+
+| rows/s (train steps only) | batch 4096 | 8192 | 16384 | 32768 |
+|---|---|---|---|---|
+| cpu, old loop, cached | 54,262 | | 80,173 | |
+| cpu, new loop, cached | 56,360 | 73,246 | 84,162 | 83,751 |
+| mps, old loop + `.to(mps)`, cached | 68,770 | | 120,269 | |
+| mps, new loop, cached | 102,716 | 130,371 | 150,555 | 163,533 |
+| cpu old / new, cold pages | 10,694 / 47,859 | | | |
+| mps old / new, cold pages | | | 22,204 / 146,347 | |
+
+Batch 65536 also runs but is slower (132k rows/s). Validation runs at about
+84k rows/s, bound by the Python metrics.
+
+**Quality.** These runs used a 4M-row random subset of `packed-20261018`
+(3.92M train, 81k validation), 2 epochs, the F-256-b8 recipe, and seed 0:
+
+| run | epoch 1 val MSE | epoch 2 val MSE | s/epoch |
+|---|---|---|---|
+| cpu, batch 4096 | 0.05576 | 0.05026 | 75 |
+| mps, batch 4096 | 0.05579 | 0.05037 | 42 |
+| mps, batch 16384, lr 0.001 | 0.06021 | 0.05567 | 29 |
+| mps, batch 16384, lr 0.002 | 0.05688 | 0.05125 | 28 |
+| mps, batch 16384, lr 0.004 | 0.06395 | 0.05061 | 28 |
+
+At the same batch size, cpu and mps agree to about 1e-4. Larger batches take
+fewer steps per epoch, so on a small dataset they need a higher learning
+rate. A 256/32 b8 network trained on mps exports in the unchanged v2 format
+and passes `training.nnue.parity`. `test_packed.py` checks the flag,
+thread-count invariance on the CPU, and mps training, resume, export, and
+C++ parity (skipped without mps).
+
+```sh
+training/.venv/bin/python -m training.nnue.train_packed data/packed-binpack-20261027 \
+  checkpoints/packed-binpack-20261027/G-256-b8.pt --epochs 6 --patience 2 \
+  --accumulator-size 256 --hidden-size 32 --factorizer --lr-decay 0.3 \
+  --weight-decay 0.5 --seed 0 --output-buckets 8 \
+  --device mps --batch-size 16384 --learning-rate 0.002
+```

@@ -8,6 +8,7 @@
 
 #include "chess/types.hpp"
 #include "eval/evaluator.hpp"
+#include "search/search_params.hpp"
 
 namespace search {
 
@@ -22,14 +23,17 @@ namespace search {
 // One centipawn is kCorrectionGrain entry units, so a correction is at most
 // kCorrectionLimit / kCorrectionGrain = 128 centipawns.
 inline constexpr std::size_t kCorrectionHistorySize = 16384;
-inline constexpr int kCorrectionLimit = 1024;
+// Defaults of the tunable CorrLimit, CorrGrain and CorrDepthDivisor search
+// parameters (see search_params.hpp); the code reads SEARCH_PARAM(...).
+inline constexpr int kCorrectionLimit = params::defaults::CorrLimit;
 inline constexpr int kCorrectionMaxBonus = kCorrectionLimit / 4;
-inline constexpr int kCorrectionGrain = 8;
+inline constexpr int kCorrectionGrain = params::defaults::CorrGrain;
 // Bonus = (search score - corrected static eval) * depth / kCorrectionDepthDivisor.
-inline constexpr int kCorrectionDepthDivisor = 8;
+inline constexpr int kCorrectionDepthDivisor = params::defaults::CorrDepthDivisor;
 
 static_assert((kCorrectionHistorySize & (kCorrectionHistorySize - 1U)) == 0U);
-static_assert(kCorrectionLimit <= std::numeric_limits<std::int16_t>::max());
+static_assert(params::kSpecs[static_cast<std::size_t>(params::Id::CorrLimit)]
+                  .max <= std::numeric_limits<std::int16_t>::max());
 
 struct PawnCorrectionHistory {
     std::array<std::array<std::int16_t, kCorrectionHistorySize>, 2> table{};
@@ -52,20 +56,21 @@ struct PawnCorrectionHistory {
         return table[chess::color_index(side)]
                     [static_cast<std::size_t>(pawn_key) &
                      (kCorrectionHistorySize - 1U)] /
-               kCorrectionGrain;
+               SEARCH_PARAM(CorrGrain);
     }
 
     // error = search score - corrected static eval (centipawns).
     void update(chess::Color side, std::uint64_t pawn_key, eval::Score error,
                 int depth) noexcept {
-        const int bonus = std::clamp(error * depth / kCorrectionDepthDivisor,
-                                     -kCorrectionMaxBonus, kCorrectionMaxBonus);
+        const int limit = SEARCH_PARAM(CorrLimit);
+        const int max_bonus = limit / 4;
+        const int bonus = std::clamp(error * depth / SEARCH_PARAM(CorrDepthDivisor),
+                                     -max_bonus, max_bonus);
         auto& value = entry(side, pawn_key);
         const int current = value;
         const int magnitude = bonus < 0 ? -bonus : bonus;
         value = static_cast<std::int16_t>(std::clamp(
-            current + bonus - current * magnitude / kCorrectionLimit,
-            -kCorrectionLimit, kCorrectionLimit));
+            current + bonus - current * magnitude / limit, -limit, limit));
     }
 };
 

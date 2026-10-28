@@ -51,6 +51,9 @@ function info_line(line) {
 }
 /^info string (build type|evaluator) / { next }
 $0 == "info string evaluator_status backend classical fallback_evals 0" { next }
+# Tuning builds (CHESS_SEARCH_TUNE) list their search parameters after
+# BookFile.
+protocol_line == 7 && /^option name [A-Za-z]+ type spin / { next }
 { protocol_line++ }
 protocol_line == 1 && $0 != "id name chess-engine" { fail() }
 protocol_line == 2 && $0 != "id author chess-engine" { fail() }

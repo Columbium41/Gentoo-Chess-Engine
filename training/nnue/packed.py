@@ -206,54 +206,74 @@ def build_packed(shard_dirs, output: Path, *, validation_fraction: float = 0.02,
         for array in files.values():
             array.flush()
         del files
-        np.save(staging / "train_index.npy", np.flatnonzero(~validation).astype(np.int64))
-        np.save(staging / "validation_index.npy", np.flatnonzero(validation).astype(np.int64))
         shutil.rmtree(parts)
-
-        columns = {name: np.load(staging / f"{name}.npy", mmap_mode="r")
-                   for name in ("source", "phase", "result")}
-        train_rows = int((~validation).sum())
         config = {"feature_layout_id": DATASET_FEATURE_LAYOUT_ID, "seed": seed,
                   "validation_fraction": validation_fraction,
                   "group_key": "root_game_id",
                   "split_rule": "blake2b_64(f'{seed}\\0{root_game_id}') < fraction * 2**64",
                   "dedupe": "zobrist_first_occurrence_in_shard_order",
                   "shard_dirs": [str(Path(directory)) for directory in shard_dirs]}
-        manifest = {
-            "manifest_version": PACKED_VERSION,
-            "kind": PACKED_KIND,
-            "feature_layout_id": DATASET_FEATURE_LAYOUT_ID,
-            "score_contract": contract,
-            "config": config,
-            "config_sha256": _canonical_sha256(config),
-            "records": {
-                "input": int(len(keep)),
-                "duplicates_dropped": int(len(keep) - total),
-                "total": total,
-                "train": train_rows,
-                "validation": total - train_rows,
-                "train_with_result": int((columns["result"][~validation] != NO_RESULT).sum()),
-                "sources": {str(value): int(count) for value, count in
-                            zip(*np.unique(columns["source"], return_counts=True))},
-                "phases": {PHASES[value]: int(count) for value, count in
-                           zip(*np.unique(columns["phase"], return_counts=True))},
-            },
-            "shards": summaries,
-            "files": {},
-        }
-        del columns
-        for name in (*COLUMNS, *INDEX_FILES):
-            path = staging / f"{name}.npy"
-            array = np.load(path, mmap_mode="r")
-            manifest["files"][name] = {"path": path.name, "sha256": _sha256(path),
-                                       "dtype": array.dtype.str, "shape": list(array.shape)}
-        (staging / MANIFEST_NAME).write_text(
-            json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        os.replace(staging, output)
-        return manifest
+        return publish_packed(staging, output, validation, contract=contract, config=config,
+                              shards=summaries, input_rows=int(len(keep)))
     finally:
         if staging.exists():
             shutil.rmtree(staging)
+
+
+def publish_packed(staging: Path, output: Path, validation, *, contract, config, shards,
+                   input_rows: int, extra: dict | None = None) -> dict[str, object]:
+    """Write the split indices and manifest for finished columns, then publish.
+
+    ``staging`` holds one ``.npy`` file per ``COLUMNS`` entry; ``validation``
+    is the per-row validation flag. ``extra`` adds top-level manifest keys
+    (provenance for non-shard sources such as ``training.import_binpack``).
+    The staging directory is renamed to ``output`` last.
+    """
+    staging, output = Path(staging), Path(output)
+    validation = np.asarray(validation, dtype=bool)
+    total = int(len(validation))
+    np.save(staging / "train_index.npy", np.flatnonzero(~validation).astype(np.int64))
+    np.save(staging / "validation_index.npy", np.flatnonzero(validation).astype(np.int64))
+
+    columns = {name: np.load(staging / f"{name}.npy", mmap_mode="r")
+               for name in ("source", "phase", "result")}
+    if any(len(column) != total for column in columns.values()):
+        raise ValueError("packed columns and the split disagree on the row count")
+    train_rows = int((~validation).sum())
+    manifest = {
+        "manifest_version": PACKED_VERSION,
+        "kind": PACKED_KIND,
+        "feature_layout_id": DATASET_FEATURE_LAYOUT_ID,
+        "score_contract": contract,
+        "config": config,
+        "config_sha256": _canonical_sha256(config),
+        "records": {
+            "input": int(input_rows),
+            "duplicates_dropped": int(input_rows - total),
+            "total": total,
+            "train": train_rows,
+            "validation": total - train_rows,
+            "train_with_result": int((columns["result"][~validation] != NO_RESULT).sum()),
+            "sources": {str(value): int(count) for value, count in
+                        zip(*np.unique(columns["source"], return_counts=True))},
+            "phases": {PHASES[value]: int(count) for value, count in
+                       zip(*np.unique(columns["phase"], return_counts=True))},
+        },
+        "shards": shards,
+        "files": {},
+    }
+    del columns
+    if extra:
+        manifest.update(extra)
+    for name in (*COLUMNS, *INDEX_FILES):
+        path = staging / f"{name}.npy"
+        array = np.load(path, mmap_mode="r")
+        manifest["files"][name] = {"path": path.name, "sha256": _sha256(path),
+                                   "dtype": array.dtype.str, "shape": list(array.shape)}
+    (staging / MANIFEST_NAME).write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(staging, output)
+    return manifest
 
 
 class PackedDataset:
@@ -376,4 +396,4 @@ if __name__ == "__main__":
 
 
 __all__ = ["NO_RESULT", "PHASES", "PackedDataset", "build_packed", "halfkp_bags",
-           "white_material"]
+           "publish_packed", "white_material"]

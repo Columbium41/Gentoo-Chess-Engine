@@ -84,8 +84,10 @@ void test_see_values_through_ordering() {
 }
 
 void test_history_gravity_bounds() {
-    static_assert(search::history_bonus(1) == 48);
-    static_assert(search::history_bonus(64) == search::kHistoryMaxBonus);
+    assert(search::history_bonus(1) == 48);
+    assert(search::history_bonus(64) == search::kHistoryMaxBonus);
+    assert(search::history_malus(1) == 48);
+    assert(search::history_malus(64) == search::kHistoryMaxBonus);
     // Repeated maximal bonuses and maluses saturate at the bound and never
     // pass it, from any starting value in range.
     for (const int start : {-search::kHistoryMax, -1, 0, 1,

@@ -21,6 +21,7 @@
 #include "chess/movegen.hpp"
 #include "nnue/weight_file.hpp"
 #include "search/search.hpp"
+#include "search/search_params.hpp"
 
 namespace uci {
 
@@ -37,9 +38,16 @@ void write_identification(std::ostream& protocol,
              << (default_nnue_file.empty() ? "<empty>" : default_nnue_file)
              << '\n'
              << "option name OwnBook type check default false\n"
-             << "option name BookFile type string default <empty>\n"
-             << "uciok\n"
-             << std::flush;
+             << "option name BookFile type string default <empty>\n";
+    if constexpr (search::params::kTunable) {
+        // SPSA tuning build: every search parameter is a spin option.
+        for (const auto& spec : search::params::kSpecs) {
+            protocol << "option name " << spec.name << " type spin default "
+                     << spec.value << " min " << spec.min << " max "
+                     << spec.max << '\n';
+        }
+    }
+    protocol << "uciok\n" << std::flush;
 }
 
 struct Tokens {
@@ -310,6 +318,10 @@ bool apply_option(const Tokens& tokens, Options& options, std::string& error) {
     if (name == "Threads" && value_index == 3 && parsed >= 1 &&
         static_cast<std::size_t>(parsed) <= search::kMaxSearchThreads) {
         options.threads = parsed;
+        return true;
+    }
+    // Tuning build: a search parameter, applied at the next go.
+    if (search::params::set_pending(name, parsed)) {
         return true;
     }
     error = "unknown option or value out of range";
@@ -649,6 +661,13 @@ int UciController::run(std::istream& input, std::ostream& protocol,
                 search_controller.set_threads(
                     static_cast<std::size_t>(options_.threads));
             }
+        } else if (tokens[0] == "tuneparams" && tokens.size() == 1) {
+            // Non-standard: the search parameters as one JSON line (for
+            // training.spsa). Values are those the next search will use.
+            stop_search();
+            search::params::apply_pending();
+            const std::lock_guard lock(protocol_mutex);
+            protocol << search::params::to_json() << '\n' << std::flush;
         } else if (tokens[0] == "ucinewgame" && tokens.size() == 1) {
             stop_search();
             search_controller.new_game();
@@ -668,6 +687,8 @@ int UciController::run(std::istream& input, std::ostream& protocol,
                     continue;
                 }
             }
+            // Parameter changes take effect here, while no search runs.
+            search::params::apply_pending();
             search_controller.start(position, limits);
         } else if (tokens[0] == "stop" && tokens.size() == 1) {
             stop_search();

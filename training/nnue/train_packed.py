@@ -20,8 +20,11 @@ import argparse
 import hashlib
 import json
 import math
+import queue
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -43,7 +46,12 @@ from .validate import EVALUATION_GROUP_DEFINITIONS, METRIC_VERSION, metrics_repo
 
 DEFAULT_BATCH_SIZE = 4096
 DEFAULT_TRAIN_SAMPLE_ROWS = 200_000
+DEFAULT_LOADER_THREADS = 16
+DEVICES = ("cpu", "mps", "auto")
 LOG_EVERY_BATCHES = 500
+PREFETCH_BATCHES = 3
+TRAIN_COLUMNS = ("board", "side_to_move", "target", "result")
+EVALUATION_COLUMNS = ("board", "side_to_move", "target", "source", "phase")
 
 
 def _canonical_sha256(value: object) -> str:
@@ -51,15 +59,122 @@ def _canonical_sha256(value: object) -> str:
                                      ensure_ascii=False, allow_nan=False).encode()).hexdigest()
 
 
-def _predict(model, columns):
+def resolve_device(device: str) -> str:
+    """Map ``cpu``/``mps``/``auto`` to the device training runs on."""
+    if device not in DEVICES:
+        raise ValueError(f"device must be one of {', '.join(DEVICES)}")
+    available = torch.backends.mps.is_available()
+    if device == "auto":
+        return "mps" if available else "cpu"
+    if device == "mps" and not available:
+        raise ValueError("device mps is not available")
+    return device
+
+
+class RowReader:
+    """Gather packed columns for a batch of row numbers with a thread pool.
+
+    Returns exactly what ``PackedDataset.rows`` returns (rows in sorted order)
+    for the requested columns. A dataset larger than the page cache is read
+    by random page faults, which a single thread serves at about 10k rows/s;
+    concurrent faults keep the SSD queue full (see ``training/README.md``).
+    """
+
+    def __init__(self, data: PackedDataset, threads: int):
+        self.data = data
+        self.threads = threads
+        self.pool = ThreadPoolExecutor(threads) if threads > 1 else None
+
+    def rows(self, index, names):
+        index = np.sort(np.asarray(index, dtype=np.int64))
+        arrays = [self.data.arrays[name] for name in names]
+        if self.pool is None or len(index) < 2 * self.threads:
+            return {name: np.asarray(array[index]) for name, array in zip(names, arrays)}
+        out = {name: np.empty((len(index), *array.shape[1:]), dtype=array.dtype)
+               for name, array in zip(names, arrays)}
+
+        def gather(part):
+            for name, array in zip(names, arrays):
+                out[name][part] = array[index[part]]
+
+        bounds = np.linspace(0, len(index), self.threads + 1).astype(np.int64)
+        list(self.pool.map(gather, (slice(start, end)
+                                    for start, end in zip(bounds[:-1], bounds[1:]))))
+        return out
+
+    def close(self):
+        if self.pool is not None:
+            self.pool.shutdown()
+
+
+def _prefetch(items, depth: int = PREFETCH_BATCHES):
+    """Yield ``items`` while a background thread computes up to ``depth`` ahead."""
+    ready: queue.Queue = queue.Queue(depth)
+    stop = threading.Event()
+    done = object()
+
+    def produce():
+        try:
+            for item in items:
+                while not stop.is_set():
+                    try:
+                        ready.put(item, timeout=0.1)
+                        break
+                    except queue.Full:
+                        pass
+                if stop.is_set():
+                    return
+            ready.put(done)
+        except BaseException as error:  # re-raised in the consumer
+            ready.put(error)
+
+    worker = threading.Thread(target=produce, daemon=True)
+    worker.start()
+    try:
+        while True:
+            item = ready.get()
+            if item is done:
+                return
+            if isinstance(item, BaseException):
+                raise item
+            yield item
+    finally:
+        stop.set()
+        while worker.is_alive():
+            try:
+                ready.get(timeout=0.1)
+            except queue.Empty:
+                pass
+        worker.join()
+
+
+def _bag_inputs(columns, buckets: int):
+    """CPU tensors for ``NnueModel.forward_bags`` from packed board columns."""
     white, black, offsets = halfkp_bags(columns["board"])
-    buckets = None
-    if model.output_buckets > 1:
-        # Each row is routed through the stack of its material bucket.
-        buckets = torch.from_numpy(output_buckets(columns["board"], model.output_buckets))
-    return model.forward_bags(
-        torch.from_numpy(white), torch.from_numpy(black), torch.from_numpy(offsets),
-        torch.from_numpy(columns["side_to_move"].astype(bool)), buckets).flatten()
+    # Each row is routed through the stack of its material bucket.
+    routed = (torch.from_numpy(output_buckets(columns["board"], buckets))
+              if buckets > 1 else None)
+    return (torch.from_numpy(white), torch.from_numpy(black), torch.from_numpy(offsets),
+            torch.from_numpy(columns["side_to_move"].astype(bool)), routed)
+
+
+def _forward(model, inputs):
+    device = model.white_bias.device
+    if device.type != "cpu":
+        inputs = tuple(None if value is None else value.to(device, non_blocking=True)
+                       for value in inputs)
+    return model.forward_bags(*inputs).flatten()
+
+
+def _cpu_state(value):
+    """A copy of a (nested) state dict with every tensor on the CPU."""
+    if isinstance(value, torch.Tensor):
+        return value.detach().cpu()
+    if isinstance(value, dict):
+        return {key: _cpu_state(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_cpu_state(item) for item in value]
+    return value
 
 
 def blended_targets(targets, results, weight: float):
@@ -73,15 +188,25 @@ def blended_targets(targets, results, weight: float):
     return np.clip(np.where(known, mixed, targets), -1.0, 1.0).astype(np.float32)
 
 
-def evaluate_packed(model, data: PackedDataset, index, batch_size: int) -> dict:
-    """Metric-v2 report (the ``validate_model`` schema) on teacher targets."""
+def evaluate_packed(model, data: PackedDataset, index, batch_size: int,
+                    reader: RowReader | None = None) -> dict:
+    """Metric-v2 report (the ``validate_model`` schema) on teacher targets.
+
+    Predictions are float32 on the model's device; the metrics accumulate in
+    Python floats, so CPU and mps reports are computed the same way.
+    """
     model.eval()
+    reader = reader or RowReader(data, 1)
+
+    def batches():
+        for start in range(0, len(index), batch_size):
+            columns = reader.rows(index[start:start + batch_size], EVALUATION_COLUMNS)
+            yield columns, _bag_inputs(columns, model.output_buckets)
 
     def rows():
         with torch.no_grad():
-            for start in range(0, len(index), batch_size):
-                columns = data.rows(index[start:start + batch_size])
-                predictions = _predict(model, columns).tolist()
+            for columns, inputs in _prefetch(batches()):
+                predictions = _forward(model, inputs).cpu().tolist()
                 yield from zip(predictions, columns["target"].tolist(),
                                map(str, columns["source"].tolist()),
                                (PHASES[value] for value in columns["phase"].tolist()),
@@ -103,10 +228,12 @@ def train_packed(dataset: Path, checkpoint: Path, *, epochs: int,
                  factorizer: bool = False, weight_decay: float = 0.0,
                  lr_decay: float = 1.0, output_buckets: int = 1, resume: bool = False,
                  new_experiment: bool = False, allow_fixture: bool = False,
+                 device: str = "cpu", loader_threads: int = DEFAULT_LOADER_THREADS,
                  invocation: list[str] | None = None, log=None):
     """Train through ``epochs`` epochs, keeping the lowest validation metric."""
     for name, value in (("epochs", epochs), ("batch_size", batch_size),
-                        ("train_sample_rows", train_sample_rows)):
+                        ("train_sample_rows", train_sample_rows),
+                        ("loader_threads", loader_threads)):
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise ValueError(f"{name} must be a positive integer")
     if epoch_rows is not None and (isinstance(epoch_rows, bool) or not isinstance(epoch_rows, int)
@@ -134,6 +261,7 @@ def train_packed(dataset: Path, checkpoint: Path, *, epochs: int,
     if selection_metric not in {"mse", "mae"}:
         raise ValueError("selection_metric must be mse or mae")
     validate_output_buckets(output_buckets)
+    device = resolve_device(device)
     log = log or (lambda line: None)
 
     dataset = Path(dataset).expanduser().resolve(strict=False)
@@ -173,6 +301,9 @@ def train_packed(dataset: Path, checkpoint: Path, *, epochs: int,
         # Absent for one bucket, so single-bucket configs are unchanged.
         config["output_buckets"] = output_buckets
         config["output_bucket_formula"] = OUTPUT_BUCKET_FORMULA
+    if device != "cpu":
+        # Absent for the CPU, so CPU configs (and their resume checks) are unchanged.
+        config["device"] = device
     config_hash = _canonical_sha256(config)
     validation_hash = data.file_sha256("validation_index")
     evaluation_config = {"batch_size": batch_size, "metric_version": METRIC_VERSION,
@@ -184,15 +315,24 @@ def train_packed(dataset: Path, checkpoint: Path, *, epochs: int,
 
     previous_rng = torch.get_rng_state()
     previous_deterministic = torch.are_deterministic_algorithms_enabled()
+    reader = RowReader(data, loader_threads)
     try:
-        torch.use_deterministic_algorithms(True)
+        # The mps embedding_bag backward accumulates with atomic adds and has no
+        # deterministic implementation, so mps runs are reproducible only to
+        # float32 rounding; CPU runs stay bit-for-bit deterministic.
+        torch.use_deterministic_algorithms(device == "cpu")
         torch.manual_seed(seed)
+        # Initial weights always come from the CPU generator, so every device
+        # starts from the same network.
         with torch.device("cpu"):
             model = model_from_config(config)
-        model = model.to(device="cpu", dtype=torch.float32)
+        model = model.to(device=device, dtype=torch.float32)
+        # The fused kernel is several times faster on mps; the CPU keeps the
+        # original implementation so its results are unchanged.
+        fused = {"fused": True} if device != "cpu" else {}
         optimizer = (torch.optim.AdamW(model.parameters(), lr=learning_rate,
-                                       weight_decay=weight_decay) if weight_decay
-                     else torch.optim.Adam(model.parameters(), lr=learning_rate))
+                                       weight_decay=weight_decay, **fused) if weight_decay
+                     else torch.optim.Adam(model.parameters(), lr=learning_rate, **fused))
         order_rng = np.random.default_rng([seed, 0])
         start_epoch, history = 0, []
         best_epoch, best_score, stale_epochs = 0, math.inf, 0
@@ -263,10 +403,16 @@ def train_packed(dataset: Path, checkpoint: Path, *, epochs: int,
                     "epoch": best_epoch, "criterion": selection_metric,
                     "ordering": config["ordering"], "stopping": {"patience": patience},
                     "history": history}
+            model_state, optimizer_state = model.state_dict(), optimizer.state_dict()
+            if device != "cpu":
+                # Checkpoints hold CPU tensors on every device, so export,
+                # parity, and resume load them exactly as before.
+                model_state, optimizer_state = _cpu_state(model_state), _cpu_state(
+                    optimizer_state)
             return {"epoch": epoch, "config": config,
                     "dataset_manifest_sha256": manifest_hash,
-                    "model_state_dict": model.state_dict(),
-                    "optimizer_state_dict": optimizer.state_dict(),
+                    "model_state_dict": model_state,
+                    "optimizer_state_dict": optimizer_state,
                     "torch_rng_state": torch.get_rng_state(),
                     "shuffle_rng_state": order_rng.bit_generator.state,
                     "history": history, "best_epoch": best_epoch, "best_score": best_score,
@@ -285,12 +431,20 @@ def train_packed(dataset: Path, checkpoint: Path, *, epochs: int,
             if epoch_rows is not None:
                 order = order[:epoch_rows]
             loss_sum, batches, started = 0.0, 0, time.monotonic()
-            for start in range(0, len(order), batch_size):
-                columns = data.rows(order[start:start + batch_size])
-                targets = torch.from_numpy(blended_targets(
-                    columns["target"], columns["result"], result_weight))
+
+            def train_batches(order=order):
+                # Runs in the prefetch thread: row gather and feature building
+                # overlap the previous batch's forward and backward passes.
+                for start in range(0, len(order), batch_size):
+                    columns = reader.rows(order[start:start + batch_size], TRAIN_COLUMNS)
+                    yield start, _bag_inputs(columns, output_buckets), torch.from_numpy(
+                        blended_targets(columns["target"], columns["result"], result_weight))
+
+            for start, inputs, targets in _prefetch(train_batches()):
+                if device != "cpu":
+                    targets = targets.to(device, non_blocking=True)
                 optimizer.zero_grad()
-                loss = _training_loss(_predict(model, columns), targets,
+                loss = _training_loss(_forward(model, inputs), targets,
                                       decisive_threshold=decisive_threshold,
                                       decisive_weight=decisive_weight)
                 loss.backward()
@@ -302,8 +456,9 @@ def train_packed(dataset: Path, checkpoint: Path, *, epochs: int,
                     log(f"epoch {epoch}: {rows}/{len(order)} rows, "
                         f"mean loss {loss_sum / batches:.5f}, "
                         f"{rows / (time.monotonic() - started):.0f} rows/s")
-            validation_metrics = evaluate_packed(model, data, data.validation_index, batch_size)
-            sample_metrics = evaluate_packed(model, data, sample, batch_size)
+            validation_metrics = evaluate_packed(model, data, data.validation_index, batch_size,
+                                                 reader)
+            sample_metrics = evaluate_packed(model, data, sample, batch_size, reader)
             metric = float(validation_metrics[selection_metric])
             if not math.isfinite(metric):
                 raise ValueError("validation selection metric must be finite")
@@ -358,6 +513,7 @@ def train_packed(dataset: Path, checkpoint: Path, *, epochs: int,
                 "validation": selected["validation"],
                 "checkpoint_sha256": checkpoint_hash, "metrics_path": str(metrics_path)}
     finally:
+        reader.close()
         torch.set_rng_state(previous_rng)
         torch.use_deterministic_algorithms(previous_deterministic)
 
@@ -399,6 +555,12 @@ def main(argv=None) -> int:
                         help="replicate the dense stack per material bucket "
                              f"(1 to {MAX_OUTPUT_BUCKETS}; 1 = single v1 stack); "
                              f"bucket = {OUTPUT_BUCKET_FORMULA}")
+    parser.add_argument("--device", choices=DEVICES, default="cpu",
+                        help="train on the CPU (default), the Apple GPU (mps), or mps "
+                             "when available (auto)")
+    parser.add_argument("--loader-threads", type=int, default=DEFAULT_LOADER_THREADS,
+                        help="threads that gather each batch's rows from the memory-mapped "
+                             "columns (results do not depend on it)")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--new-experiment", action="store_true")
     args = parser.parse_args(argv)
@@ -419,7 +581,8 @@ def main(argv=None) -> int:
             tied_perspectives=args.tied_perspectives, factorizer=args.factorizer,
             weight_decay=args.weight_decay, lr_decay=args.lr_decay,
             output_buckets=args.output_buckets, resume=args.resume,
-            new_experiment=args.new_experiment,
+            new_experiment=args.new_experiment, device=args.device,
+            loader_threads=args.loader_threads,
             invocation=list(sys.argv if argv is None else [sys.argv[0], *argv]),
             log=lambda line: print(line, file=sys.stderr, flush=True))
     except (OSError, ValueError, KeyError, TypeError) as error:

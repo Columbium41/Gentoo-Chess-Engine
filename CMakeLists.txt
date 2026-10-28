@@ -42,9 +42,33 @@ string(REPLACE "\"" "\\\"" CHESS_DEFAULT_NNUE_LITERAL "${CHESS_DEFAULT_NNUE_LITE
 # tactical moves, then quiet moves). 0 keeps the full-list search.
 set(CHESS_STAGED_MOVEGEN 0 CACHE STRING
     "Staged negamax move generation (0 or 1)")
+# SPSA tuning build: every search parameter (include/search/search_params.hpp)
+# becomes a UCI spin option. OFF compiles the defaults as constants.
+option(CHESS_SEARCH_TUNE "Expose search parameters as UCI options for SPSA" OFF)
+if(CHESS_SEARCH_TUNE)
+    set(CHESS_SEARCH_TUNE_VALUE 1)
+else()
+    set(CHESS_SEARCH_TUNE_VALUE 0)
+endif()
+# Explicit SIMD kernels for integer NNUE inference (include/nnue/simd.hpp):
+# NEON on arm64, AVX2 when the compiler targets it (e.g. -mavx2 or
+# -march=x86-64-v3 in CMAKE_CXX_FLAGS), else scalar. OFF forces the scalar
+# path; results are bit-identical either way.
+option(CHESS_NNUE_SIMD "Use NEON/AVX2 kernels for integer NNUE inference" ON)
+if(CHESS_NNUE_SIMD)
+    set(CHESS_NNUE_SIMD_VALUE 1)
+else()
+    set(CHESS_NNUE_SIMD_VALUE 0)
+endif()
 set(CHESS_ENGINE_SWITCHES "")
+if(NOT CHESS_NNUE_SIMD)
+    string(APPEND CHESS_ENGINE_SWITCHES "|nnue_simd=0")
+endif()
 if(NOT CHESS_STAGED_MOVEGEN STREQUAL "0")
     set(CHESS_ENGINE_SWITCHES "|staged_movegen=${CHESS_STAGED_MOVEGEN}")
+endif()
+if(CHESS_SEARCH_TUNE)
+    string(APPEND CHESS_ENGINE_SWITCHES "|search_tune=1")
 endif()
 string(SHA256 CHESS_ENGINE_BUILD_ID
     "${CMAKE_CXX_COMPILER_ID}|${CMAKE_CXX_COMPILER_VERSION}|${CMAKE_CXX_COMPILER_TARGET}|${CMAKE_SYSTEM_NAME}|${CMAKE_OSX_ARCHITECTURES}|cxx_std_20|${CMAKE_CXX_FLAGS}|${CMAKE_CXX_FLAGS_${CHESS_ENGINE_BUILD_TYPE_UPPER}}|${CHESS_ENGINE_WARNING_FLAGS}|${CHESS_ENGINE_BUILD_TYPE}|${CHESS_ENGINE_RUNTIME_CONTENTS}|${CHESS_DEFAULT_NNUE_FILE}${CHESS_ENGINE_SWITCHES}")
@@ -66,6 +90,7 @@ add_library(chess_core STATIC
     src/nnue/weight_file.cpp
     src/search/move_ordering.cpp
     src/search/search.cpp
+    src/search/search_params.cpp
     src/search/transposition_table.cpp
     src/uci/uci.cpp
     src/chess/zobrist.cpp
@@ -76,6 +101,13 @@ target_include_directories(chess_core PUBLIC include "${CHESS_ENGINE_GENERATED_I
 target_link_libraries(chess_core PUBLIC Threads::Threads)
 target_compile_definitions(chess_core PRIVATE
     CHESS_STAGED_MOVEGEN=${CHESS_STAGED_MOVEGEN})
+# Public: headers read parameters through SEARCH_PARAM, so every target must
+# agree on the mode.
+target_compile_definitions(chess_core PUBLIC
+    CHESS_SEARCH_TUNE=${CHESS_SEARCH_TUNE_VALUE})
+# Public so tests that include nnue/simd.hpp see the same kernel selection.
+target_compile_definitions(chess_core PUBLIC
+    CHESS_NNUE_SIMD=${CHESS_NNUE_SIMD_VALUE})
 
 if(MSVC)
     target_compile_options(chess_core PRIVATE /W4 /permissive-)
@@ -108,6 +140,22 @@ else()
 endif()
 
 target_link_libraries(chess_engine PRIVATE chess_core)
+
+# Stockfish binpack reader and the converter that training/import_binpack.py
+# drives (training data tooling; not part of the engine runtime).
+add_library(binpack_reader STATIC tools/binpack/binpack.cpp)
+target_include_directories(binpack_reader PUBLIC tools/binpack)
+target_link_libraries(binpack_reader PUBLIC chess_core)
+add_executable(binpack_convert tools/binpack/binpack_convert.cpp)
+target_link_libraries(binpack_convert PRIVATE binpack_reader)
+foreach(binpack_target IN ITEMS binpack_reader binpack_convert)
+    if(MSVC)
+        target_compile_options(${binpack_target} PRIVATE /W4 /permissive-)
+    else()
+        target_compile_options(${binpack_target} PRIVATE
+            -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion)
+    endif()
+endforeach()
 
 include(CTest)
 
@@ -280,6 +328,10 @@ if(BUILD_TESTING)
     target_link_libraries(uci_options_test PRIVATE chess_core)
     add_test(NAME uci_options COMMAND uci_options_test)
 
+    add_executable(search_params_test tests/search/search_params_test.cpp)
+    target_link_libraries(search_params_test PRIVATE chess_core)
+    add_test(NAME search_params COMMAND search_params_test)
+
     add_executable(uci_book_test tests/uci_book_test.cpp)
     target_link_libraries(uci_book_test PRIVATE chess_core)
     add_test(NAME uci_book COMMAND uci_book_test)
@@ -329,10 +381,26 @@ if(BUILD_TESTING)
     add_test(NAME nnue_inference_equivalence
         COMMAND nnue_inference_equivalence_test)
 
+    add_executable(binpack_test tests/binpack/binpack_test.cpp)
+    target_link_libraries(binpack_test PRIVATE binpack_reader)
+    add_test(NAME binpack COMMAND binpack_test)
+
     add_executable(nnue_output_buckets_test
         tests/nnue/output_buckets_test.cpp)
     target_link_libraries(nnue_output_buckets_test PRIVATE chess_core)
     add_test(NAME nnue_output_buckets COMMAND nnue_output_buckets_test)
+
+    # SIMD kernels against exact references, and integer inference of whole
+    # networks (synthetic, plus these real ones when present) against
+    # independent recomputation. Also `--bench NETWORK` for timing.
+    add_executable(nnue_simd_test tests/nnue/nnue_simd_test.cpp)
+    target_link_libraries(nnue_simd_test PRIVATE chess_core)
+    target_compile_definitions(nnue_simd_test PRIVATE
+        NNUE_SIMD_TEST_F256B8="${CMAKE_CURRENT_SOURCE_DIR}/networks/packed-20261020/F-256-b8.nnue"
+        NNUE_SIMD_TEST_E256="${CMAKE_CURRENT_SOURCE_DIR}/networks/packed-20261018/E-256.nnue"
+        NNUE_SIMD_TEST_D512="${CMAKE_CURRENT_SOURCE_DIR}/networks/packed-20261015/D-512.nnue")
+    add_test(NAME nnue_simd COMMAND nnue_simd_test)
+    set_tests_properties(nnue_simd PROPERTIES TIMEOUT 600)
 
     set(chess_test_targets
         chess_bitboard_test
@@ -354,6 +422,7 @@ if(BUILD_TESTING)
         search_controller_test
         search_smp_test
         uci_options_test
+        search_params_test
         uci_book_test
         nnue_golden_test
         weight_file_test
@@ -363,6 +432,8 @@ if(BUILD_TESTING)
         nnue_search_integration_test
         nnue_inference_equivalence_test
         nnue_output_buckets_test
+        nnue_simd_test
+        binpack_test
     )
     foreach(chess_test_target IN LISTS chess_test_targets)
         if(MSVC)

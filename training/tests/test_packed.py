@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import random
 import shutil
@@ -17,7 +19,9 @@ from training.nnue.manifest import prepare_dataset
 from training.nnue.model import NnueModel
 from training.nnue.packed import (NO_RESULT, PackedDataset, build_packed, halfkp_bags,
                                   white_material)
-from training.nnue.train_packed import blended_targets, evaluate_packed, train_packed
+from training.nnue.train_packed import (blended_targets, evaluate_packed, resolve_device,
+                                        train_packed)
+from training.nnue.train_packed import main as train_packed_main
 from training.nnue.parity import _make_model
 from training.nnue.validate import _predictions, validate_model
 from training.tests.test_real_export_parity import CppParityAssertions
@@ -225,6 +229,71 @@ class PackedDatasetTest(CppParityAssertions, unittest.TestCase):
         self.assertEqual((header.accumulator_size, header.hidden_size), (512, 32))
         self.assertEqual(header.payload_size,
                          2 * (2 * 512 + 2 * 40960 * 512 + 32 * 1024 + 32 + 32 * 32 + 32 + 32 + 1))
+
+    def test_device_flag_resolution(self):
+        self.assertEqual(resolve_device("cpu"), "cpu")
+        self.assertEqual(resolve_device("auto"),
+                         "mps" if torch.backends.mps.is_available() else "cpu")
+        with self.assertRaisesRegex(ValueError, "device must be"):
+            resolve_device("cuda")
+        if not torch.backends.mps.is_available():
+            with self.assertRaisesRegex(ValueError, "not available"):
+                resolve_device("mps")
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            train_packed_main([str(self.packed), str(self.root / "cli.pt"), "--epochs", "1",
+                               "--device", "cuda"])
+
+    def test_loader_threads_leave_cpu_training_unchanged(self):
+        # The threaded row gather and prefetch thread return the same batches,
+        # so a CPU run is bit-for-bit identical, and its config has no device.
+        out = self.root / "loader"
+        options = dict(epochs=2, batch_size=32, accumulator_size=64, hidden_size=16, seed=3,
+                       factorizer=True, weight_decay=0.5, output_buckets=8,
+                       train_sample_rows=50)
+        serial = train_packed(self.packed, out / "serial.pt", loader_threads=1, **options)
+        threaded = train_packed(self.packed, out / "threaded.pt", loader_threads=4,
+                                device="cpu", **options)
+        self.assertEqual(serial["history"][-1]["validation"],
+                         threaded["history"][-1]["validation"])
+        first, second = (torch.load(out / name, map_location="cpu", weights_only=False)
+                         for name in ("serial.pt", "threaded.pt"))
+        self.assertNotIn("device", first["config"])
+        self.assertEqual(first["config"], second["config"])
+        for key, value in first["model_state_dict"].items():
+            self.assertTrue(torch.equal(value, second["model_state_dict"][key]), key)
+
+    @unittest.skipUnless(torch.backends.mps.is_available(), "mps is not available")
+    def test_mps_training_matches_cpu_resumes_and_exports(self):
+        out = self.root / "mps"
+        options = dict(batch_size=32, accumulator_size=64, hidden_size=16, seed=6,
+                       factorizer=True, weight_decay=0.5, output_buckets=8,
+                       train_sample_rows=50)
+        cpu = train_packed(self.packed, out / "cpu.pt", epochs=2, **options)
+        mps = train_packed(self.packed, out / "mps.pt", epochs=2, device="mps", **options)
+        # Same initial weights and batches; only float32 rounding differs.
+        for left, right in zip(cpu["history"], mps["history"]):
+            self.assertAlmostEqual(left["validation"]["mse"], right["validation"]["mse"],
+                                   places=4)
+        checkpoint = torch.load(out / "mps.pt", map_location="cpu", weights_only=False)
+        self.assertEqual(checkpoint["config"]["device"], "mps")
+        for state in (checkpoint["model_state_dict"],
+                      *checkpoint["optimizer_state_dict"]["state"].values()):
+            self.assertEqual({value.device.type for value in state.values()
+                              if torch.is_tensor(value)}, {"cpu"})
+        train_packed(self.packed, out / "resumed.pt", epochs=1, device="mps", **options)
+        resumed = train_packed(self.packed, out / "resumed.pt", epochs=2, device="mps",
+                               resume=True, **options)
+        self.assertEqual([entry["epoch"] for entry in resumed["history"]], [1, 2])
+        with self.assertRaisesRegex(ValueError, "configuration"):
+            train_packed(self.packed, out / "resumed.pt", epochs=3, resume=True, **options)
+        export_checkpoint(out / "mps.pt", out / "mps.nnue", out / "mps.manifest.json",
+                          transformer_scale=0.0001, dense_scale=0.0001, output_scale=100.0)
+        exported = json.loads((out / "mps.manifest.json").read_text())
+        self.assertEqual(exported["training"]["config"]["device"], "mps")
+        model, _, _ = _make_model(out / "mps.pt")
+        header = self._assert_export_matches_cpp(model, out / "mps.nnue", output_scale=100.0,
+                                                 checkpoint_tolerance=1.0)
+        self.assertEqual(header.output_buckets, 8)
 
     def test_lr_decay_is_per_epoch_and_resume_safe(self):
         out = self.root / "decay"

@@ -1,9 +1,9 @@
 fen	depth	nodes	score	bestmove	pvs	aspiration	null	lmr	futility	razor
-rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1	5	2362	44	e2e3	80	5	55	107	80	1
+rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1	5	2388	44	e2e3	81	5	55	105	80	1
 r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 0 1	4	1983	-1	c1e3	32	3	22	27	129	15
 r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1	4	8071	61	e2a6	5	0	9	3	134	69
-8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1	7	4393	110	b4f4	50	4	119	529	303	69
+8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1	7	6629	13	b4f4	48	5	143	895	351	117
 r1bq1rk1/pp3ppp/2n1pn2/3p4/3P4/2PBPN2/PP3PPP/R1BQ1RK1 w - - 0 1	4	1068	140	f3g5	18	4	50	22	40	8
-3q3k/8/8/8/8/8/8/3RK3 w - - 0 1	5	449	609	d1d8	5	0	0	6	0	0
-8/8/3k4/8/8/3K4/4P3/8 w - - 0 1	8	40703	221	d3d2	254	5	0	3520	0	0
+3q3k/8/8/8/8/8/8/3RK3 w - - 0 1	5	448	609	d1d8	5	0	0	5	0	0
+8/8/3k4/8/8/3K4/4P3/8 w - - 0 1	8	14624	136	d3d2	100	2	0	1289	0	0
 rnbqkb1r/pp1p1ppp/4pn2/2p5/2PP4/2N5/PP2PPPP/R1BQKBNR w KQkq c6 0 4	4	2062	33	c1f4	41	4	18	17	17	6
