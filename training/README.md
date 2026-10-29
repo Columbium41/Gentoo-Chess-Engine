@@ -1284,3 +1284,17 @@ training/.venv/bin/python -m training.nnue.train_packed data/packed-binpack-2026
   --weight-decay 0.5 --seed 0 --output-buckets 8 \
   --device mps --batch-size 16384 --learning-rate 0.002
 ```
+
+### G-256-b8 (October 27–28)
+
+Trained with the command above on `data/packed-binpack-20261027` (185.6M
+rows; validation MSE by epoch 0.01054, 0.00903, 0.00810, 0.00763, 0.00747,
+0.00743). Export used `--transformer-scale 0.0001 --dense-scale 0.0001
+--output-scale 100`; parity passed
+(`networks/packed-binpack-20261027/G-256-b8-parity.json`). Screen vs
+F-256-b8: 180/246/58 (0.626, H1 at 484). Gate with `--champion-sprt 0,10`:
+**promote** (`G-256-b8-gate.json`; SPRT 125/179/60, 0.589, H1 at 364). The
+user made it the default on October 28.
+
+Attribution: data from the Stockfish developers
+(`official-stockfish/master-binpacks`), ODbL 1.0.

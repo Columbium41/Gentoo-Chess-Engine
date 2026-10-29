@@ -981,3 +981,23 @@ Per-position noise was ±5–30%. The scalar build is within noise of the
 pre-change build. `nnue_simd_test --bench NETWORK` repeats the
 micro-benchmark. AVX2 was compiled and run only under Rosetta; it was not
 timed on x86 hardware.
+
+**G-256-b8 default: Stockfish training data (October 27–28).** The first
+5 GiB of Stockfish's `nodes5000pv2_UHO.binpack` (1.86 billion positions) was
+converted with `training.import_binpack`: a 14% seeded sample, quiet filters
+(no check, no capture move, ply ≥ 16), Zobrist dedupe, giving 185.6M rows in
+`data/packed-binpack-20261027`. G-256-b8 (256/32, 8 buckets, champion recipe)
+trained for 6 epochs on the Apple GPU (`--device mps --batch-size 16384
+--learning-rate 0.002`, about 3.3 hours; validation MSE 0.00743). It passed
+parity, scored 180/246/58 (0.626, H1 at 484) in the SPRT screen against
+F-256-b8, and the gate with `--champion-sprt 0,10` returned **promote**
+(SPRT 125/179/60, 0.589, H1 at 364 games; long 13/6/1 vs F-256-b8 and
+19/1/0 vs classical; short 1/3/0 and 4/0/0), with no crashes, illegal moves,
+forfeits or fallbacks. All matches used the tuned, SIMD search on both
+sides. The user made `networks/packed-binpack-20261027/G-256-b8.nnue` the
+default; `build-default-oct28/` passes CTest 34/34 and its search is
+identical to the gated binary.
+
+Training data attribution: G-256-b8 is trained on data from the Stockfish
+developers, `official-stockfish/master-binpacks` on Hugging Face, licensed
+under the Open Database License (ODbL) 1.0.
