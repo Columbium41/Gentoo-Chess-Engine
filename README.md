@@ -1082,3 +1082,30 @@ counts. `nnue_v3_test --bench NETWORK [ROUNDS]` repeats the
 micro-benchmark for any network. Loading an L=1024 file takes about 0.5 s
 (CRC and overflow-bound check). AVX2 was compiled and run only under
 Rosetta; it was not timed on x86 hardware.
+
+## H-512-v3-qat default (October 30)
+
+H-512-v3 is the first v3 network (512 wide, 8 output buckets), trained on
+`data/packed-binpack-20261027` with the G-256-b8 recipe for 6 epochs on the
+Apple GPU (about 5 hours; float validation MSE 0.00709, against 0.00743 for
+G-256-b8). Exported as is, the integer network reached only 0.0131: most fc0
+and fc1 weights were about one 1/64 step, so they rounded to 0 or ±1. A
+2-epoch quantization-aware fine-tune (`--init-checkpoint H-512-v3.pt
+--quantization-aware --learning-rate 0.0005 --weight-decay 0`, factorizer
+folded; about 1.5 hours), whose forward pass reproduces the integer network
+exactly, brought the integer validation MSE to 0.00728.
+
+H-512-v3-qat passed v3 parity (3000/3000 exact `out` matches; quantized
+forward within 7e-6 runtime units of the file), scored 139/248/27 (0.635, H1
+at 414) in the SPRT screen against G-256-b8, and the gate with
+`--champion-sprt 0,10` returned **promote** (SPRT 63/125/20, 0.603, H1 at 208
+games; long 6/12/2 vs G-256-b8 and 20/0/0 vs classical; short 0/3/1 and
+2/2/0), with no crashes, illegal moves, forfeits or fallbacks. Both sides of
+every match used the same v3-capable build. The user made
+`networks/packed-binpack-20261027/H-512-v3-qat.nnue` the default;
+`build-default-oct30/` passes CTest 36/36 and loads it at startup with no
+fallback.
+
+Training data attribution: H-512-v3-qat is trained on data from the Stockfish
+developers, `official-stockfish/master-binpacks` on Hugging Face, licensed
+under the Open Database License (ODbL) 1.0.
