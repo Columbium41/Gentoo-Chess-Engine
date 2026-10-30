@@ -69,7 +69,9 @@ def verify_network_manifest(
     if _sha256(network_path) != expected_hash.lower():
         raise ValueError("network checksum does not match manifest")
 
-    header = validate_runtime_load(network_path)
+    from . import format_v3
+    v3 = format_v3.file_version(network_path) == format_v3.V3_VERSION
+    header = (format_v3.validate_runtime_load if v3 else validate_runtime_load)(network_path)
     weight_format = value.get("format")
     architecture = value.get("architecture")
     scales = value.get("quantization_scales")
@@ -87,10 +89,11 @@ def verify_network_manifest(
     fixture = value.get("compatibility") == "fixture-v1"
     if fixture and not allow_fixture:
         raise ValueError("fixture network manifests require allow_fixture=True")
-    if not fixture and value.get("format", {}).get("payload_order") != [
-        "white_bias", "black_bias", "white_transformer", "black_transformer",
-        "linear1", "linear1_bias", "linear2", "linear2_bias", "output", "output_bias",
-    ]:
+    if not fixture and value.get("format", {}).get("payload_order") != (
+        list(format_v3.V3_PAYLOAD_ORDER) if v3 else [
+            "white_bias", "black_bias", "white_transformer", "black_transformer",
+            "linear1", "linear1_bias", "linear2", "linear2_bias", "output", "output_bias",
+        ]):
         raise ValueError("network manifest payload order is invalid")
     if not fixture and value.get("format", {}).get("quantization_bits") != {
         "transformer": header.transformer_bits, "dense": header.dense_bits,
@@ -114,9 +117,19 @@ def verify_network_manifest(
                 score_contract.get("uci_cp_conversion") != "none" or not inverse_ok):
             raise ValueError("network manifest score contract is incomplete or inconsistent")
     expected_layers = [header.accumulator_size * 2, header.hidden_size, header.hidden_size, 1]
-    # v2 (output buckets) manifests record the count and formula; v1 ones
-    # have neither key.
-    if header.output_buckets > 1:
+    if v3:
+        from .model_v3 import FC0_OUTPUTS, FC1_INPUTS, V3_ARCHITECTURE
+        expected_layers = [header.accumulator_size, FC0_OUTPUTS, FC1_INPUTS,
+                           header.hidden_size, 1]
+        if (architecture.get("feature_set") != "HalfKAv2_hm" or
+                (not fixture and training.get("config", {}).get("architecture")
+                 != V3_ARCHITECTURE)):
+            raise ValueError("network manifest architecture does not match the v3 file")
+    elif "feature_set" in architecture:
+        raise ValueError("network manifest architecture does not match network file")
+    # v2 (output buckets) and v3 manifests record the count and formula; v1
+    # ones have neither key.
+    if header.output_buckets > 1 or v3:
         if (architecture.get("output_buckets") != header.output_buckets or
                 architecture.get("output_bucket_formula") != OUTPUT_BUCKET_FORMULA):
             raise ValueError("network manifest output buckets do not match network file")

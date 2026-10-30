@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -18,8 +19,10 @@
 // adds are exact mod 2^32. Results are therefore bit-identical to the scalar
 // build; only the float layers after the first one round, and they are the
 // same scalar code in both builds (tests/nnue/nnue_simd_test.cpp checks).
-// The int32 accumulator stays int32: the README's October 23 note explains
-// why int16 storage is not provably safe for the shipped networks.
+// The v1/v2 accumulator stays int32: the README's October 23 note explains
+// why int16 storage is not provably safe for those networks. Weight format
+// v3 (nnue/v3.hpp) uses int16, which its loader proves safe; its kernels
+// are at the end of this file.
 #ifndef CHESS_NNUE_SIMD
 #define CHESS_NNUE_SIMD 1
 #endif
@@ -458,6 +461,256 @@ inline void sparse_columns(const std::int16_t* columns,
                             _mm256_permute2x128_si256(lows, highs, 0x20));
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + 16U * h + 8U),
                             _mm256_permute2x128_si256(lows, highs, 0x31));
+    }
+#endif
+}
+
+// ---- v3 kernels (nnue/v3.hpp; docs/nnue-v3-format.md section 5) ----
+//
+// All exact integer arithmetic, bit-identical to the scalar reference in
+// src/nnue/v3.cpp: int16 adds wrap exactly like the scalar int16 cast, the
+// pairwise product is at most 127 * 127 (fits int16), and int8 x uint8 pair
+// sums are at most 2 * 127 * 127 = 32258, so neither vpmaddubsw nor the
+// NEON widening multiply-add ever saturates.
+
+// Channels kept in registers per pass of update_rows_i16.
+inline constexpr std::size_t kUpdateBlockI16 = 128;
+
+// out[c] = in[c] - sum(subs[i][c]) + sum(adds[j][c]) over int16 channels,
+// wrapping. `out` may equal `in`; rows must not overlap `out`.
+inline void update_rows_i16(std::int16_t* out, const std::int16_t* in,
+                            const std::int16_t* const* subs,
+                            std::size_t sub_count,
+                            const std::int16_t* const* adds,
+                            std::size_t add_count, std::size_t size) noexcept {
+    std::size_t channel = 0;
+#if defined(CHESS_NNUE_SIMD_NEON)
+    for (; channel + kUpdateBlockI16 <= size; channel += kUpdateBlockI16) {
+        int16x8_t acc[16];
+        for (std::size_t k = 0; k < 16U; ++k) {
+            acc[k] = vld1q_s16(in + channel + 8U * k);
+        }
+        for (std::size_t row = 0; row < sub_count; ++row) {
+            const std::int16_t* weights = subs[row] + channel;
+            for (std::size_t k = 0; k < 16U; ++k) {
+                acc[k] = vsubq_s16(acc[k], vld1q_s16(weights + 8U * k));
+            }
+        }
+        for (std::size_t row = 0; row < add_count; ++row) {
+            const std::int16_t* weights = adds[row] + channel;
+            for (std::size_t k = 0; k < 16U; ++k) {
+                acc[k] = vaddq_s16(acc[k], vld1q_s16(weights + 8U * k));
+            }
+        }
+        for (std::size_t k = 0; k < 16U; ++k) {
+            vst1q_s16(out + channel + 8U * k, acc[k]);
+        }
+    }
+    for (; channel + 8U <= size; channel += 8U) {
+        int16x8_t acc = vld1q_s16(in + channel);
+        for (std::size_t row = 0; row < sub_count; ++row) {
+            acc = vsubq_s16(acc, vld1q_s16(subs[row] + channel));
+        }
+        for (std::size_t row = 0; row < add_count; ++row) {
+            acc = vaddq_s16(acc, vld1q_s16(adds[row] + channel));
+        }
+        vst1q_s16(out + channel, acc);
+    }
+#else
+    const auto load = [](const std::int16_t* at) {
+        return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(at));
+    };
+    for (; channel + kUpdateBlockI16 <= size; channel += kUpdateBlockI16) {
+        __m256i acc[8];
+        for (std::size_t k = 0; k < 8U; ++k) {
+            acc[k] = load(in + channel + 16U * k);
+        }
+        for (std::size_t row = 0; row < sub_count; ++row) {
+            const std::int16_t* weights = subs[row] + channel;
+            for (std::size_t k = 0; k < 8U; ++k) {
+                acc[k] = _mm256_sub_epi16(acc[k], load(weights + 16U * k));
+            }
+        }
+        for (std::size_t row = 0; row < add_count; ++row) {
+            const std::int16_t* weights = adds[row] + channel;
+            for (std::size_t k = 0; k < 8U; ++k) {
+                acc[k] = _mm256_add_epi16(acc[k], load(weights + 16U * k));
+            }
+        }
+        for (std::size_t k = 0; k < 8U; ++k) {
+            _mm256_storeu_si256(
+                reinterpret_cast<__m256i*>(out + channel + 16U * k), acc[k]);
+        }
+    }
+    for (; channel + 16U <= size; channel += 16U) {
+        __m256i acc = load(in + channel);
+        for (std::size_t row = 0; row < sub_count; ++row) {
+            acc = _mm256_sub_epi16(acc, load(subs[row] + channel));
+        }
+        for (std::size_t row = 0; row < add_count; ++row) {
+            acc = _mm256_add_epi16(acc, load(adds[row] + channel));
+        }
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + channel), acc);
+    }
+#endif
+    for (; channel < size; ++channel) {
+        int value = in[channel];
+        for (std::size_t row = 0; row < sub_count; ++row) {
+            value -= subs[row][channel];
+        }
+        for (std::size_t row = 0; row < add_count; ++row) {
+            value += adds[row][channel];
+        }
+        out[channel] = static_cast<std::int16_t>(value);
+    }
+}
+
+// out[i] = (clamp(acc[i], 0, 127) * clamp(acc[i + half], 0, 127)) >> 7 for
+// i < half (values 0..126).
+inline void pairwise_u8(const std::int16_t* acc, std::size_t half,
+                        std::uint8_t* out) noexcept {
+    std::size_t index = 0;
+#if defined(CHESS_NNUE_SIMD_NEON)
+    const int16x8_t zero = vdupq_n_s16(0);
+    const int16x8_t top = vdupq_n_s16(127);
+    const auto clamp = [&](const std::int16_t* at) {
+        return vminq_s16(vmaxq_s16(vld1q_s16(at), zero), top);
+    };
+    const auto product = [&](std::size_t at) {
+        return vmovn_u16(vshrq_n_u16(
+            vreinterpretq_u16_s16(
+                vmulq_s16(clamp(acc + at), clamp(acc + half + at))),
+            7));
+    };
+    for (; index + 16U <= half; index += 16U) {
+        vst1q_u8(out + index,
+                 vcombine_u8(product(index), product(index + 8U)));
+    }
+    for (; index + 8U <= half; index += 8U) {
+        vst1_u8(out + index, product(index));
+    }
+#else
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i top = _mm256_set1_epi16(127);
+    const auto product = [&](std::size_t at) {
+        const auto clamp = [&](const std::int16_t* from) {
+            return _mm256_min_epi16(
+                _mm256_max_epi16(
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(from)),
+                    zero),
+                top);
+        };
+        return _mm256_srli_epi16(
+            _mm256_mullo_epi16(clamp(acc + at), clamp(acc + half + at)), 7);
+    };
+    for (; index + 32U <= half; index += 32U) {
+        // packus interleaves 128-bit lanes; the permute restores order.
+        const __m256i packed = _mm256_permute4x64_epi64(
+            _mm256_packus_epi16(product(index), product(index + 16U)), 0xD8);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + index), packed);
+    }
+    for (; index + 16U <= half; index += 16U) {
+        const __m256i p = product(index);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + index),
+                         _mm_packus_epi16(_mm256_castsi256_si128(p),
+                                          _mm256_extracti128_si256(p, 1)));
+    }
+#endif
+    for (; index < half; ++index) {
+        const int a = std::min(std::max(static_cast<int>(acc[index]), 0), 127);
+        const int b =
+            std::min(std::max(static_cast<int>(acc[index + half]), 0), 127);
+        out[index] = static_cast<std::uint8_t>((a * b) >> 7);
+    }
+}
+
+#if defined(CHESS_NNUE_SIMD_NEON)
+namespace detail {
+
+// acc += pairwise sums of int8 w times int8 x (x in [0, 127]).
+inline int32x4_t dot_i8(int32x4_t acc, int8x16_t w, int8x16_t x) noexcept {
+#if defined(__ARM_FEATURE_DOTPROD)
+    return vdotq_s32(acc, w, x);
+#else
+    int16x8_t products = vmull_s8(vget_low_s8(w), vget_low_s8(x));
+    products = vmlal_high_s8(products, w, x);
+    return vpadalq_s16(acc, products);
+#endif
+}
+
+}  // namespace detail
+#endif
+
+// out[r] = bias[r] + sum over c < cols of weights[r * cols + c] * x[c], for
+// r < rows. cols is a multiple of 32, x in [0, 127], weights in
+// [-127, 127]; exact int32 (the v3 loader bounds the biases).
+inline void affine_i8u8(const std::int8_t* weights, const std::int32_t* bias,
+                        const std::uint8_t* x, std::size_t rows,
+                        std::size_t cols, std::int32_t* out) noexcept {
+    std::size_t row = 0;
+#if defined(CHESS_NNUE_SIMD_NEON)
+    for (; row + 4U <= rows; row += 4U) {
+        int32x4_t acc[4] = {vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0),
+                            vdupq_n_s32(0)};
+        for (std::size_t c = 0; c < cols; c += 16U) {
+            const int8x16_t input = vreinterpretq_s8_u8(vld1q_u8(x + c));
+            for (std::size_t k = 0; k < 4U; ++k) {
+                acc[k] = detail::dot_i8(
+                    acc[k], vld1q_s8(weights + (row + k) * cols + c), input);
+            }
+        }
+        for (std::size_t k = 0; k < 4U; ++k) {
+            out[row + k] = bias[row + k] + vaddvq_s32(acc[k]);
+        }
+    }
+    for (; row < rows; ++row) {
+        int32x4_t acc = vdupq_n_s32(0);
+        for (std::size_t c = 0; c < cols; c += 16U) {
+            acc = detail::dot_i8(acc, vld1q_s8(weights + row * cols + c),
+                                 vreinterpretq_s8_u8(vld1q_u8(x + c)));
+        }
+        out[row] = bias[row] + vaddvq_s32(acc);
+    }
+#else
+    const __m256i ones = _mm256_set1_epi16(1);
+    const auto load = [](const void* at) {
+        return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(at));
+    };
+    const auto horizontal = [](__m256i value) {
+        __m128i sum = _mm_add_epi32(_mm256_castsi256_si128(value),
+                                    _mm256_extracti128_si256(value, 1));
+        sum = _mm_hadd_epi32(sum, sum);
+        sum = _mm_hadd_epi32(sum, sum);
+        return _mm_cvtsi128_si32(sum);
+    };
+    for (; row + 4U <= rows; row += 4U) {
+        __m256i acc[4] = {_mm256_setzero_si256(), _mm256_setzero_si256(),
+                          _mm256_setzero_si256(), _mm256_setzero_si256()};
+        for (std::size_t c = 0; c < cols; c += 32U) {
+            const __m256i input = load(x + c);
+            for (std::size_t k = 0; k < 4U; ++k) {
+                acc[k] = _mm256_add_epi32(
+                    acc[k],
+                    _mm256_madd_epi16(
+                        _mm256_maddubs_epi16(
+                            input, load(weights + (row + k) * cols + c)),
+                        ones));
+            }
+        }
+        for (std::size_t k = 0; k < 4U; ++k) {
+            out[row + k] = bias[row + k] + horizontal(acc[k]);
+        }
+    }
+    for (; row < rows; ++row) {
+        __m256i acc = _mm256_setzero_si256();
+        for (std::size_t c = 0; c < cols; c += 32U) {
+            acc = _mm256_add_epi32(
+                acc, _mm256_madd_epi16(
+                         _mm256_maddubs_epi16(load(x + c),
+                                              load(weights + row * cols + c)),
+                         ones));
+        }
+        out[row] = bias[row] + horizontal(acc);
     }
 #endif
 }

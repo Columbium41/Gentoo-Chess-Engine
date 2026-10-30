@@ -14,6 +14,9 @@ using Score = int;
 
 class Accumulator;
 struct NetworkIdentity {};
+namespace v3 {
+struct Network;
+}  // namespace v3
 
 inline constexpr std::size_t kFeatureCount = 40960;
 // Accumulator width of the champion network and of default-constructed
@@ -92,6 +95,10 @@ public:
     // Load either the Task 5.2 text fixture or the Task 5.3 binary format.
     static NnueNetwork load(const std::filesystem::path& weights);
     static NnueNetwork from_parameters(NetworkParameters parameters);
+    // A weight-format v3 network (nnue/v3.hpp). parameters() then holds only
+    // the dimensions (feature_count 22528, accumulator_size L, hidden_size
+    // 32, output_buckets, output_scale) and no weights.
+    static NnueNetwork from_v3(std::shared_ptr<const v3::Network> network);
 
     Score evaluate(const chess::Position& position) const;
     float evaluate_float(const chess::Position& position) const;
@@ -116,17 +123,23 @@ public:
     bool uses_integer_inference() const noexcept {
         return integer_ != nullptr;
     }
+    // The v3 network, or null for v1/v2 networks.
+    const v3::Network* v3() const noexcept { return v3_.get(); }
 
 private:
     friend class Accumulator;
 
     explicit NnueNetwork(NetworkParameters parameters);
+    NnueNetwork(NetworkParameters parameters,
+                std::shared_ptr<const v3::Network> v3);
 
     NetworkParameters parameters_;
     // Immutable integer form shared by copies; null for float networks.
     std::shared_ptr<const IntegerNetwork> integer_;
     // linear2 transposed for the second dense layer (see dense_columns).
     std::vector<float> linear2_columns_;
+    // Immutable v3 network shared by copies; null for v1/v2.
+    std::shared_ptr<const v3::Network> v3_;
     std::shared_ptr<const NetworkIdentity> identity_;
     std::uint64_t revision_ = 0;
 };

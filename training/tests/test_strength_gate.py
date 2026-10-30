@@ -9,6 +9,20 @@ import chess
 from training import strength_gate
 
 
+V3_HEADER = b"CHNNUE01" + (3).to_bytes(2, "little") + bytes(54)
+V3_PARITY = {
+    "kind": "nnue-v3-candidate-parity", "report_sha256": "d" * 64, "status": "passed",
+    "required_coverage_satisfied": True,
+    "parity": {"positions": 3000, "coverage": {"white_king_moves": 30}},
+    "float_vs_integer": {"forward": "quantized", "max_abs_difference": 1e-6},
+    "tolerances": {"qat_max_abs_runtime_units": 1e-3},
+    "helper": {"path": "/h", "sha256": "h" * 64,
+               "build": {"build_type": "Release", "build_identity": "b" * 64}},
+    "engine": {"path": "/e", "sha256": "e" * 64,
+               "activation": {"status": "confirmed", "build_identity": "b" * 64}},
+}
+
+
 class StrengthGateTest(unittest.TestCase):
     def test_default_tactical_moves_are_immediate_decisive_tactics(self):
         positions = strength_gate.load_positions(
@@ -364,9 +378,10 @@ class StrengthGateTest(unittest.TestCase):
         self.assertEqual(strength_gate.rejection_reasons(report),
                          ["long match against classical scored below 0.5"])
 
-    def _run_gate_with_stubs(self, root, outcome, **extra_args):
+    def _run_gate_with_stubs(self, root, outcome, candidate_bytes=b"c", mocks=None,
+                             **extra_args):
         from unittest import mock
-        (root / "candidate.nnue").write_bytes(b"c")
+        (root / "candidate.nnue").write_bytes(candidate_bytes)
         (root / "champion.nnue").write_bytes(b"h")
         for name in ("validation.json", "parity.json", "positions.epd", "openings.epd",
                      "sprt_openings.epd"):
@@ -406,17 +421,21 @@ class StrengthGateTest(unittest.TestCase):
         for name in ("cand.manifest.json", "champ.manifest.json"):
             (root / name).write_text("{}")
         move = {"move": "e2e4"}
+        mocks = {} if mocks is None else mocks
         with mock.patch.object(strength_gate, "verify_network_manifest", return_value=manifest), \
              mock.patch.object(strength_gate, "load_validation", return_value={"count": 1}), \
              mock.patch.object(strength_gate, "verify_parity_report", return_value={
                  "status": "pass", "required_coverage_satisfied": True, "binaries": {},
-                 "engine": {}}), \
+                 "engine": {}}) as v2_parity, \
+             mock.patch.object(strength_gate, "verify_v3_parity_report",
+                               return_value=V3_PARITY) as v3_parity, \
              mock.patch.object(strength_gate, "load_positions", return_value=[position]), \
              mock.patch.object(strength_gate, "probe", return_value=({}, {}, [move])), \
-             mock.patch.object(strength_gate, "build_run_record", return_value={}), \
+             mock.patch.object(strength_gate, "build_run_record", return_value={}) as run_record, \
              mock.patch.object(strength_gate.match, "candidate_metadata", return_value={"name": "n"}), \
              mock.patch.object(strength_gate.match, "run_match", side_effect=fake_run_match):
             report = strength_gate.run_gate(args)
+        mocks.update(v2=v2_parity, v3=v3_parity, run_record=run_record)
         return report, commands
 
     def test_run_gate_sprt_stage_h1_promotes_and_records_flags(self):
@@ -458,6 +477,64 @@ class StrengthGateTest(unittest.TestCase):
             report, commands = self._run_gate_with_stubs(Path(directory), "H1")
             self.assertFalse(any("--concurrency" in command for command in commands))
             self.assertNotIn("concurrency", report["config"])
+
+    def test_v3_candidate_routes_parity_to_the_v3_verifier(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            helper = root / "nnue_v3_eval"
+            helper.write_bytes(b"helper")
+            mocks = {}
+            report, commands = self._run_gate_with_stubs(
+                root, "H1", candidate_bytes=V3_HEADER, mocks=mocks, v3_helper=helper,
+                integration_binary=None, transition_binary=None)
+            self.assertEqual(report["decision"], "promote", report.get("rejection_reasons"))
+            self.assertEqual(len(commands), 5)
+            mocks["v2"].assert_not_called()
+            mocks["v3"].assert_called_once()
+            self.assertEqual(mocks["v3"].call_args.kwargs,
+                             {"helper_binary": helper, "engine_binary": Path(__file__)})
+            parity = report["parity"]
+            self.assertEqual(parity["format_version"], 3)
+            self.assertEqual(parity["path"], str((root / "parity.json").resolve()))
+            self.assertEqual(parity["report_sha256"], "d" * 64)
+            self.assertEqual(parity["binaries"], {"v3_helper": {"path": "/h", "sha256": "h" * 64}})
+            self.assertEqual(parity["float_vs_integer"]["forward"], "quantized")
+            self.assertEqual(parity["engine"]["activation"]["build_identity"], "b" * 64)
+            code = [path.name for path in mocks["run_record"].call_args.kwargs["code_paths"]]
+            self.assertIn("parity_v3.py", code)
+
+    def test_v1_v2_candidate_keeps_the_v2_verifier(self):
+        with tempfile.TemporaryDirectory() as directory:
+            mocks = {}
+            report, _ = self._run_gate_with_stubs(Path(directory), "H1", mocks=mocks)
+            mocks["v3"].assert_not_called()
+            mocks["v2"].assert_called_once()
+            self.assertEqual(set(report["parity"]), {"path", "sha256", "status", "binaries",
+                                                     "engine", "required_coverage_satisfied"})
+            code = [path.name for path in mocks["run_record"].call_args.kwargs["code_paths"]]
+            self.assertNotIn("parity_v3.py", code)
+
+    def test_main_requires_v2_helpers_only_for_v1_v2_candidates(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base = ["--engine", __file__, "--validation", "v.json", "--parity", "p.json",
+                    "--output", str(root / "gate.json")]
+            (root / "v3.nnue").write_bytes(V3_HEADER)
+            (root / "v2.nnue").write_bytes(b"CHNNUE01" + (2).to_bytes(2, "little") + bytes(54))
+            with mock.patch.object(strength_gate, "run_gate",
+                                   return_value={"decision": "promote"}) as run_gate, \
+                    mock.patch("sys.stdout"):
+                self.assertEqual(strength_gate.main(
+                    [*base, "--candidate", str(root / "v3.nnue"), "--v3-helper", "h"]), 0)
+                self.assertIsNone(run_gate.call_args.args[0].integration_binary)
+                for extra in ([], ["--integration-binary", "i", "--transition-binary", "t",
+                                   "--v3-helper", "h"]):
+                    with self.assertRaises(SystemExit) as raised, \
+                            mock.patch("sys.stderr"):
+                        strength_gate.main([*base, "--candidate", str(root / "v2.nnue"), *extra])
+                    self.assertEqual(raised.exception.code, 2)
+                self.assertEqual(run_gate.call_count, 1)
 
     def test_run_gate_sprt_stage_h0_rejects(self):
         with tempfile.TemporaryDirectory() as directory:

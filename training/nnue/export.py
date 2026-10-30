@@ -2,7 +2,8 @@
 
 A checkpoint trained with output buckets (``output_buckets`` > 1 in its
 training config) is written as v2; every other checkpoint is written as v1,
-byte-identical to before.
+byte-identical to before. A checkpoint whose config has ``"architecture":
+"halfka_v3"`` is written as v3 (``format_v3``, ``docs/nnue-v3-format.md``).
 """
 
 from __future__ import annotations
@@ -103,13 +104,22 @@ def _flatten(value: Any) -> list[float]:
     return [number]
 
 
-def _normalise_state_dict(state: Mapping[str, Any]) -> dict[str, Any]:
+def _normalise_state_dict(state: Mapping[str, Any],
+                          architecture: str | None = None) -> dict[str, Any]:
     normalised = {}
     for key, value in state.items():
         name = str(key)
         while name.startswith("module."):
             name = name[7:]
         normalised[name] = value
+    if architecture is not None:
+        from .model_v3 import STATE_KEYS, V3_ARCHITECTURE, fold_factorizer
+        if architecture != V3_ARCHITECTURE:
+            raise ValueError(f"unsupported architecture {architecture!r}")
+        missing = [key for key in STATE_KEYS if key not in normalised]
+        if missing:
+            raise ValueError("checkpoint is missing: " + ", ".join(missing))
+        return fold_factorizer(normalised)
     missing = [key for key in _STATE_KEYS if key not in normalised]
     if missing:
         raise ValueError("checkpoint is missing: " + ", ".join(missing))
@@ -165,7 +175,9 @@ def _load_checkpoint(path: Path) -> tuple[dict[str, Any], Mapping[str, Any]]:
         raise ValueError("checkpoint must contain a state dict")
     if not isinstance(state, Mapping):
         raise ValueError("checkpoint state dict is not a mapping")
-    return _normalise_state_dict(state), metadata
+    config = metadata.get("training_config")
+    architecture = config.get("architecture") if isinstance(config, Mapping) else None
+    return _normalise_state_dict(state, architecture), metadata
 
 
 def _reference(
@@ -355,11 +367,15 @@ def export_checkpoint(
     output: Path,
     manifest: Path,
     *,
-    transformer_scale: float,
-    dense_scale: float,
+    transformer_scale: float | None = None,
+    dense_scale: float | None = None,
     output_scale: float,
 ) -> None:
-    """Export a checkpoint and write its stable, score-unit manifest."""
+    """Export a checkpoint and write its stable, score-unit manifest.
+
+    v1/v2 need ``transformer_scale`` and ``dense_scale``; a ``halfka_v3``
+    checkpoint is written as v3, whose scales are fixed (127 and 64).
+    """
     checkpoint = Path(checkpoint).expanduser().resolve(strict=False)
     output = Path(output).expanduser().resolve(strict=False)
     manifest = Path(manifest).expanduser().resolve(strict=False)
@@ -379,6 +395,13 @@ def export_checkpoint(
     inputs.extend(transitive_provenance_paths(
         [Path(item) for item in inputs[1:]], documents=[(metadata, checkpoint.parent)]))
     validate_artifact_paths(inputs, [output, manifest])
+    if training["config"].get("architecture") is not None:
+        _export_v3(checkpoint, output, manifest, state, metadata, training,
+                   transformer_scale=transformer_scale, dense_scale=dense_scale,
+                   output_scale=output_scale)
+        return
+    if transformer_scale is None or dense_scale is None:
+        raise ValueError("v1/v2 export needs a transformer scale and a dense scale")
 
     shapes = {key: _shape(state[key]) for key in _STATE_KEYS}
     accumulator_size = shapes["white_bias"][0] if shapes["white_bias"] else 0
@@ -469,13 +492,109 @@ def export_checkpoint(
             stage.unlink(missing_ok=True)
 
 
+def _float_array(value: Any):
+    import numpy as np
+    detach = getattr(value, "detach", None)
+    if detach is not None:
+        value = detach().cpu().numpy()
+    array = np.asarray(value, dtype=np.float32)
+    if not np.isfinite(array).all():
+        raise ValueError("checkpoint contains a non-finite tensor value")
+    return array
+
+
+def _v3_float_tensors(state: Mapping[str, Any], config: Mapping[str, Any]) -> dict[str, Any]:
+    """Folded v3 state as ``format_v3.quantized_shapes`` float arrays."""
+    from .features_v3 import HALFKA_FEATURE_COUNT
+    from .model_v3 import FC0_OUTPUTS, FC1_INPUTS, FC1_OUTPUTS, validate_v3_accumulator
+    width = validate_v3_accumulator(config.get("accumulator_size"))
+    buckets = config.get("output_buckets", 1)
+    if (isinstance(buckets, bool) or not isinstance(buckets, int)
+            or not 1 <= buckets <= MAX_OUTPUT_BUCKETS):
+        raise ValueError(f"training config output_buckets must be in [1, {MAX_OUTPUT_BUCKETS}]")
+    if config.get("feature_count") != HALFKA_FEATURE_COUNT:
+        raise ValueError("training config feature_count does not match HalfKAv2_hm")
+    if config.get("hidden_size") != FC1_OUTPUTS:
+        raise ValueError("training config hidden_size must be 32 for v3")
+    expected = {
+        "transformer.weight": (HALFKA_FEATURE_COUNT, width), "bias": (width,),
+        "fc0.weight": (buckets * FC0_OUTPUTS, width), "fc0.bias": (buckets * FC0_OUTPUTS,),
+        "fc1.weight": (buckets * FC1_OUTPUTS, FC1_INPUTS), "fc1.bias": (buckets * FC1_OUTPUTS,),
+        "fc2.weight": (buckets, FC1_OUTPUTS), "fc2.bias": (buckets,),
+    }
+    arrays = {key: _float_array(state[key]) for key in expected}
+    for key, shape in expected.items():
+        if arrays[key].shape != shape:
+            raise ValueError(f"{key} has shape {arrays[key].shape}, expected {shape}")
+    return {
+        "ft_bias": arrays["bias"], "ft_weight": arrays["transformer.weight"],
+        "fc0_bias": arrays["fc0.bias"].reshape(buckets, FC0_OUTPUTS),
+        "fc0_weight": arrays["fc0.weight"].reshape(buckets, FC0_OUTPUTS, width),
+        "fc1_bias": arrays["fc1.bias"].reshape(buckets, FC1_OUTPUTS),
+        "fc1_weight": arrays["fc1.weight"].reshape(buckets, FC1_OUTPUTS, FC1_INPUTS),
+        "fc2_bias": arrays["fc2.bias"].reshape(buckets, 1),
+        "fc2_weight": arrays["fc2.weight"].reshape(buckets, 1, FC1_OUTPUTS),
+    }
+
+
+def _export_v3(checkpoint: Path, output: Path, manifest: Path, state: Mapping[str, Any],
+               metadata: Mapping[str, Any], training: Mapping[str, Any], *,
+               transformer_scale: float | None, dense_scale: float | None,
+               output_scale: float) -> None:
+    """Quantize a ``halfka_v3`` checkpoint and publish the v3 file and manifest."""
+    from .format_v3 import (DENSE_SCALE, TRANSFORMER_SCALE, V3_PAYLOAD_ORDER,
+                            quantize_network, write_v3)
+    from .model_v3 import FC0_OUTPUTS, FC1_INPUTS, FC1_OUTPUTS
+    if ((transformer_scale is not None and transformer_scale != TRANSFORMER_SCALE)
+            or (dense_scale is not None and dense_scale != DENSE_SCALE)):
+        raise ValueError("v3 scales are fixed: transformer 127 and dense 64 "
+                         "(omit --transformer-scale and --dense-scale)")
+    network = quantize_network(_v3_float_tensors(state, training["config"]))
+    output.parent.mkdir(parents=True, exist_ok=True)
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    staged: list[tuple[Path, Path]] = []
+    try:
+        net_fd, net_name = tempfile.mkstemp(prefix=f".{output.name}.", suffix=".tmp",
+                                            dir=output.parent)
+        os.close(net_fd)
+        network_stage = Path(net_name)
+        staged.append((network_stage, output))
+        header = write_v3(network_stage, network, output_scale=output_scale)
+        value = _manifest(checkpoint, output, header, metadata, training, network_stage)
+        value["format"]["payload_order"] = list(V3_PAYLOAD_ORDER)
+        value["architecture"] = {
+            "feature_set": "HalfKAv2_hm",
+            "feature_count": header.feature_count,
+            "accumulator_size": header.accumulator_size,
+            "hidden_size": header.hidden_size,
+            "activation": "pairwise_clipped_relu_product",
+            # Input, fc0, fc1 input (z), fc1, output; fc0 output 15 is the skip.
+            "layers": [header.accumulator_size, FC0_OUTPUTS, FC1_INPUTS, FC1_OUTPUTS, 1],
+            "output_buckets": header.output_buckets,
+            "output_bucket_formula": OUTPUT_BUCKET_FORMULA,
+        }
+        manifest_fd, manifest_name = tempfile.mkstemp(
+            prefix=f".{manifest.name}.", suffix=".tmp", dir=manifest.parent)
+        os.close(manifest_fd)
+        manifest_stage = Path(manifest_name)
+        staged.append((manifest_stage, manifest))
+        manifest_stage.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+        publish_artifacts(staged, manifest_last=manifest)
+    finally:
+        for stage, _ in staged:
+            stage.unlink(missing_ok=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("manifest", type=Path)
-    parser.add_argument("--transformer-scale", type=float, required=True)
-    parser.add_argument("--dense-scale", type=float, required=True)
+    parser.add_argument("--transformer-scale", type=float,
+                        help="v1/v2 transformer quantization step (required there; "
+                             "v3 scales are fixed)")
+    parser.add_argument("--dense-scale", type=float,
+                        help="v1/v2 dense quantization step (required there)")
     parser.add_argument("--output-scale", type=float, required=True)
     args = parser.parse_args()
     export_checkpoint(

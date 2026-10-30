@@ -12,6 +12,23 @@ are comparable and show whether the model can fit its own training data.
 Checkpoints, the ``.latest`` resume state, and the ``.metrics.json`` sidecar
 have the same structure as ``training.nnue.train``, so export, parity, and
 the strength gate accept them unchanged.
+
+``--architecture halfka_v3`` trains the weight format v3 network
+(``model_v3.NnueModelV3``: HalfKAv2_hm bags from ``features_v3.halfka_bags``,
+pairwise activation, weights clamped after every optimizer step); the config
+then records ``"architecture": "halfka_v3"``. The default (``halfkp``) adds
+nothing to the config and trains exactly as before.
+
+``--init-checkpoint PATH`` starts from the weights of an existing checkpoint
+(same architecture, feature count, widths and output buckets; the optimizer
+starts fresh) and records its SHA-256 in the config. ``--quantization-aware``
+(``halfka_v3`` only) trains through the exact integer forward of
+``NnueModelV3`` (``set_quantization_aware``), so the training loss and the
+validation metrics are those of the exported integer network. An initial
+checkpoint with a factorizer is folded first (``fold_factorizer``) and
+trained without one, because the exporter quantizes the folded rows; the
+config then records ``"factorizer_folded": true`` and the transformer clamp
+widens to the folded range [-4, 4]. Neither flag changes anything when absent.
 """
 
 from __future__ import annotations
@@ -32,7 +49,10 @@ import torch
 
 from ..artifacts import validate_artifact_paths
 from ..run_record import build_run_record, continuation_differences
+from .features_v3 import HALFKA_FEATURE_COUNT, halfka_bags
 from .model import model_from_config, validate_training_architecture
+from .model_v3 import (FC1_OUTPUTS, V3_ARCHITECTURE, NnueModelV3, fold_factorizer,
+                       validate_v3_accumulator)
 from .packed import (NO_RESULT, PHASES, PackedDataset, halfkp_bags, output_buckets,
                      white_material)
 from .spec import (ACCUMULATOR_SIZE, FEATURE_COUNT, HIDDEN_SIZE, MAX_OUTPUT_BUCKETS,
@@ -48,6 +68,7 @@ DEFAULT_BATCH_SIZE = 4096
 DEFAULT_TRAIN_SAMPLE_ROWS = 200_000
 DEFAULT_LOADER_THREADS = 16
 DEVICES = ("cpu", "mps", "auto")
+ARCHITECTURES = ("halfkp", V3_ARCHITECTURE)
 LOG_EVERY_BATCHES = 500
 PREFETCH_BATCHES = 3
 TRAIN_COLUMNS = ("board", "side_to_move", "target", "result")
@@ -148,9 +169,12 @@ def _prefetch(items, depth: int = PREFETCH_BATCHES):
         worker.join()
 
 
-def _bag_inputs(columns, buckets: int):
-    """CPU tensors for ``NnueModel.forward_bags`` from packed board columns."""
-    white, black, offsets = halfkp_bags(columns["board"])
+def _bag_inputs(columns, buckets: int, halfka: bool = False):
+    """CPU tensors for ``NnueModel.forward_bags`` from packed board columns.
+
+    With ``halfka`` the bags are HalfKAv2_hm (``NnueModelV3``).
+    """
+    white, black, offsets = (halfka_bags if halfka else halfkp_bags)(columns["board"])
     # Each row is routed through the stack of its material bucket.
     routed = (torch.from_numpy(output_buckets(columns["board"], buckets))
               if buckets > 1 else None)
@@ -159,7 +183,7 @@ def _bag_inputs(columns, buckets: int):
 
 
 def _forward(model, inputs):
-    device = model.white_bias.device
+    device = next(model.parameters()).device
     if device.type != "cpu":
         inputs = tuple(None if value is None else value.to(device, non_blocking=True)
                        for value in inputs)
@@ -201,7 +225,8 @@ def evaluate_packed(model, data: PackedDataset, index, batch_size: int,
     def batches():
         for start in range(0, len(index), batch_size):
             columns = reader.rows(index[start:start + batch_size], EVALUATION_COLUMNS)
-            yield columns, _bag_inputs(columns, model.output_buckets)
+            yield columns, _bag_inputs(columns, model.output_buckets,
+                                       isinstance(model, NnueModelV3))
 
     def rows():
         with torch.no_grad():
@@ -214,6 +239,39 @@ def evaluate_packed(model, data: PackedDataset, index, batch_size: int,
                                white_material(columns["board"]).tolist())
 
     return metrics_report(rows())
+
+
+INIT_MATCH_KEYS = ("architecture", "feature_count", "accumulator_size", "hidden_size",
+                   "output_buckets")
+
+
+def load_init_state(path: Path, config: dict, *, quantization_aware: bool):
+    """Model state of ``path`` for a run with ``config``; returns ``(state, folded)``.
+
+    The architecture, feature count, widths and output buckets must match. For
+    quantization-aware training a factorizer is folded into the transformer.
+    """
+    saved = torch.load(path, map_location="cpu", weights_only=False)
+    if not isinstance(saved, dict) or "config" not in saved or "model_state_dict" not in saved:
+        raise ValueError(f"init checkpoint {path} is not a training checkpoint")
+    source = saved["config"]
+    defaults = {"output_buckets": 1}
+    mismatched = [f"{key} {source.get(key, defaults.get(key))!r} != "
+                  f"{config.get(key, defaults.get(key))!r}"
+                  for key in INIT_MATCH_KEYS
+                  if source.get(key, defaults.get(key)) != config.get(key, defaults.get(key))]
+    if mismatched:
+        raise ValueError("init checkpoint does not match this run: " + "; ".join(mismatched))
+    state = dict(saved["model_state_dict"])
+    has_factorizer = "factor_transformer.weight" in state
+    if quantization_aware and has_factorizer:
+        return fold_factorizer(state), True
+    if has_factorizer != bool(config.get("factorizer", False)):
+        raise ValueError("init checkpoint " + ("has" if has_factorizer else "has no")
+                         + " factorizer; " + ("pass" if has_factorizer else "drop")
+                         + " --factorizer")
+    # A transformer folded earlier keeps the folded clamp range.
+    return state, bool(source.get("factorizer_folded", False))
 
 
 def train_packed(dataset: Path, checkpoint: Path, *, epochs: int,
@@ -229,8 +287,15 @@ def train_packed(dataset: Path, checkpoint: Path, *, epochs: int,
                  lr_decay: float = 1.0, output_buckets: int = 1, resume: bool = False,
                  new_experiment: bool = False, allow_fixture: bool = False,
                  device: str = "cpu", loader_threads: int = DEFAULT_LOADER_THREADS,
+                 architecture: str = "halfkp", init_checkpoint: Path | None = None,
+                 quantization_aware: bool = False,
                  invocation: list[str] | None = None, log=None):
-    """Train through ``epochs`` epochs, keeping the lowest validation metric."""
+    """Train through ``epochs`` epochs, keeping the lowest validation metric.
+
+    ``architecture="halfka_v3"`` trains ``NnueModelV3`` (``hidden_size`` must
+    be 32, the fc1 width; tied perspectives do not apply). ``init_checkpoint``
+    and ``quantization_aware`` are described in the module docstring.
+    """
     for name, value in (("epochs", epochs), ("batch_size", batch_size),
                         ("train_sample_rows", train_sample_rows),
                         ("loader_threads", loader_threads)):
@@ -244,8 +309,25 @@ def train_packed(dataset: Path, checkpoint: Path, *, epochs: int,
         raise ValueError("patience must be a positive integer")
     if isinstance(seed, bool) or not isinstance(seed, int):
         raise ValueError("seed must be an integer")
-    fixture_only = validate_training_architecture(accumulator_size, hidden_size,
-                                                  allow_fixture=allow_fixture)
+    if architecture not in ARCHITECTURES:
+        raise ValueError(f"architecture must be one of {', '.join(ARCHITECTURES)}")
+    halfka = architecture == V3_ARCHITECTURE
+    if halfka:
+        validate_v3_accumulator(accumulator_size)
+        if hidden_size != FC1_OUTPUTS:
+            raise ValueError("halfka_v3 hidden_size must be 32")
+        if tied_perspectives:
+            raise ValueError("halfka_v3 always shares one transformer; drop tied_perspectives")
+        fixture_only = False
+    else:
+        fixture_only = validate_training_architecture(accumulator_size, hidden_size,
+                                                      allow_fixture=allow_fixture)
+    if quantization_aware:
+        if not halfka:
+            raise ValueError("quantization_aware needs architecture halfka_v3")
+        if factorizer:
+            raise ValueError("quantization-aware training uses the folded transformer; "
+                             "drop factorizer (an init checkpoint's factorizer is folded)")
     if not math.isfinite(learning_rate) or learning_rate <= 0:
         raise ValueError("learning_rate must be finite and positive")
     if not math.isfinite(weight_decay) or weight_decay < 0:
@@ -280,13 +362,17 @@ def train_packed(dataset: Path, checkpoint: Path, *, epochs: int,
                    "validation_records": int(len(data.validation_index))}
 
     config = {"seed": seed, "batch_size": batch_size, "learning_rate": learning_rate,
-              "feature_count": FEATURE_COUNT, "accumulator_size": accumulator_size,
+              "feature_count": HALFKA_FEATURE_COUNT if halfka else FEATURE_COUNT,
+              "accumulator_size": accumulator_size,
               "hidden_size": hidden_size, "decisive_threshold": decisive_threshold,
               "decisive_weight": decisive_weight, "dataset_target_scale": target_scale,
               "selection_metric": selection_metric, "ordering": "seeded_permutation",
               "patience": patience, "dataset_format": "packed-v1",
               "result_weight": result_weight, "epoch_rows": epoch_rows,
               "train_sample_rows": train_sample_rows}
+    if halfka:
+        # Absent for HalfKP, so v1/v2 configs are unchanged.
+        config["architecture"] = V3_ARCHITECTURE
     if fixture_only:
         config["fixture_only"] = True
     if tied_perspectives:
@@ -304,6 +390,17 @@ def train_packed(dataset: Path, checkpoint: Path, *, epochs: int,
     if device != "cpu":
         # Absent for the CPU, so CPU configs (and their resume checks) are unchanged.
         config["device"] = device
+    init_state = None
+    if init_checkpoint is not None:
+        # Absent without an initial checkpoint, so other configs are unchanged.
+        init_checkpoint = Path(init_checkpoint).expanduser().resolve(strict=False)
+        init_state, folded = load_init_state(init_checkpoint, config,
+                                             quantization_aware=quantization_aware)
+        config["init_checkpoint_sha256"] = _sha256_file(init_checkpoint)
+        if folded:
+            config["factorizer_folded"] = True
+    if quantization_aware:
+        config["quantization_aware"] = True
     config_hash = _canonical_sha256(config)
     validation_hash = data.file_sha256("validation_index")
     evaluation_config = {"batch_size": batch_size, "metric_version": METRIC_VERSION,
@@ -326,7 +423,14 @@ def train_packed(dataset: Path, checkpoint: Path, *, epochs: int,
         # starts from the same network.
         with torch.device("cpu"):
             model = model_from_config(config)
+        if init_state is not None:
+            try:
+                model.load_state_dict(init_state)
+            except RuntimeError as error:
+                raise ValueError(f"init checkpoint state does not fit the model: {error}") \
+                    from error
         model = model.to(device=device, dtype=torch.float32)
+        clamp_weights = getattr(model, "clamp_weights", None)
         # The fused kernel is several times faster on mps; the CPU keeps the
         # original implementation so its results are unchanged.
         fused = {"fused": True} if device != "cpu" else {}
@@ -363,10 +467,13 @@ def train_packed(dataset: Path, checkpoint: Path, *, epochs: int,
             tool="training.nnue.train_packed", config=config, seed=seed,
             invocation=invocation if invocation is not None else [],
             invocation_source="captured" if invocation is not None else "reconstructed",
-            input_paths={"dataset_manifest": data.manifest_path},
+            input_paths={"dataset_manifest": data.manifest_path,
+                         **({"init_checkpoint": init_checkpoint}
+                            if init_checkpoint is not None else {})},
             code_paths=(Path(__file__), *(code_dir / name for name in (
                 "packed.py", "model.py", "validate.py", "train.py", "manifest.py",
-                "features.py", "spec.py", "dataset.py")),
+                "features.py", "spec.py", "dataset.py",
+                *(("model_v3.py", "features_v3.py") if halfka else ()))),
                 code_dir.parent / "run_record.py", code_dir.parent / "artifacts.py"),
             resume=resume_info)
         if resume_info is not None:
@@ -437,7 +544,7 @@ def train_packed(dataset: Path, checkpoint: Path, *, epochs: int,
                 # overlap the previous batch's forward and backward passes.
                 for start in range(0, len(order), batch_size):
                     columns = reader.rows(order[start:start + batch_size], TRAIN_COLUMNS)
-                    yield start, _bag_inputs(columns, output_buckets), torch.from_numpy(
+                    yield start, _bag_inputs(columns, output_buckets, halfka), torch.from_numpy(
                         blended_targets(columns["target"], columns["result"], result_weight))
 
             for start, inputs, targets in _prefetch(train_batches()):
@@ -449,6 +556,8 @@ def train_packed(dataset: Path, checkpoint: Path, *, epochs: int,
                                       decisive_weight=decisive_weight)
                 loss.backward()
                 optimizer.step()
+                if clamp_weights is not None:
+                    clamp_weights()
                 loss_sum += loss.item()
                 batches += 1
                 if batches % LOG_EVERY_BATCHES == 0:
@@ -534,7 +643,11 @@ def main(argv=None) -> int:
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
     parser.add_argument("--learning-rate", type=float, default=0.001)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--accumulator-size", type=int, choices=(64, 256, 512), default=256)
+    parser.add_argument("--architecture", choices=ARCHITECTURES, default="halfkp",
+                        help="halfkp (v1/v2 networks, default) or halfka_v3 (weight "
+                             "format v3: HalfKAv2_hm, pairwise, int8 stack)")
+    parser.add_argument("--accumulator-size", type=int, choices=(64, 256, 512, 1024),
+                        default=256)
     parser.add_argument("--hidden-size", type=int, choices=(16, 32), default=32)
     parser.add_argument("--result-weight", type=float, default=0.0,
                         help="blend train targets toward the game result by this weight")
@@ -561,10 +674,18 @@ def main(argv=None) -> int:
     parser.add_argument("--loader-threads", type=int, default=DEFAULT_LOADER_THREADS,
                         help="threads that gather each batch's rows from the memory-mapped "
                              "columns (results do not depend on it)")
+    parser.add_argument("--init-checkpoint", type=Path,
+                        help="start from this checkpoint's weights (same architecture, "
+                             "widths and output buckets; fresh optimizer)")
+    parser.add_argument("--quantization-aware", action="store_true",
+                        help="halfka_v3 only: train through the exact integer forward "
+                             "(straight-through rounding); a factorizer in the init "
+                             "checkpoint is folded")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--new-experiment", action="store_true")
     args = parser.parse_args(argv)
-    if (args.accumulator_size, args.hidden_size) not in SUPPORTED_ARCHITECTURES:
+    if (args.architecture == "halfkp"
+            and (args.accumulator_size, args.hidden_size) not in SUPPORTED_ARCHITECTURES):
         print(f"training failed: supported dimensions are {describe_architectures()}",
               file=sys.stderr)
         return 2
@@ -582,7 +703,8 @@ def main(argv=None) -> int:
             weight_decay=args.weight_decay, lr_decay=args.lr_decay,
             output_buckets=args.output_buckets, resume=args.resume,
             new_experiment=args.new_experiment, device=args.device,
-            loader_threads=args.loader_threads,
+            loader_threads=args.loader_threads, architecture=args.architecture,
+            init_checkpoint=args.init_checkpoint, quantization_aware=args.quantization_aware,
             invocation=list(sys.argv if argv is None else [sys.argv[0], *argv]),
             log=lambda line: print(line, file=sys.stderr, flush=True))
     except (OSError, ValueError, KeyError, TypeError) as error:

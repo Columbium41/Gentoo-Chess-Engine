@@ -1001,3 +1001,84 @@ identical to the gated binary.
 Training data attribution: G-256-b8 is trained on data from the Stockfish
 developers, `official-stockfish/master-binpacks` on Hugging Face, licensed
 under the Open Database License (ODbL) 1.0.
+
+
+## NNUE v3 inference (October 29)
+
+**Change.** The engine loads and runs weight format v3
+(`docs/nnue-v3-format.md`): HalfKAv2_hm features (32 king buckets with a
+horizontal mirror, both kings as plane 10), an int16 accumulator, the
+pairwise clipped-ReLU product, and an int8 dense stack (16 → 30 → 32 → 1
+with the h[15] skip) per output bucket. The code is in `include/nnue/v3.hpp`,
+`src/nnue/v3.cpp`, and the v3 branches of the loader, accumulator and
+`NnueNetwork`. The v1/v2 paths are unchanged.
+- **Loader:** `WeightFile::load_network` returns a v3 network for version 3
+  and layout 2. It checks the header (dense bits 8, scales 127 and 64,
+  1–8 buckets, L even in [16, 1024], zero reserved bytes), the exact
+  payload size, the CRC32, int8 weights in [-127, 127] and dense biases
+  within 2^28. It also checks the section 3 overflow bound per channel
+  (|bias| + the 32 largest |weight|), so the int16 accumulator provably
+  cannot overflow on a legal position. Positions with more than 32 pieces
+  are rejected. `WeightFile::load` (float parameters) rejects v3.
+- **Accumulator:** a child is parent − removed rows + added rows in one
+  fused int16 pass, including the other side's king. On its own king move,
+  a perspective refreshes from a cache keyed by (perspective, king bucket).
+  The cache keeps piece bitboards in that perspective's oriented, mirrored
+  square space, so mirror-image king squares share an entry. Root
+  operations (rebuild, Position-pair update, snapshot-less restore)
+  refresh from the position. Lazy SMP threads each own their accumulator
+  and cache.
+- **Inference:** section 5 in exact integers. NEON uses `vdotq_s32` (or
+  `smull`/`sadalp` without dot-product support), and AVX2 uses
+  `vpmaddubsw`/`vpmaddwd`. Products never saturate (at most 2 · 127 · 127
+  per pair). `v3::forward_scalar` stays as the reference.
+- **Helpers:** `nnue_v3_eval NETWORK FENS_FILE` prints `out<TAB>runtime`
+  (`%.9g`). The test-only `nnue_v3_write_random NETWORK SEED L N` writes a
+  deterministic random valid network.
+
+**Tests.** `nnue_v3` covers:
+- loader rejections (truncation, trailing data, version, layout, sizes,
+  buckets, bits, scales, reserved bytes, checksum, -128 weights, oversized
+  biases, an overflow-bound violation, and the exact bound accepted);
+- hand-checked feature indices for both perspectives and the e-file mirror;
+- kernels against scalar or int64 references, including extremes and every
+  size tail;
+- about 100k nodes of random make/unmake walks with king moves, castling,
+  en passant and promotions, for L ∈ {16, 18, 32, 100, 512, 1024} and
+  N ∈ {1, 3, 8}. At every node the incremental accumulator must equal a
+  fresh refresh, `forward` must equal `forward_scalar`, and the null-move
+  (swapped) evaluation must be right. About 1 in 8 nodes also matches an
+  independent int64 implementation that reads the file bytes itself, and
+  every clamp region is exercised;
+- deterministic fixed-depth search, Lazy SMP, and UCI `NNUEFile`/`eval`/`go`
+  with a v3 network.
+
+`nnue_v3_helpers` checks the two helpers together. Release, Debug,
+`CHESS_NNUE_SIMD=OFF` and x86-64 `-mavx2` (Rosetta) builds each pass CTest
+36/36.
+
+**Bit identity.**
+- With G-256-b8 (and F-256-b8, E-256, D-512), fixed-depth search output
+  (scores, nodes, PVs, best moves, `eval`) is byte-identical to the
+  pre-change build in the NEON, scalar and AVX2 builds.
+- `nnue_simd` evaluation digests are unchanged.
+- For random v3 networks (L = 16 to 1024), `nnue_v3_eval` output and
+  fixed-depth search output are identical across the NEON, scalar and AVX2
+  builds.
+
+**Speed** (M1; another job was loading the machine, so noise was high; 9
+interleaved rounds, medians of per-round ratios to G-256-b8 with min–max
+in parentheses; random v3 networks with 8 buckets):
+
+| Measure | v3 L=512 | v3 L=1024 |
+|---|---|---|
+| Child update + evaluate + restore per second | 1.36x (1.20–1.70) | 0.85x (0.74–1.13) |
+| Evaluation only, per second | 1.70x (1.55–1.88) | 1.02x (0.83–1.23) |
+| Fixed-depth search NPS (different trees) | 1.12x (0.91–1.34) | 0.76x (0.68–1.42) |
+
+G-256-b8 medians were 1.36M updates/s, 2.06M evaluations/s and 0.87M NPS.
+Random networks change the search tree, so only NPS is comparable, not node
+counts. `nnue_v3_test --bench NETWORK [ROUNDS]` repeats the
+micro-benchmark for any network. Loading an L=1024 file takes about 0.5 s
+(CRC and overflow-bound check). AVX2 was compiled and run only under
+Rosetta; it was not timed on x86 hardware.

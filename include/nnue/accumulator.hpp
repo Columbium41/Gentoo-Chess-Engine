@@ -11,6 +11,7 @@
 #include "chess/move.hpp"
 #include "chess/position.hpp"
 #include "nnue/nnue.hpp"
+#include "nnue/v3.hpp"
 
 namespace nnue {
 
@@ -62,6 +63,10 @@ public:
     // only; empty otherwise).
     std::span<const std::int32_t> integer_values(
         chess::Color color) const noexcept;
+    // True when bound to a weight-format v3 network: values are then int16
+    // HalfKAv2_hm sums (v3_values), and values()/integer_values() are empty.
+    bool is_v3() const noexcept { return v3_ != nullptr; }
+    std::span<const std::int16_t> v3_values(chess::Color color) const noexcept;
     // Non-king pieces (popcount(occupied) - 2) of the position held; selects
     // the output bucket of a bucketed network.
     std::size_t non_king_pieces() const noexcept {
@@ -73,6 +78,7 @@ private:
 
     const NnueNetwork* network_ = nullptr;
     const IntegerNetwork* integer_ = nullptr;
+    const v3::Network* v3_ = nullptr;
     std::shared_ptr<const NnueNetwork> network_owner_;
     std::weak_ptr<const NetworkIdentity> network_identity_;
     // Width of one perspective, fixed when the accumulator is bound to a
@@ -119,6 +125,37 @@ private:
     using RefreshPieces = std::array<chess::Bitboard, 10>;
     std::vector<std::int32_t> refresh_values_;
     std::vector<RefreshPieces> refresh_pieces_;
+
+    // v3 state (v3_ != nullptr). Snapshot d (0 is the root) holds white then
+    // black int16 values at v3_values_[d * 2L]; kings and piece counts use
+    // the shared root/stack arrays above. Every root operation (rebuild,
+    // Position-pair update, snapshot-less restore) refreshes from the
+    // position, so no feature lists are kept.
+    //
+    // King-bucket refresh cache: per perspective and king bucket (32), the
+    // values of the last refresh there and the 11 plane bitboards (own P..Q,
+    // their P..Q, both kings) they were built from, in the perspective's
+    // oriented and mirrored square space. Mirror-image king squares share a
+    // bucket and, in that space, the same features, so they share an entry.
+    // Entries start as the bias with no pieces. Empty when unused (one-off
+    // accumulators without reserve_snapshots refresh from scratch).
+    using V3Planes = std::array<chess::Bitboard, 11>;
+    std::vector<std::int16_t> v3_values_;
+    std::vector<std::int16_t> v3_cache_values_;
+    std::vector<V3Planes> v3_cache_planes_;
+
+    std::int16_t* v3_current(std::size_t perspective) noexcept {
+        return v3_values_.data() + (depth_ * 2U + perspective) * accumulator_size_;
+    }
+    const std::int16_t* v3_current(std::size_t perspective) const noexcept {
+        return v3_values_.data() + (depth_ * 2U + perspective) * accumulator_size_;
+    }
+    void v3_ensure_slots(std::size_t depth);
+    void v3_refresh(std::size_t perspective, const chess::Position& position);
+    void v3_refresh_root(const chess::Position& position);
+    void v3_apply_move(const chess::Position& position, chess::Move move,
+                       const chess::StateInfo& state);
+    bool v3_equals_rebuild(const chess::Position& position) const;
 
     std::uint8_t& current_pieces() noexcept {
         return depth_ == 0U ? root_pieces_ : stack_pieces_[depth_ - 1U];

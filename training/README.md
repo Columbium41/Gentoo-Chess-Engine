@@ -1298,3 +1298,196 @@ user made it the default on October 28.
 
 Attribution: data from the Stockfish developers
 (`official-stockfish/master-binpacks`), ODbL 1.0.
+
+
+## NNUE v3 (HalfKAv2_hm) training and export
+
+Weight format v3 is specified in `docs/nnue-v3-format.md`: HalfKAv2_hm
+features (32 king buckets with horizontal mirroring, both kings active,
+22,528 features, layout id 2), one feature transformer shared by both
+perspectives, a pairwise clipped-ReLU product, and per-bucket int8 dense
+stacks (`fc0` L to 16 with a skip output, squared and clipped activations,
+`fc1` 30 to 32, `fc2` 32 to 1). v1/v2 networks, checkpoints, configs and
+exports are unchanged. The Python half is:
+
+- `training/nnue/features_v3.py`: `halfka_feature_indices(board)`, a
+  per-position reference written from the spec, and `halfka_bags(boards)`,
+  the vectorized version for packed `board` columns. It does one table
+  lookup on `(king square, piece code, square)` per piece and builds about
+  1.3-1.8M boards/s on one M1 thread (batch 16384), as fast as `halfkp_bags`.
+- `training/nnue/model_v3.py`: `NnueModelV3` (`forward_bags` has the same
+  signature as `NnueModel`), output buckets, the optional training-only
+  factorizer (704 rows, folded into every king bucket at export), and
+  `clamp_weights()`, which the trainer calls after every optimizer step (FT
+  weights, bias and factorizer rows to [-2, 2]; dense weights to
+  [-127/64, 127/64]). The FT bias starts at 0.5 and the FT weights at
+  U(-0.01, 0.01), so both halves of every pairwise product start inside the
+  clipped range.
+- `train_packed --architecture halfka_v3` (default `halfkp`, unchanged).
+  The config records `"architecture": "halfka_v3"`, `feature_count` 22528
+  and `hidden_size` 32 (the `fc1` width; other values are rejected).
+  `--accumulator-size` accepts 1024 for v3 (the Python API takes any even
+  width from 16 to 1024). Loader threads, prefetch, `--device mps`, resume,
+  output buckets and the factorizer work as for v2.
+- `training/nnue/format_v3.py`: quantization (round half away from zero;
+  int8 values clamped to [-127, 127]), the per-column int16 accumulator bound
+  `|bias| + sum of the 32 largest |weight|` <= 32767 (export refuses a
+  network that fails it), the v3 writer and validating reader (CRC32 like
+  v1/v2), and `random_network`/`write_random_v3` for parity tests.
+- `training.nnue.export` writes v3 for a `halfka_v3` checkpoint. Its scales
+  are fixed, so pass only `--output-scale`. The manifest has
+  `format.version: 3`, `quantization_bits` 16/8, `feature_layout_id: 2`, the
+  v3 payload order, and `architecture.feature_set: HalfKAv2_hm`,
+  `layers: [L, 16, 30, 32, 1]`, `output_buckets` and the bucket formula
+  (always, even for one bucket). `verify_network_manifest` accepts v3.
+- `training/nnue/v3_reference.py`: the exact integer evaluator of spec
+  section 5 (NumPy int32/int64, batched), returning `out` and the float32
+  `runtime`. `python -m training.nnue.v3_reference eval NETWORK FENS` prints
+  the same `out<TAB>runtime` lines as the C++ `nnue_v3_eval` helper, and
+  `... random NETWORK SEED L N` writes a random valid network.
+- `training/nnue/parity_v3.py`: `run_v3_parity(helper, network)` evaluates
+  3,000 positions (the predefined parity set plus seeded games that prefer
+  king moves, with at least 20 king moves and 20 d/e-file mirror crossings
+  per color) with the C++ helper and requires every `out` to equal the
+  reference exactly. With `--checkpoint CKPT --dataset DIR` it also reports
+  float model vs integer file differences in runtime units.
+
+The float model scales the pairwise product by 127/128, like the squared
+term, because the integer `(a * b) >> 7` at scale 127 represents
+`a * b * 127/128`. `training/tests/test_v3.py` checks the features against
+the reference (every king square for both colors, mirror and color-flip
+invariance), the model against a straight-line float64 version of the spec,
+clamping, the exact factorizer fold, the file layout, the integer reference
+against a pure-Python scalar version, export round trips, the overflow
+refusal, mps training, and the parity hook with a Python stand-in helper.
+The C++ comparison runs only with `NNUE_V3_EVAL=<build>/nnue_v3_eval`
+(optionally `NNUE_V3_NETWORK=<trained .nnue>`).
+
+**Sanity run (October 29).** `data/packed-binpack-20261027`, 4 epochs of
+2.5M fresh rows each (10M rows), factorizer, weight decay 0.5, 8 buckets,
+`--device mps --batch-size 16384 --learning-rate 0.002`, seed 0, validated on
+the full 3.71M-row validation split:
+
+| rows seen | v3 512 b8 val MSE | v2 256 b8 val MSE |
+|---|---|---|
+| 2.5M | 0.02004 | 0.01884 |
+| 5M | 0.01789 | 0.01695 |
+| 7.5M | 0.01608 | 0.01564 |
+| 10M | 0.01473 | 0.01507 |
+
+Both runs read about 30k rows/s, bound by cold random reads of the 11.9 GB
+board file. With batches already in memory, a train step runs at 172k rows/s
+for v2 256 b8, 91k rows/s for v3 512 b8, and 48k rows/s for v3 1024 b8.
+On 100,000 validation rows, the exported network differs from its float
+model by 1.90 runtime units on average (p99 5.8, max 10.6), while the mean
+|score| is 18.6. Most of that difference comes from rounding the small `fc0`
+weights to steps of 1/64, not from the integer arithmetic: the dequantized
+float model and the integer path differ by only 0.60. After 10M rows the `fc0`
+weights average 0.015 in absolute value, and 96% of them quantize to -2..2
+(31% to zero). Without weight decay the same run reached 0.01432 val MSE.
+Its `fc0` weights are a little larger (81% within -2..2), and the export
+differs from the float model by 1.66 on average (max 7.4). So weight decay is
+not the cause. This early-training error is large next to v2, whose int16
+export is practically exact. Whether it shrinks once the network is fully
+trained still has to be measured. If it does not, the options are
+quantization-aware fine-tuning or a finer `fc0` weight scale (a format
+change).
+
+The format's dense biases are limited to |b| <= 2^28 (as the C++ loader
+requires), and the reader repeats every loader check (int8 in [-127, 127],
+exact scales, zero reserved bytes, the accumulator bound). Against the C++
+`nnue_v3_eval` helper, `parity_v3` found 3,000/3,000 identical `out` values
+and identical runtimes on a C++-written random network (L = 32, N = 8), on
+Python-written random networks, and on this sanity-run network.
+
+To train the full network:
+
+```sh
+training/.venv/bin/python -m training.nnue.train_packed data/packed-binpack-20261027 \
+  checkpoints/packed-binpack-20261027/H-512-v3.pt --architecture halfka_v3 \
+  --accumulator-size 512 --output-buckets 8 --factorizer --epochs 6 --patience 2 \
+  --lr-decay 0.3 --weight-decay 0.5 --seed 0 \
+  --device mps --batch-size 16384 --learning-rate 0.002
+
+training/.venv/bin/python -m training.nnue.export \
+  checkpoints/packed-binpack-20261027/H-512-v3.pt \
+  networks/packed-binpack-20261027/H-512-v3.nnue \
+  networks/packed-binpack-20261027/H-512-v3.manifest.json --output-scale 100
+
+NNUE_V3_EVAL=build-v3/nnue_v3_eval training/.venv/bin/python -m training.nnue.parity_v3 \
+  networks/packed-binpack-20261027/H-512-v3.nnue \
+  --checkpoint checkpoints/packed-binpack-20261027/H-512-v3.pt \
+  --dataset data/packed-binpack-20261027 --report networks/packed-binpack-20261027/H-512-v3-parity.json
+```
+
+**Quantization-aware fine-tuning (October 29).** `--init-checkpoint PATH`
+starts a run from an existing checkpoint's weights (architecture, feature
+count, widths and output buckets must match; the optimizer starts fresh; the
+config records `init_checkpoint_sha256`). `--quantization-aware`
+(`halfka_v3` only) trains through `NnueModelV3`'s quantized forward, which
+computes the spec's section 5 integer inference exactly on the weights the
+exporter would write. Rounding and flooring use straight-through estimators
+(forward value is the exact integer, backward is the identity), and clamps
+keep their normal gradient. All values are integer-valued float32 at their
+integer scales, so sums are exact on CPU and mps. On mps, an extra float32
+splitting step reproduces the exporter's float64 rounding. Validation
+metrics are therefore those of the exported integer network. A factorizer in
+the initial checkpoint is folded into the transformer (`--factorizer` is
+rejected with `--quantization-aware`). The config then records
+`"quantization_aware": true` and `"factorizer_folded": true`, and the
+transformer clamp widens to the folded range [-4, 4]. Export is unchanged,
+and `parity_v3 --checkpoint` compares the quantized forward for such
+checkpoints (`"forward": "quantized"`, difference about 0). On 20,000
+validation rows, H-512-v3 scores float MSE 0.00710 and quantized-forward MSE
+0.01283, identical to its exported file (0 `out` mismatches on CPU and mps).
+An mps step at batch 16384 takes about the same time as a normal
+factorizer step (0.19 s vs 0.18 s). Command:
+
+```sh
+training/.venv/bin/python -m training.nnue.train_packed data/packed-binpack-20261027 \
+  checkpoints/packed-binpack-20261027/H-512-v3-qat.pt --architecture halfka_v3 \
+  --accumulator-size 512 --output-buckets 8 \
+  --init-checkpoint checkpoints/packed-binpack-20261027/H-512-v3.pt --quantization-aware \
+  --epochs 3 --patience 1 --lr-decay 0.3 --weight-decay 0.5 --seed 0 \
+  --device mps --batch-size 16384 --learning-rate 0.0005
+```
+
+A v3 network is experimental until it passes the C++ parity check and the
+strength gate with `--champion-sprt 0,10`.
+
+**Gating a v3 candidate (October 30).** `training.strength_gate` reads the
+candidate's header version. For a v3 file, `--parity` must be a gate-grade
+`parity_v3` report and the v1/v2 `--integration-binary`/`--transition-binary`
+are not needed (they stay required for v1/v2, whose gate behaviour is
+unchanged); `--v3-helper` optionally pins the `nnue_v3_eval` binary. Write the
+report with `--manifest` (and `--engine`, the engine the gate will run):
+
+```sh
+training/.venv/bin/python -m training.nnue.parity_v3 NETWORK.nnue \
+  --helper build-v3-oct29/nnue_v3_eval --checkpoint CKPT.pt \
+  --dataset data/packed-binpack-20261027 --rows 100000 \
+  --manifest NETWORK.manifest.json --engine build-v3-oct29/match/engine-v3 \
+  --report NETWORK-parity.json
+```
+
+The report (`kind` `nnue-v3-candidate-parity`, version 1) carries a canonical
+`report_sha256`, the network/checkpoint/manifest identities, the header
+facts, the parity result and coverage, the float-vs-integer block, the
+dataset manifest identity, the helper's sha256 and build (`nnue_v3_eval
+--build-info` prints build type, build identity and runtime sources in the
+v1/v2 helper TSV schema), the engine's activation of the network, and hashes
+of the v3 Python code. `verify_v3_parity_report` rejects a wrong schema or
+digest, a failed report, any `out` mismatch, fewer than 3,000 positions or
+missing king-move/mirror coverage, stale identities, a non-v3 network or
+header facts that differ from the file or manifest, rows not from the
+candidate's dataset or fewer than 10,000 of them, a forward that does not
+match the checkpoint's `quantization_aware` flag, a quantization-aware
+checkpoint whose quantized forward differs from the file by more than 1e-3
+runtime units (one `out` step is 0.0123 at output scale 100; the measured
+residual is float rounding, about 1e-5), a plain checkpoint whose mean
+float-vs-integer difference exceeds 2 runtime units (the v1/v2 per-position
+integer tolerance), a helper built from other C++ runtime sources than the
+current tree, a non-optimized build, and an engine that is not byte-identical
+to the tested one, did not load the network, or reports a different build
+identity than the helper. `networks/packed-binpack-20261027/gate-v3.sh` gates
+H-512-v3-qat this way against G-256-b8.

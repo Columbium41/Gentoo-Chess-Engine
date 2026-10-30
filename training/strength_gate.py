@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Compare an NNUE candidate with the champion and classical engine."""
+"""Compare an NNUE candidate with the champion and classical engine.
+
+A weight-format v3 candidate (header version 3) is detected from the file and
+its ``--parity`` must be a gate-grade ``training.nnue.parity_v3`` report,
+checked by ``verify_v3_parity_report``; ``--integration-binary`` and
+``--transition-binary`` are then not used (they stay required for v1/v2), and
+``--v3-helper`` optionally pins the ``nnue_v3_eval`` binary the report used.
+"""
 
 import argparse
 import hashlib
@@ -17,7 +24,9 @@ import chess.engine
 from training import match
 from training.artifacts import publish_artifacts, validate_artifact_paths
 from training.nnue.network_manifest import verify_network_manifest
+from training.nnue.format_v3 import V3_VERSION, file_version
 from training.nnue.parity import verify_parity_report
+from training.nnue.parity_v3 import verify_v3_parity_report
 from training.uci_activation import (
     EvaluatorFallbackError, check_info_for_fallback, classical_option,
     verify_engine_activation, verify_no_runtime_fallback)
@@ -258,6 +267,28 @@ def rejection_reasons(report):
     return reasons
 
 
+def is_v3_network(path):
+    """True when ``path`` is an NNUE file whose header says weight format v3."""
+    try:
+        return file_version(Path(path)) == V3_VERSION
+    except OSError:
+        return False
+
+
+def _v3_parity_record(path, parity):
+    return {"path": str(Path(path).resolve()), "sha256": sha256(path),
+            "format_version": 3, "kind": parity["kind"],
+            "report_sha256": parity["report_sha256"], "status": parity["status"],
+            "required_coverage_satisfied": parity["required_coverage_satisfied"],
+            "positions": parity["parity"]["positions"],
+            "coverage": parity["parity"]["coverage"],
+            "float_vs_integer": parity["float_vs_integer"],
+            "tolerances": parity["tolerances"],
+            "binaries": {"v3_helper": {"path": parity["helper"]["path"],
+                                       "sha256": parity["helper"]["sha256"]}},
+            "helper_build": parity["helper"]["build"], "engine": parity["engine"]}
+
+
 def _file_identity(path):
     try:
         path = Path(path)
@@ -300,7 +331,8 @@ def _publish_preflight_failure(args, invocation, invocation_source, step, error,
         message = message[:MAX_FAILURE_MESSAGE] + "...[truncated]"
     names = ("engine", "classical_engine", "champion_engine", "candidate",
              "candidate_manifest", "champion", "champion_manifest", "validation",
-             "parity", "integration_binary", "transition_binary", "positions", "openings")
+             "parity", "integration_binary", "transition_binary", "v3_helper", "positions",
+             "openings")
     values = {"candidate_manifest": candidate_manifest}
     identities = {}
     for name in names:
@@ -346,7 +378,8 @@ def run_gate(args, *, invocation=None, invocation_source="reconstructed"):
                  getattr(args, "validation", None), getattr(args, "positions", None),
                  getattr(args, "openings", None), getattr(args, "parity", None),
                  sprt_openings if sprt_bounds else None,
-                 getattr(args, "integration_binary", None), getattr(args, "transition_binary", None)) if path]
+                 getattr(args, "integration_binary", None), getattr(args, "transition_binary", None),
+                 getattr(args, "v3_helper", None)) if path]
     staged_results = [args.output.with_name(f"{args.output.stem}-{stage}-{opponent}.{suffix}")
                       for stage in ("short", "long") for opponent in ("champion", "classical")
                       for suffix in ("json", "pgn")]
@@ -359,6 +392,7 @@ def run_gate(args, *, invocation=None, invocation_source="reconstructed"):
         raise ValueError("promotion record must differ from gate inputs, match outputs, and report")
     if args.output.resolve() in {Path(path).resolve() for path in inputs}:
         raise ValueError("gate report must differ from gate inputs")
+    v3 = is_v3_network(args.candidate)
     step = "candidate_manifest"
     try:
         candidate = verify_network_manifest(args.candidate, candidate_manifest)
@@ -381,12 +415,22 @@ def run_gate(args, *, invocation=None, invocation_source="reconstructed"):
         step = "validation_metrics"
         validation = load_validation(args.validation, candidate)
         step = "parity"
-        parity = verify_parity_report(
-            args.parity, candidate_manifest,
-            integration_binary=args.integration_binary,
-            transition_binary=args.transition_binary,
-            engine_binary=args.engine,
-        )
+        if v3:
+            parity = verify_v3_parity_report(
+                args.parity, candidate_manifest,
+                helper_binary=getattr(args, "v3_helper", None), engine_binary=args.engine)
+            parity_record = _v3_parity_record(args.parity, parity)
+        else:
+            parity = verify_parity_report(
+                args.parity, candidate_manifest,
+                integration_binary=args.integration_binary,
+                transition_binary=args.transition_binary,
+                engine_binary=args.engine,
+            )
+            parity_record = {"path": str(args.parity.resolve()), "sha256": sha256(args.parity),
+                             "status": parity["status"],
+                             "required_coverage_satisfied": parity["required_coverage_satisfied"],
+                             "binaries": parity["binaries"], "engine": parity["engine"]}
         step = "positions"
         positions = load_positions(args.positions)
         step = "report_inputs"
@@ -420,7 +464,10 @@ def run_gate(args, *, invocation=None, invocation_source="reconstructed"):
                             Path(__file__).parent / "nnue/features.py",
                             Path(__file__).parent / "nnue/dataset.py",
                             Path(__file__).parent / "nnue/spec.py",
-                            Path(__file__).parent / "nnue/format.py"]),
+                            Path(__file__).parent / "nnue/format.py",
+                            *([Path(__file__).parent / f"nnue/{name}.py" for name in
+                               ("parity_v3", "format_v3", "v3_reference", "features_v3",
+                                "model_v3")] if v3 else [])]),
             "schema_version": 1,
             "candidate": match.candidate_metadata(args.candidate, candidate_manifest),
             "champion": (match.candidate_metadata(args.champion, champion_manifest)
@@ -430,10 +477,7 @@ def run_gate(args, *, invocation=None, invocation_source="reconstructed"):
             "selection": candidate["training"]["selection"],
             "validation_path": str(args.validation.resolve()),
             "validation_sha256": sha256(args.validation),
-            "parity": {"path": str(args.parity.resolve()), "sha256": sha256(args.parity),
-                       "status": parity["status"],
-                       "required_coverage_satisfied": parity["required_coverage_satisfied"],
-                       "binaries": parity["binaries"], "engine": parity["engine"]},
+            "parity": parity_record,
             "engines": {name: {"path": str(path.resolve()), "sha256": sha256(path)}
                         for name, path in (("candidate", args.engine),
                                            ("champion", args.champion_engine),
@@ -606,8 +650,12 @@ def main(argv=None):
     parser.add_argument("--champion-manifest", type=Path)
     parser.add_argument("--validation", type=Path, required=True)
     parser.add_argument("--parity", type=Path, required=True)
-    parser.add_argument("--integration-binary", type=Path, required=True)
-    parser.add_argument("--transition-binary", type=Path, required=True)
+    parser.add_argument("--integration-binary", type=Path,
+                        help="v1/v2 parity helper (required unless the candidate is v3)")
+    parser.add_argument("--transition-binary", type=Path,
+                        help="v1/v2 parity helper (required unless the candidate is v3)")
+    parser.add_argument("--v3-helper", type=Path,
+                        help="v3 only: nnue_v3_eval binary the parity report must have used")
     parser.add_argument("--positions", type=Path, default=ROOT / "tools/match_positions.epd")
     parser.add_argument("--openings", type=Path, default=ROOT / "tools/opening_positions.epd")
     parser.add_argument("--short-games", type=match.positive_integer, default=4)
@@ -633,6 +681,14 @@ def main(argv=None):
                         default=ROOT / "tools/search_ab_openings.epd")
     actual_argv = list(sys.argv[1:] if argv is None else argv)
     args = parser.parse_args(actual_argv)
+    if not is_v3_network(args.candidate):
+        missing = [flag for flag, value in (("--integration-binary", args.integration_binary),
+                                            ("--transition-binary", args.transition_binary))
+                   if value is None]
+        if missing:
+            parser.error(f"the following arguments are required: {', '.join(missing)}")
+        if args.v3_helper is not None:
+            parser.error("--v3-helper is only for v3 candidates")
     args.classical_engine = args.classical_engine or args.engine
     args.champion_engine = args.champion_engine or args.engine
     base, inc = args.champion_sprt_tc

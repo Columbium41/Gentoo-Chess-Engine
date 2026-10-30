@@ -217,10 +217,16 @@ void check_header_validation() {
     write_bytes(bad_path, as_v1);
     assert(load_rejected(bad_path, "payload size does not match dimensions"));
     // Unknown versions are still rejected.
+    auto v4 = good;
+    put_u16(v4, 8U, 4U);
+    write_bytes(bad_path, v4);
+    assert(load_rejected(bad_path, "unsupported version"));
+    // Version 3 requires the HalfKAv2_hm layout (tests/nnue/nnue_v3_test.cpp
+    // covers v3 files).
     auto v3 = good;
     put_u16(v3, 8U, 3U);
     write_bytes(bad_path, v3);
-    assert(load_rejected(bad_path, "unsupported version"));
+    assert(load_rejected(bad_path, "unsupported feature layout"));
     std::filesystem::remove(bad_path);
     std::filesystem::remove(path);
 

@@ -5,10 +5,13 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace nnue {
@@ -207,6 +210,100 @@ std::vector<float> read_values(std::span<const std::uint8_t> payload,
     return values;
 }
 
+std::uint64_t v3_payload_size(std::size_t size, std::size_t buckets) {
+    const auto transformer = (size + v3::kFeatureCount * size) * 2U;
+    const auto stack = v3::kFc0Outputs * 4U + v3::kFc0Outputs * size +
+                       v3::kFc1Outputs * 4U +
+                       v3::kFc1Outputs * v3::kFc1Inputs + 4U +
+                       v3::kFc1Outputs;
+    return static_cast<std::uint64_t>(transformer + buckets * stack);
+}
+
+// v3 header (docs/nnue-v3-format.md section 4); `header` is the full 64
+// bytes and the version was already read as 3.
+WeightFileMetadata parse_v3_metadata(std::span<const std::uint8_t> header,
+                                     std::uint64_t file_size,
+                                     const std::filesystem::path& path) {
+    std::size_t offset = kWeightFileMagic.size();
+    WeightFileMetadata metadata;
+    metadata.version = read_u16(header, offset);
+    metadata.header_size = read_u16(header, offset);
+    if (metadata.header_size != kWeightFileHeaderSize) {
+        malformed(path, "unsupported header size");
+    }
+    metadata.feature_layout_id = read_u32(header, offset);
+    if (metadata.feature_layout_id != v3::kFeatureLayoutId) {
+        malformed(path, "unsupported feature layout " +
+                            std::to_string(metadata.feature_layout_id) +
+                            " for version 3 (expected 2, HalfKAv2_hm)");
+    }
+    metadata.feature_count = read_u32(header, offset);
+    metadata.accumulator_size = read_u16(header, offset);
+    metadata.hidden_size = read_u16(header, offset);
+    metadata.transformer_bits = header[offset++];
+    metadata.dense_bits = header[offset++];
+    metadata.output_buckets = read_u16(header, offset);
+    metadata.scales.transformer = read_f32(header, offset);
+    metadata.scales.dense = read_f32(header, offset);
+    metadata.output_scale = read_f32(header, offset);
+    metadata.payload_size = read_u64(header, offset);
+    metadata.payload_checksum = read_u32(header, offset);
+    const bool reserved_zero =
+        std::all_of(header.begin() + static_cast<std::ptrdiff_t>(offset),
+                    header.end(), [](std::uint8_t byte) { return byte == 0U; });
+
+    if (metadata.feature_count != v3::kFeatureCount) {
+        malformed(path, "version 3 feature count " +
+                            std::to_string(metadata.feature_count) +
+                            " (expected 22528)");
+    }
+    const auto size = metadata.accumulator_size;
+    if (size < v3::kMinAccumulatorSize || size > v3::kMaxAccumulatorSize ||
+        size % 2U != 0U) {
+        malformed(path, "unsupported version 3 accumulator size " +
+                            std::to_string(size) +
+                            " (supported: even, 16 to 1024)");
+    }
+    if (metadata.hidden_size != v3::kFc1Outputs) {
+        malformed(path, "unsupported version 3 hidden size " +
+                            std::to_string(metadata.hidden_size) +
+                            " (expected 32)");
+    }
+    if (metadata.transformer_bits != 16U || metadata.dense_bits != 8U) {
+        malformed(path, "unsupported version 3 quantization bits");
+    }
+    if (metadata.output_buckets == 0U ||
+        metadata.output_buckets > v3::kMaxOutputBuckets) {
+        malformed(path, "unsupported version 3 output bucket count " +
+                            std::to_string(metadata.output_buckets) +
+                            " (supported: 1 to 8)");
+    }
+    if (metadata.scales.transformer != v3::kTransformerScale ||
+        metadata.scales.dense != v3::kDenseScale) {
+        malformed(path, "version 3 quantization scales must be 127 and 64");
+    }
+    if (!std::isfinite(metadata.output_scale) || metadata.output_scale <= 0.0F) {
+        malformed(path, "invalid output scale");
+    }
+    if (!reserved_zero) {
+        malformed(path, "version 3 reserved header bytes are not zero");
+    }
+    if (metadata.payload_size !=
+        v3_payload_size(size, metadata.output_buckets)) {
+        malformed(path, "payload size does not match dimensions");
+    }
+    const auto expected_file_size =
+        static_cast<std::uint64_t>(kWeightFileHeaderSize) +
+        metadata.payload_size;
+    if (file_size < expected_file_size) {
+        malformed(path, "truncated payload");
+    }
+    if (file_size > expected_file_size) {
+        malformed(path, "unexpected trailing data");
+    }
+    return metadata;
+}
+
 // Validates the fixed header and the actual file size only; no payload is read.
 WeightFileMetadata parse_metadata(std::span<const std::uint8_t> bytes,
                                   std::uint64_t file_size,
@@ -224,6 +321,9 @@ WeightFileMetadata parse_metadata(std::span<const std::uint8_t> bytes,
     std::size_t offset = kWeightFileMagic.size();
     WeightFileMetadata metadata;
     metadata.version = read_u16(header, offset);
+    if (metadata.version == v3::kVersion) {
+        return parse_v3_metadata(header, file_size, path);
+    }
     if (metadata.version != kWeightFileVersion &&
         metadata.version != kWeightFileBucketedVersion) {
         malformed(path, "unsupported version");
@@ -322,6 +422,9 @@ WeightFileMetadata WeightFile::inspect(const std::filesystem::path& path) {
 NetworkParameters WeightFile::load(const std::filesystem::path& path) {
     auto file = open_file(path);
     const auto metadata = parse_metadata(file.header, file.size, path);
+    if (metadata.version == v3::kVersion) {
+        malformed(path, "version 3 networks have no float parameters");
+    }
     const auto bytes = read_payload(file, metadata, path);
     NetworkParameters parameters;
     parameters.feature_count = metadata.feature_count;
@@ -381,7 +484,176 @@ NetworkParameters WeightFile::load(const std::filesystem::path& path) {
 }
 
 NnueNetwork WeightFile::load_network(const std::filesystem::path& path) {
+    {
+        auto file = open_file(path);
+        if (parse_metadata(file.header, file.size, path).version ==
+            v3::kVersion) {
+            return NnueNetwork::from_v3(load_v3(path));
+        }
+    }
     return NnueNetwork::from_parameters(load(path));
+}
+
+namespace {
+
+template <class T>
+T read_le(std::span<const std::uint8_t> bytes, std::size_t& offset) {
+    using Unsigned = std::make_unsigned_t<T>;
+    std::uint64_t value = 0;
+    for (std::size_t byte = 0; byte < sizeof(T); ++byte) {
+        value |= static_cast<std::uint64_t>(bytes[offset++]) << (8U * byte);
+    }
+    return std::bit_cast<T>(static_cast<Unsigned>(value));
+}
+
+template <class T>
+void append_le(std::vector<std::uint8_t>& bytes, T value) {
+    using Unsigned = std::make_unsigned_t<T>;
+    const auto bits = static_cast<std::uint64_t>(std::bit_cast<Unsigned>(value));
+    for (std::size_t byte = 0; byte < sizeof(T); ++byte) {
+        bytes.push_back(static_cast<std::uint8_t>(bits >> (8U * byte)));
+    }
+}
+
+}  // namespace
+
+std::shared_ptr<const v3::Network> WeightFile::load_v3(
+    const std::filesystem::path& path) {
+    auto file = open_file(path);
+    const auto metadata = parse_metadata(file.header, file.size, path);
+    if (metadata.version != v3::kVersion) {
+        malformed(path, "not a version 3 network");
+    }
+    const auto bytes = read_payload(file, metadata, path);
+    const std::span<const std::uint8_t> payload(bytes);
+
+    auto network = std::make_shared<v3::Network>();
+    const auto size = metadata.accumulator_size;
+    network->accumulator_size = size;
+    network->padded_inputs = v3::padded_inputs(size);
+    network->output_buckets = metadata.output_buckets;
+    network->output_scale = metadata.output_scale;
+    std::size_t offset = 0;
+    network->ft_bias.resize(size);
+    for (auto& value : network->ft_bias) {
+        value = read_le<std::int16_t>(payload, offset);
+    }
+    network->ft_weight.resize(v3::kFeatureCount * size);
+    if constexpr (std::endian::native == std::endian::little) {
+        std::memcpy(network->ft_weight.data(), payload.data() + offset,
+                    network->ft_weight.size() * sizeof(std::int16_t));
+        offset += network->ft_weight.size() * sizeof(std::int16_t);
+    } else {
+        for (auto& value : network->ft_weight) {
+            value = read_le<std::int16_t>(payload, offset);
+        }
+    }
+    network->stacks.resize(metadata.output_buckets);
+    for (auto& stack : network->stacks) {
+        for (auto& value : stack.fc0_bias) {
+            value = read_le<std::int32_t>(payload, offset);
+        }
+        stack.fc0_weight.assign(v3::kFc0Outputs * network->padded_inputs, 0);
+        for (std::size_t row = 0; row < v3::kFc0Outputs; ++row) {
+            for (std::size_t c = 0; c < size; ++c) {
+                stack.fc0_weight[row * network->padded_inputs + c] =
+                    read_le<std::int8_t>(payload, offset);
+            }
+        }
+        for (auto& value : stack.fc1_bias) {
+            value = read_le<std::int32_t>(payload, offset);
+        }
+        for (std::size_t row = 0; row < v3::kFc1Outputs; ++row) {
+            for (std::size_t c = 0; c < v3::kFc1Inputs; ++c) {
+                stack.fc1_weight[row * v3::kFc1PaddedInputs + c] =
+                    read_le<std::int8_t>(payload, offset);
+            }
+        }
+        stack.fc2_bias = read_le<std::int32_t>(payload, offset);
+        for (auto& value : stack.fc2_weight) {
+            value = read_le<std::int8_t>(payload, offset);
+        }
+    }
+    if (offset != payload.size()) {
+        malformed(path, "payload decoding did not consume all data");
+    }
+    try {
+        v3::validate(*network);
+    } catch (const std::invalid_argument& exception) {
+        malformed(path, exception.what());
+    }
+    return network;
+}
+
+void WeightFile::save_v3(const std::filesystem::path& path,
+                         const v3::Network& network) {
+    v3::validate(network);
+    const auto size = network.accumulator_size;
+    std::vector<std::uint8_t> payload;
+    payload.reserve(static_cast<std::size_t>(
+        v3_payload_size(size, network.output_buckets)));
+    for (const auto value : network.ft_bias) {
+        append_le(payload, value);
+    }
+    for (const auto value : network.ft_weight) {
+        append_le(payload, value);
+    }
+    for (const auto& stack : network.stacks) {
+        for (const auto value : stack.fc0_bias) {
+            append_le(payload, value);
+        }
+        for (std::size_t row = 0; row < v3::kFc0Outputs; ++row) {
+            for (std::size_t c = 0; c < size; ++c) {
+                append_le(payload,
+                          stack.fc0_weight[row * network.padded_inputs + c]);
+            }
+        }
+        for (const auto value : stack.fc1_bias) {
+            append_le(payload, value);
+        }
+        for (std::size_t row = 0; row < v3::kFc1Outputs; ++row) {
+            for (std::size_t c = 0; c < v3::kFc1Inputs; ++c) {
+                append_le(payload,
+                          stack.fc1_weight[row * v3::kFc1PaddedInputs + c]);
+            }
+        }
+        append_le(payload, stack.fc2_bias);
+        for (const auto value : stack.fc2_weight) {
+            append_le(payload, value);
+        }
+    }
+
+    std::vector<std::uint8_t> bytes;
+    bytes.insert(bytes.end(), kWeightFileMagic.begin(), kWeightFileMagic.end());
+    append_u16(bytes, v3::kVersion);
+    append_u16(bytes, kWeightFileHeaderSize);
+    append_u32(bytes, v3::kFeatureLayoutId);
+    append_u32(bytes, static_cast<std::uint32_t>(v3::kFeatureCount));
+    append_u16(bytes, static_cast<std::uint16_t>(size));
+    append_u16(bytes, static_cast<std::uint16_t>(v3::kFc1Outputs));
+    bytes.push_back(16);
+    bytes.push_back(8);
+    append_u16(bytes, static_cast<std::uint16_t>(network.output_buckets));
+    append_f32(bytes, v3::kTransformerScale);
+    append_f32(bytes, v3::kDenseScale);
+    append_f32(bytes, network.output_scale);
+    append_u64(bytes, payload.size());
+    append_u32(bytes, crc32(payload));
+    append_u32(bytes, 0);
+    append_u64(bytes, 0);
+    bytes.insert(bytes.end(), payload.begin(), payload.end());
+
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    if (!output) {
+        throw std::runtime_error("unable to create NNUE file '" +
+                                 path.string() + "'");
+    }
+    output.write(reinterpret_cast<const char*>(bytes.data()),
+                 static_cast<std::streamsize>(bytes.size()));
+    if (!output) {
+        throw std::runtime_error("unable to write NNUE file '" + path.string() +
+                                 "'");
+    }
 }
 
 void WeightFile::save(const std::filesystem::path& path,

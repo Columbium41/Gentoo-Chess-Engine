@@ -215,7 +215,17 @@ class NnueModel(_ModuleBase):
 
 
 def model_from_config(config) -> "NnueModel":
-    """Build the model a training config describes; absent options mean off."""
+    """Build the model a training config describes; absent options mean off.
+
+    ``"architecture": "halfka_v3"`` builds ``model_v3.NnueModelV3``; an absent
+    key means the HalfKP v1/v2 network.
+    """
+    architecture = config.get("architecture")
+    if architecture is not None:
+        from .model_v3 import V3_ARCHITECTURE, model_v3_from_config
+        if architecture != V3_ARCHITECTURE:
+            raise ValueError(f"unsupported architecture {architecture!r}")
+        return model_v3_from_config(config)
     return NnueModel(
         int(config["feature_count"]), int(config["accumulator_size"]),
         int(config["hidden_size"]),

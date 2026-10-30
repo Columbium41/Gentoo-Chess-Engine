@@ -10,6 +10,7 @@
 
 #include "nnue/integer_network.hpp"
 #include "nnue/simd.hpp"
+#include "nnue/v3.hpp"
 
 namespace nnue {
 
@@ -143,16 +144,38 @@ std::uint8_t count_non_king_pieces(const chess::Position& position) noexcept {
 // move rebuilds its own perspective).
 constexpr std::size_t kMaxDelta = 4;
 
+// sq ^ 56 and sq ^ 7 applied to every square of a bitboard.
+constexpr chess::Bitboard flip_vertical(chess::Bitboard board) noexcept {
+    board = ((board >> 8U) & 0x00FF00FF00FF00FFULL) |
+            ((board & 0x00FF00FF00FF00FFULL) << 8U);
+    board = ((board >> 16U) & 0x0000FFFF0000FFFFULL) |
+            ((board & 0x0000FFFF0000FFFFULL) << 16U);
+    return (board >> 32U) | (board << 32U);
+}
+
+constexpr chess::Bitboard mirror_horizontal(chess::Bitboard board) noexcept {
+    board = ((board >> 1U) & 0x5555555555555555ULL) |
+            ((board & 0x5555555555555555ULL) << 1U);
+    board = ((board >> 2U) & 0x3333333333333333ULL) |
+            ((board & 0x3333333333333333ULL) << 2U);
+    return ((board >> 4U) & 0x0F0F0F0F0F0F0F0FULL) |
+           ((board & 0x0F0F0F0F0F0F0F0FULL) << 4U);
+}
+
+static_assert(flip_vertical(1ULL) == (1ULL << 56U));
+static_assert(mirror_horizontal(1ULL << 9U) == (1ULL << 14U));
+
 }  // namespace
 
 Accumulator::Accumulator(const NnueNetwork& network) noexcept
     : network_(&network), integer_(network.integer_.get()),
-      network_identity_(network.identity_),
+      v3_(network.v3_.get()), network_identity_(network.identity_),
       accumulator_size_(network.parameters_.accumulator_size) {}
 
 Accumulator::Accumulator(std::shared_ptr<const NnueNetwork> network) noexcept
     : network_(network.get()),
       integer_(network_ == nullptr ? nullptr : network_->integer_.get()),
+      v3_(network_ == nullptr ? nullptr : network_->v3_.get()),
       network_owner_(std::move(network)),
       accumulator_size_(network_ == nullptr
                             ? kDefaultAccumulatorSize
@@ -350,6 +373,20 @@ bool Accumulator::same_features(const FeatureList& lhs,
 void Accumulator::reserve_snapshots(std::size_t count) {
     stack_kings_.reserve(count);
     stack_pieces_.reserve(count);
+    if (v3_ != nullptr) {
+        v3_values_.reserve((count + 1U) * 2U * accumulator_size_);
+        v3_ensure_slots(0U);
+        if (v3_cache_planes_.empty()) {
+            const auto slots = 2U * v3::kKingBuckets;
+            v3_cache_values_.resize(slots * accumulator_size_);
+            v3_cache_planes_.assign(slots, V3Planes{});
+            for (std::size_t slot = 0; slot < slots; ++slot) {
+                std::copy_n(v3_->ft_bias.data(), accumulator_size_,
+                            v3_cache_values_.data() + slot * accumulator_size_);
+            }
+        }
+        return;
+    }
     if (integer_ != nullptr) {
         stack_integers_.reserve(count * 2U * accumulator_size_);
     } else {
@@ -476,6 +513,10 @@ void Accumulator::rebuild(const chess::Position& position) {
 void Accumulator::rebuild_unreserved(const chess::Position& position) {
     require_live_network();
     depth_ = 0;
+    if (v3_ != nullptr) {
+        v3_refresh_root(position);
+        return;
+    }
     root_pieces_ = count_non_king_pieces(position);
     for (const auto perspective : {chess::Color::White, chess::Color::Black}) {
         const auto index = perspective_index(perspective);
@@ -487,6 +528,11 @@ void Accumulator::update(const chess::Position& before, chess::Move move,
                          const chess::Position& after) {
     require_live_network();
     (void)move;
+    if (v3_ != nullptr) {
+        // No feature lists to diff against: refresh both perspectives.
+        v3_refresh_root(after);
+        return;
+    }
     current_pieces() = count_non_king_pieces(after);
     if (depth_ > 0U) {
         // Stack slots keep no feature lists to diff against: rebuild.
@@ -542,7 +588,9 @@ void Accumulator::update(const chess::Position& after, chess::Move move,
         // capacity, which search never exceeds.
         stack_kings_.emplace_back();
         stack_pieces_.emplace_back();
-        if (integer_ != nullptr) {
+        if (v3_ != nullptr) {
+            v3_ensure_slots(depth_ + 1U);
+        } else if (integer_ != nullptr) {
             stack_integers_.resize(stack_integers_.size() + width);
         } else {
             stack_values_.resize(stack_values_.size() + width);
@@ -553,6 +601,10 @@ void Accumulator::update(const chess::Position& after, chess::Move move,
     stack_kings_[depth_] = current_kings();
     stack_pieces_[depth_] = count_non_king_pieces(after);
     ++depth_;
+    if (v3_ != nullptr) {
+        v3_apply_move(after, move, state);
+        return;
+    }
     apply_move(after, move, state, false, true);
 }
 
@@ -565,7 +617,13 @@ void Accumulator::restore(const chess::Position& before, chess::Move move,
         return;
     }
     // No matching StateInfo update (e.g. after the Position-pair overload):
-    // apply the reverse delta.
+    // apply the reverse delta (v3: refresh from `before`).
+    if (v3_ != nullptr) {
+        (void)move;
+        (void)state;
+        v3_refresh_root(before);
+        return;
+    }
     root_pieces_ = count_non_king_pieces(before);
     apply_move(before, move, state, true, false);
 }
@@ -760,6 +818,9 @@ bool Accumulator::equals_rebuild(const chess::Position& position) const {
     if (non_king_pieces() != count_non_king_pieces(position)) {
         return false;
     }
+    if (v3_ != nullptr) {
+        return v3_equals_rebuild(position);
+    }
     // Computed into locals rather than a copied Accumulator so the check
     // never copies the snapshot stack.
     std::array<float, kMaxAccumulatorSize> rebuilt_values{};
@@ -796,7 +857,7 @@ bool Accumulator::equals_rebuild(const chess::Position& position) const {
 }
 
 std::span<const float> Accumulator::values(chess::Color color) const noexcept {
-    if (integer_ != nullptr) {
+    if (integer_ != nullptr || v3_ != nullptr) {
         return {};
     }
     return std::span<const float>(
@@ -811,6 +872,181 @@ std::span<const std::int32_t> Accumulator::integer_values(
     return std::span<const std::int32_t>(
         current_values<std::int32_t>(perspective_index(color)),
         accumulator_size_);
+}
+
+
+std::span<const std::int16_t> Accumulator::v3_values(
+    chess::Color color) const noexcept {
+    if (v3_ == nullptr || v3_values_.empty()) {
+        return {};
+    }
+    return std::span<const std::int16_t>(
+        v3_current(perspective_index(color)), accumulator_size_);
+}
+
+void Accumulator::v3_ensure_slots(std::size_t depth) {
+    const auto needed = (depth + 1U) * 2U * accumulator_size_;
+    if (v3_values_.size() < needed) {
+        v3_values_.resize(needed);
+    }
+}
+
+// Refreshes both perspectives of the current snapshot from `position`
+// (rebuild at depth 0, the Position-pair update, snapshot-less restore).
+void Accumulator::v3_refresh_root(const chess::Position& position) {
+    if (std::popcount(position.occupancy()) >
+        static_cast<int>(v3::kMaxActiveFeatures)) {
+        throw std::invalid_argument(
+            "NNUE v3 position has more than 32 pieces");
+    }
+    v3_ensure_slots(depth_);
+    current_pieces() = count_non_king_pieces(position);
+    v3_refresh(0U, position);
+    v3_refresh(1U, position);
+}
+
+// Refreshes `perspective` of the current snapshot for its king in
+// `position`: from the king-bucket cache when allocated, else from scratch.
+// Both are exact (wrapping int16 sums whose true values fit int16), so they
+// give the same values.
+void Accumulator::v3_refresh(std::size_t perspective,
+                             const chess::Position& position) {
+    const auto color =
+        perspective == 0U ? chess::Color::White : chess::Color::Black;
+    const auto king_board = position.pieces(color, chess::PieceType::King);
+    if (king_board == 0U) {
+        throw std::invalid_argument(
+            "NNUE position has no king for a perspective");
+    }
+    const auto king = static_cast<chess::Square>(std::countr_zero(king_board));
+    current_kings()[perspective] = king;
+    std::int16_t* out = v3_current(perspective);
+    if (v3_cache_planes_.empty()) {
+        v3::refresh(*v3_, position, color, out);
+        return;
+    }
+
+    const auto frame = v3::king_frame(color, king);
+    const auto oriented = [&](chess::Bitboard board) {
+        if (color == chess::Color::Black) {
+            board = flip_vertical(board);
+        }
+        return frame.flip != 0U ? mirror_horizontal(board) : board;
+    };
+    V3Planes now{};
+    const auto them = chess::opposite(color);
+    for (auto type = chess::PieceType::Pawn; type <= chess::PieceType::Queen;
+         type = static_cast<chess::PieceType>(static_cast<int>(type) + 1)) {
+        const auto index = static_cast<std::size_t>(type) - 1U;
+        now[index] = oriented(position.pieces(color, type));
+        now[index + 5U] = oriented(position.pieces(them, type));
+    }
+    now[v3::kKingPlane] = oriented(
+        position.pieces(chess::Color::White, chess::PieceType::King) |
+        position.pieces(chess::Color::Black, chess::PieceType::King));
+
+    const auto size = accumulator_size_;
+    const auto slot = perspective * v3::kKingBuckets + frame.bucket;
+    std::int16_t* cached = v3_cache_values_.data() + slot * size;
+    auto& planes = v3_cache_planes_[slot];
+    const std::int16_t* base =
+        v3_->ft_weight.data() + frame.bucket * v3::kFeaturesPerBucket * size;
+    // Entries and positions hold at most 32 pieces each.
+    std::array<const std::int16_t*, kMaxActiveFeatures> removed_rows;
+    std::array<const std::int16_t*, kMaxActiveFeatures> added_rows;
+    std::size_t removed_count = 0;
+    std::size_t added_count = 0;
+    for (std::size_t plane = 0; plane < v3::kPlanes; ++plane) {
+        for (auto removed = planes[plane] & ~now[plane]; removed != 0U;
+             removed &= removed - 1U) {
+            removed_rows[removed_count++] =
+                base + (plane * 64U +
+                        static_cast<std::size_t>(std::countr_zero(removed))) *
+                           size;
+        }
+        for (auto added = now[plane] & ~planes[plane]; added != 0U;
+             added &= added - 1U) {
+            added_rows[added_count++] =
+                base + (plane * 64U +
+                        static_cast<std::size_t>(std::countr_zero(added))) *
+                           size;
+        }
+    }
+    planes = now;
+    v3::update_rows(out, cached, removed_rows.data(), removed_count,
+                    added_rows.data(), added_count, size);
+    std::copy_n(out, size, cached);
+}
+
+// StateInfo update for v3 (the child slot is already pushed): the moving
+// side's perspective refreshes on its own king move; every other change is
+// an incremental delta from the parent, including the other king (plane 10).
+void Accumulator::v3_apply_move(const chess::Position& position,
+                                chess::Move move,
+                                const chess::StateInfo& state) {
+    const auto moving_color = chess::piece_color(state.moving_piece);
+    const auto moving_type = chess::piece_type(state.moving_piece);
+    const auto moved_piece = move.flag == chess::MoveFlag::Promotion
+                                 ? chess::make_piece(moving_color, move.promotion)
+                                 : state.moving_piece;
+    const auto size = accumulator_size_;
+    for (const auto perspective : {chess::Color::White, chess::Color::Black}) {
+        const auto index = perspective_index(perspective);
+        if (moving_type == chess::PieceType::King &&
+            moving_color == perspective) {
+            v3_refresh(index, position);
+            continue;
+        }
+        const auto frame = v3::king_frame(perspective, current_kings()[index]);
+        const auto row = [&](chess::Piece piece, chess::Square square) {
+            return v3_->row(v3::feature_index(frame, perspective, piece, square));
+        };
+        std::array<const std::int16_t*, kMaxDelta> subs;
+        std::array<const std::int16_t*, kMaxDelta> adds;
+        std::size_t sub_count = 0;
+        std::size_t add_count = 0;
+        subs[sub_count++] = row(state.moving_piece, move.from);
+        adds[add_count++] = row(moved_piece, move.to);
+        if (state.captured_piece != chess::Piece::Empty) {
+            subs[sub_count++] = row(state.captured_piece, state.captured_square);
+        }
+        if (move.flag == chess::MoveFlag::Castle) {
+            const auto rank = moving_color == chess::Color::White ? 0U : 7U;
+            const bool king_side = chess::file_of(move.to) == 6U;
+            const auto rook = chess::make_piece(moving_color,
+                                                chess::PieceType::Rook);
+            subs[sub_count++] = row(
+                rook, chess::make_square(king_side ? 7U : 0U,
+                                         static_cast<std::uint8_t>(rank)));
+            adds[add_count++] = row(
+                rook, chess::make_square(king_side ? 5U : 3U,
+                                         static_cast<std::uint8_t>(rank)));
+        }
+        const std::int16_t* parent =
+            v3_values_.data() + ((depth_ - 1U) * 2U + index) * size;
+        v3::update_rows(v3_current(index), parent, subs.data(), sub_count,
+                        adds.data(), add_count, size);
+    }
+}
+
+bool Accumulator::v3_equals_rebuild(const chess::Position& position) const {
+    std::array<std::int16_t, v3::kMaxAccumulatorSize> rebuilt{};
+    for (const auto perspective : {chess::Color::White, chess::Color::Black}) {
+        const auto index = perspective_index(perspective);
+        const auto king_board =
+            position.pieces(perspective, chess::PieceType::King);
+        if (king_board == 0U ||
+            current_kings()[index] !=
+                static_cast<chess::Square>(std::countr_zero(king_board))) {
+            return false;
+        }
+        v3::refresh(*v3_, position, perspective, rebuilt.data());
+        const auto* values = v3_current(index);
+        if (!std::equal(values, values + accumulator_size_, rebuilt.begin())) {
+            return false;
+        }
+    }
+    return true;
 }
 
 }  // namespace nnue

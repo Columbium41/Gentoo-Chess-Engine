@@ -20,6 +20,7 @@
 #include "nnue/accumulator.hpp"
 #include "nnue/integer_network.hpp"
 #include "nnue/simd.hpp"
+#include "nnue/v3.hpp"
 #include "nnue/weight_file.hpp"
 
 namespace nnue {
@@ -175,9 +176,15 @@ NnueNetwork::NnueNetwork(NetworkParameters parameters)
       identity_(std::make_shared<NetworkIdentity>()),
       revision_(next_revision()) {}
 
+NnueNetwork::NnueNetwork(NetworkParameters parameters,
+                         std::shared_ptr<const v3::Network> v3)
+    : parameters_(std::move(parameters)), v3_(std::move(v3)),
+      identity_(std::make_shared<NetworkIdentity>()),
+      revision_(next_revision()) {}
+
 NnueNetwork::NnueNetwork(const NnueNetwork& other)
     : parameters_(other.parameters_), integer_(other.integer_),
-      linear2_columns_(other.linear2_columns_),
+      linear2_columns_(other.linear2_columns_), v3_(other.v3_),
       identity_(std::make_shared<NetworkIdentity>()),
       revision_(next_revision()) {}
 
@@ -186,6 +193,7 @@ NnueNetwork& NnueNetwork::operator=(const NnueNetwork& other) {
         parameters_ = other.parameters_;
         integer_ = other.integer_;
         linear2_columns_ = other.linear2_columns_;
+        v3_ = other.v3_;
         identity_ = std::make_shared<NetworkIdentity>();
         revision_ = next_revision();
     }
@@ -196,9 +204,11 @@ NnueNetwork::NnueNetwork(NnueNetwork&& other)
     : parameters_(std::move(other.parameters_)),
       integer_(std::move(other.integer_)),
       linear2_columns_(std::move(other.linear2_columns_)),
+      v3_(std::move(other.v3_)),
       identity_(std::make_shared<NetworkIdentity>()),
       revision_(next_revision()) {
     other.integer_.reset();
+    other.v3_.reset();
     other.identity_.reset();
     other.revision_ = next_revision();
 }
@@ -209,9 +219,11 @@ NnueNetwork& NnueNetwork::operator=(NnueNetwork&& other) {
         parameters_ = std::move(other.parameters_);
         integer_ = std::move(other.integer_);
         linear2_columns_ = std::move(other.linear2_columns_);
+        v3_ = std::move(other.v3_);
         identity_ = std::move(identity);
         revision_ = next_revision();
         other.integer_.reset();
+        other.v3_.reset();
         other.identity_.reset();
         other.revision_ = next_revision();
     }
@@ -221,6 +233,22 @@ NnueNetwork& NnueNetwork::operator=(NnueNetwork&& other) {
 NnueNetwork NnueNetwork::from_parameters(NetworkParameters parameters) {
     validate_parameters(parameters);
     return NnueNetwork(std::move(parameters));
+}
+
+NnueNetwork NnueNetwork::from_v3(std::shared_ptr<const v3::Network> network) {
+    if (network == nullptr) {
+        throw std::invalid_argument("NNUE v3 network is missing");
+    }
+    v3::validate(*network);
+    NetworkParameters dimensions;
+    dimensions.feature_count = v3::kFeatureCount;
+    dimensions.accumulator_size = network->accumulator_size;
+    dimensions.hidden_size = v3::kFc1Outputs;
+    dimensions.output_buckets = network->output_buckets;
+    dimensions.output_scale = network->output_scale;
+    dimensions.transformer_scale = 1.0F / v3::kTransformerScale;
+    dimensions.dense_scale = 1.0F / v3::kDenseScale;
+    return NnueNetwork(std::move(dimensions), std::move(network));
 }
 
 NnueNetwork NnueNetwork::load(const std::filesystem::path& weights) {
@@ -1083,6 +1111,9 @@ Score rounded_score(float value) {
 }  // namespace
 
 float NnueNetwork::evaluate_float(const chess::Position& position) const {
+    if (v3_ != nullptr) {
+        return v3::runtime_units(*v3_, v3::evaluate_out(*v3_, position));
+    }
     Accumulator accumulator(*this);
     // A one-off refresh never updates, so it needs no snapshot stack.
     accumulator.rebuild_unreserved(position);
@@ -1105,6 +1136,22 @@ float NnueNetwork::evaluate_float(const Accumulator& accumulator,
     if (!accumulator.is_compatible(*this)) {
         throw std::invalid_argument("NNUE accumulator belongs to another network");
     }
+    if (v3_ != nullptr) {
+        assert(accumulator.v3_ == v3_.get());
+        const bool white = side_to_move == chess::Color::White;
+        const auto bucket =
+            output_bucket(accumulator.non_king_pieces(), v3_->output_buckets);
+        return v3::runtime_units(
+            *v3_,
+            v3::forward(*v3_,
+                        accumulator.v3_values(white ? chess::Color::White
+                                                    : chess::Color::Black)
+                            .data(),
+                        accumulator.v3_values(white ? chess::Color::Black
+                                                    : chess::Color::White)
+                            .data(),
+                        bucket));
+    }
     if (integer_ != nullptr) {
         assert(accumulator.integer_ == integer_.get());
         return evaluate_integer_accumulator(parameters_,
@@ -1120,6 +1167,21 @@ float reference_evaluate_float(const NnueNetwork& network,
                                chess::Color side_to_move) {
     if (!accumulator.is_compatible(network)) {
         throw std::invalid_argument("NNUE accumulator belongs to another network");
+    }
+    if (network.v3() != nullptr) {
+        const auto& v3 = *network.v3();
+        const bool white = side_to_move == chess::Color::White;
+        return v3::runtime_units(
+            v3, v3::forward_scalar(
+                    v3,
+                    accumulator.v3_values(white ? chess::Color::White
+                                                : chess::Color::Black)
+                        .data(),
+                    accumulator.v3_values(white ? chess::Color::Black
+                                                : chess::Color::White)
+                        .data(),
+                    output_bucket(accumulator.non_king_pieces(),
+                                  v3.output_buckets)));
     }
     return reference_evaluate_accumulator(network.parameters(), accumulator,
                                           side_to_move);

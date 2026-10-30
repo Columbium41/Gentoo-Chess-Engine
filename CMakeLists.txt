@@ -87,6 +87,7 @@ add_library(chess_core STATIC
     src/chess/position.cpp
     src/nnue/accumulator.cpp
     src/nnue/nnue.cpp
+    src/nnue/v3.cpp
     src/nnue/weight_file.cpp
     src/search/move_ordering.cpp
     src/search/search.cpp
@@ -140,6 +141,17 @@ else()
 endif()
 
 target_link_libraries(chess_engine PRIVATE chess_core)
+
+# Weight-format v3 parity helper (docs/nnue-v3-format.md section 6): prints
+# the exact integer output and runtime value of every FEN in a file.
+add_executable(nnue_v3_eval src/nnue_v3_eval.cpp)
+target_link_libraries(nnue_v3_eval PRIVATE chess_core)
+if(MSVC)
+    target_compile_options(nnue_v3_eval PRIVATE /W4 /permissive-)
+else()
+    target_compile_options(nnue_v3_eval PRIVATE
+        -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion)
+endif()
 
 # Stockfish binpack reader and the converter that training/import_binpack.py
 # drives (training data tooling; not part of the engine runtime).
@@ -402,6 +414,20 @@ if(BUILD_TESTING)
     add_test(NAME nnue_simd COMMAND nnue_simd_test)
     set_tests_properties(nnue_simd PROPERTIES TIMEOUT 600)
 
+    # Weight format v3: loader, features, accumulator exactness, SIMD ==
+    # scalar, forward pass against an independent implementation, search
+    # and UCI. Also `--bench NETWORK` for timing any network.
+    add_executable(nnue_v3_test tests/nnue/nnue_v3_test.cpp)
+    target_link_libraries(nnue_v3_test PRIVATE chess_core)
+    add_test(NAME nnue_v3 COMMAND nnue_v3_test)
+    set_tests_properties(nnue_v3 PROPERTIES TIMEOUT 1200)
+    # Test-only: writes a random valid v3 network (NETWORK SEED L N).
+    add_executable(nnue_v3_write_random tests/nnue/nnue_v3_write_random.cpp)
+    target_link_libraries(nnue_v3_write_random PRIVATE chess_core)
+    add_test(NAME nnue_v3_helpers COMMAND /bin/sh
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/nnue_v3_helpers.sh"
+        "$<TARGET_FILE:nnue_v3_write_random>" "$<TARGET_FILE:nnue_v3_eval>")
+
     set(chess_test_targets
         chess_bitboard_test
         opening_book_test
@@ -433,6 +459,8 @@ if(BUILD_TESTING)
         nnue_inference_equivalence_test
         nnue_output_buckets_test
         nnue_simd_test
+        nnue_v3_test
+        nnue_v3_write_random
         binpack_test
     )
     foreach(chess_test_target IN LISTS chess_test_targets)

@@ -3,8 +3,10 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 
 #include "nnue/nnue.hpp"
+#include "nnue/v3.hpp"
 
 namespace nnue {
 
@@ -28,6 +30,14 @@ inline constexpr std::uint32_t kHalfKpFeatureLayoutId = 1;
 // tensor (linear1 through output) holds one copy per bucket, bucket-major,
 // and the output bias is one value per bucket. A single-bucket network is
 // always written as v1, so v1 files are unchanged.
+//
+// v3 (version 3, feature layout 2: HalfKAv2_hm, pairwise activation, int8
+// dense stack) is specified in docs/nnue-v3-format.md. Its header has the
+// same offsets (dense bits 8, bucket count 1 to 8 at offset 26, scales 127
+// and 64, reserved bytes zero); its payload is the int16 transformer
+// followed by each bucket's int32/int8 stack. inspect() accepts it,
+// load_network() returns a v3 NnueNetwork, and load() (float parameters)
+// rejects it.
 struct QuantizationScales {
     float transformer = 1.0F;
     float dense = 1.0F;
@@ -58,6 +68,12 @@ public:
     static void save(const std::filesystem::path& path,
                      const NetworkParameters& parameters,
                      QuantizationScales scales = {});
+    // v3 files: strict load (header, exact payload size, checksum, and
+    // v3::validate) and save.
+    static std::shared_ptr<const v3::Network> load_v3(
+        const std::filesystem::path& path);
+    static void save_v3(const std::filesystem::path& path,
+                        const v3::Network& network);
 };
 
 }  // namespace nnue
