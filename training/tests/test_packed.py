@@ -309,7 +309,7 @@ class PackedDatasetTest(CppParityAssertions, unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "lr_decay"):
             train_packed(self.packed, out / "c.pt", epochs=1, **dict(options, lr_decay=0.0))
 
-    def write_challenge(self, directory, parents):
+    def write_challenge(self, directory, parents, packed=None):
         directory.mkdir(parents=True, exist_ok=True)
         from training.nnue.sample_positions import zobrist_key
         lines = []
@@ -331,7 +331,7 @@ class PackedDatasetTest(CppParityAssertions, unittest.TestCase):
             "excluded_from_training_and_checkpoint_selection": True}))
         (directory / "challenge-descendants.label-manifest.json").write_text(
             json.dumps({"output_sha256": digest}))
-        manifest = self.packed / "packed.manifest.json"
+        manifest = (packed or self.packed) / "packed.manifest.json"
         return labels, {"dataset_manifest": {"path": str(manifest), "sha256": _sha256(manifest)}}
 
     def test_parity_heldout_proof_for_packed_candidates(self):
@@ -358,6 +358,40 @@ class PackedDatasetTest(CppParityAssertions, unittest.TestCase):
         labels, candidate = self.write_challenge(self.root / "short", [leaked, *parents[:15]])
         with self.assertRaisesRegex(ValueError, "fewer than 16"):
             _heldout_cases(labels, candidate)
+
+    def test_parity_heldout_proof_for_compact_candidates(self):
+        # A compact dataset has no Zobrist column: the proof compares boards
+        # and side to move against the train rows instead, with the same
+        # exclusions and selection as the key-based proof.
+        from training.nnue.compact import convert_packed
+        from training.nnue.parity import _heldout_cases
+        compact = self.root / "compact-parity"
+        if not compact.exists():
+            convert_packed(self.packed, compact)
+        parents = [board for board in random_boards(40, seed=11) if board.ply() >= 20
+                   and not board.is_game_over()][:20]
+        labels, candidate = self.write_challenge(self.root / "c-challenge", parents)
+        key_selected, _ = _heldout_cases(labels, candidate)
+        labels, candidate = self.write_challenge(self.root / "c-challenge", parents, compact)
+        selected, proof = _heldout_cases(labels, candidate)
+        self.assertEqual(selected, key_selected)
+        self.assertEqual(proof["proof_method"], "packed-train-board-disjoint")
+        self.assertEqual(proof["candidate_train_records"], len(self.data.train_index))
+        self.assertNotIn("candidate_packed_zobrist", proof)
+        self.assertEqual(proof["candidate_packed_rows"]["sha256"],
+                         json.loads((compact / "packed.manifest.json").read_text())
+                         ["files"]["rows"]["sha256"])
+
+        train_row = int(self.data.train_index[0])
+        key = int(self.data.arrays["zobrist"][train_row])
+        fen = next(item["fen"] for item in self.source_records() if item["zobrist"] == key)
+        leaked = chess.Board(fen)
+        labels, candidate = self.write_challenge(self.root / "c-leak", [leaked, *parents],
+                                                 compact)
+        selected, proof = _heldout_cases(labels, candidate)
+        self.assertEqual(sum(proof["excluded_train_overlap_rows"].values()), 1)
+        self.assertEqual(proof["eligible_rows"], len(parents))
+        self.assertNotIn("challenge-0", {row["game_id"] for row in selected})
 
 
 if __name__ == "__main__":

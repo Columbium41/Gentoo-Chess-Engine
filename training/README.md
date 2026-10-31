@@ -1491,3 +1491,296 @@ current tree, a non-optimized build, and an engine that is not byte-identical
 to the tested one, did not load the network, or reports a different build
 identity than the helper. `networks/packed-binpack-20261027/gate-v3.sh` gates
 H-512-v3-qat this way against G-256-b8.
+
+## Compact packed datasets (October 30)
+
+A version-1 packed dataset stores about 88 bytes per row: the 64-byte
+`board`, the 4-byte `target`, the 8-byte `zobrist`, four 1-byte columns and
+an 8-byte `train_index`/`validation_index` entry. The 1.86 billion positions
+of the 5 GiB binpack prefix would need about 150 GB. Training on more data
+than the page cache holds is bound by random reads of `board.npy`.
+
+`training/nnue/compact.py` defines a compact layout (manifest
+`manifest_version: 2`, `layout: compact-v1`). It is one file, `rows.npy`
+(N x 28 uint8), at **28 bytes per row** in total:
+
+| bytes | field | contents |
+|---|---|---|
+| 0-7 | occupancy | uint64 bitboard, bit s = square s (a1 = 0), little endian |
+| 8-23 | pieces | piece codes 1-12 (the `board` codes) of the occupied squares in ascending square order, two per byte, low nibble first; unused nibbles are 0. At most 32 pieces: a legal position from the standard start cannot have more, and the encoder and validator reject such rows |
+| 24-25 | target | int16 `round(target * 32767)`, half away from zero; decoded as `float32(q / 32767)` |
+| 26 | flags | bit 0 side to move (1 = white); bits 1-2 result (0 unknown, 1 loss, 2 draw, 3 win, side to move); bits 3-4 phase; bits 5-7 zero |
+| 27 | source | source id (0-255) |
+
+What each column is for, and why some are not stored:
+
+- **board, side to move**: the features. Decoding gives back the exact
+  64-byte `board` and `side_to_move` columns.
+- **target**: the training label. The step is 1/32767, so the largest error
+  is 1/65534 (1.5e-5). That is 0.012 cp at 0 and 6 cp at the 10000-internal
+  score cap (`cp = 800 atanh(t)`). Its contribution to MSE is at most
+  2.3e-10, against validation MSEs of about 0.007. The C++ writer and the
+  Python encoder round the same float32 target the same way.
+- **result** (2 bits): used by `--result-weight` and `train_with_result`.
+- **phase** (2 bits) and **source** (1 byte): the validation metric groups.
+  Phase depends on the game ply, which the board does not carry.
+- **zobrist: not stored.** Keys are needed only at build time (dedupe) and
+  for the parity held-out proof. For a compact candidate the proof
+  (`proof_method: packed-train-board-disjoint`) scans the train rows. It
+  excludes any challenge position or parent whose board and side to move
+  equal a train row's. Equal keys imply equal boards, so this check is at
+  least as strict as the key check; it ignores castling and en-passant
+  rights. The report records the `rows.npy` hash, and `verify_parity_report`
+  checks it. A compact dataset cannot be an `--exclude-packed` source.
+- **split indices: not stored.** Train rows come first and validation rows
+  last, so the split is the two ranges in `records`. Validation rows keep the
+  source order. Train rows are either in source order or pre-shuffled (the
+  manifest's `train_order`, see "Pre-shuffled train rows" below). In an
+  unshuffled conversion, compact train row `i` is v1 row `train_index[i]`,
+  because a v1 dataset's index files are sorted.
+
+**Compatibility.** Version-1 datasets load, train and verify exactly as
+before:
+
+- `PackedDataset` dispatches on `manifest_version`, and the v1 code paths
+  are unchanged.
+- A run on a v1 dataset with the new code gives the same weights, config,
+  history and validation identity as the previous code. This was checked on
+  a 2.19M-row binpack dataset, for halfkp b8 and for halfka_v3.
+- The legacy `binpack_convert` output is byte-identical to the previous
+  binary's.
+- The version-1 reader rejects version 2, so older code cannot misread a
+  compact dataset.
+
+The manifest keeps the same structure: `kind`, `score_contract`, `config` and
+`config_sha256`, `records`, `shards`, provenance, and a SHA-256 per file that
+is checked on load. Builds are staged and published by rename.
+
+**Training.** `train_packed` reads both layouts with every architecture.
+Pre-shuffled compact datasets are read in sequential chunks (next section).
+The points below are about the per-row path, which v1 datasets and
+unshuffled compact datasets use.
+
+- **Same batches.** For an unshuffled compact dataset, `train_permutation`
+  shuffles `arange(train)` (uint32), and `train_sample` draws from `train`.
+  Both make the same generator calls as the v1 `permutation(train_index)`
+  and `choice(train_index)`, so a dataset converted with `--no-shuffle`
+  visits the same positions in the same batches.
+- **Parallel decoding.** Each loader thread gathers its share of a batch's
+  28-byte rows, decodes them, and builds that share's HalfKP or HalfKAv2_hm
+  bags and output buckets. The shares are then concatenated.
+- **Identical results.** If a dataset's targets are on the 1/32767 grid,
+  training on its compact copy gives bit-identical weights and metrics to the
+  v1 original. This is tested for halfkp b8 with the factorizer and result
+  blend, and for halfka_v3 b8.
+- **Config.** The config records `"dataset_format": "packed-compact-v1"`; v1
+  keeps `"packed-v1"`.
+- **Memory.** Peak memory includes the permutation: 4 bytes per train row.
+
+**Pre-shuffled train rows and chunked reading.** A per-row random
+permutation costs about one random page read per row once the data is larger
+than the page cache. The planned 1.17B-row dataset is 32.6 GB on a 16 GB
+machine, and an epoch of 1.15B rows at 20-90k rows/s would take 4-16 hours.
+New compact datasets therefore store their train rows already shuffled, and
+training reads them sequentially.
+
+- **Shuffle rule** (`compact.SHUFFLE_RULE`, recorded in the manifest as
+  `train_order: {shuffled, seed, buckets, rule}`). Train row `i`, counted in
+  source order, goes to bucket `h1(seed, i) >> (64 - log2 B)` of `B`
+  power-of-two temp files. The buckets are then concatenated in order, and
+  each bucket's rows are ordered by `h2(seed, b, j)`, where `j` is the row's
+  arrival index in that bucket. `h1` and `h2` are seeded splitmix64 hashes.
+  The order is deterministic for a seed and `B`. The C++ writer and the
+  Python converter implement the rule identically (tested byte for byte), so
+  the shuffle can be checked independently. Validation rows are not shuffled.
+- **Bounded memory.** Pass 2 of `import_binpack --compact` routes each train
+  row to its bucket file through a 1 MiB buffer (128 buckets by default).
+  At the end, it loads one bucket at a time (about 250 MB for 1.17B rows),
+  orders it, appends it to `rows.npy`, and deletes it. `compact convert`
+  does the same in NumPy. Temp disk equals the size of the train rows, so
+  peak disk is about the final dataset plus one bucket plus the validation
+  side file.
+- **Chunked reading** (`compact.chunked_epoch_plan`; config `train_reading`).
+  Each epoch draws a permutation of `--chunk-rows` chunks (default 65,536
+  rows, 1.75 MiB) from the run's generator. Consecutive groups of
+  `--buffer-chunks` chunks (default 16, about 1M rows or 28 MiB) form
+  buffers, each with a seed drawn up front. The loader reads a buffer's
+  chunks with one positional read each (one loader thread per chunk). It
+  permutes the buffer's rows by its seed, cuts batches, and carries a
+  partial batch into the next buffer. Decoding and bags then run on the
+  loader threads as before. Every train row is visited exactly once per
+  epoch, and `--epoch-rows` truncates the last buffer. All draws happen
+  before the epoch starts, so resume is exact, and results do not depend on
+  the number of loader threads (both tested). The rows inside a chunk stay
+  together every epoch, but because the file is globally shuffled each chunk
+  is a random sample, and buffers regroup the chunks every epoch.
+- Not-pre-shuffled datasets (v1, and compact datasets written with
+  `--no-shuffle`) keep the per-row permutation path unchanged. The train
+  sample used for the per-epoch fit check is still 200,000 random rows.
+
+Uncached throughput, measured with 2 loader threads during the SPSA run. The
+input was a 5.64 GB pre-shuffled compact file (201M rows tiled from a real
+2.19M-row binpack slice), written with `F_NOCACHE` so that it was not in the
+page cache, and deleted afterwards:
+
+| path | rows/s |
+|---|---|
+| chunked read + decode + halfka_v3 bags + 8 buckets (40 s, 48M rows) | 1,211k |
+| chunked read only | 15.8M (0.44 GB/s) |
+| random per-row gather + decode + bags, same file | 88k |
+
+The chunked loader is CPU-bound, at about 10x the GPU's rate. An H-512
+training step takes 0.13-0.19 s per 16,384-row batch (90-125k rows/s), so
+an epoch of 1.15B train rows should take 2.6-3.6 hours, bound by the GPU.
+On top of that, each epoch evaluates the 2% validation split (about 23M
+rows, read sequentially in index order; about 4-5 minutes at the
+metrics-bound 84k rows/s) and the 200,000-row train sample. With the per-row
+path the same epoch would take about 3.6 hours at the measured 88k rows/s
+even in the best case, and up to 16 hours at the 20k rows/s measured on
+`packed-binpack-20261027`. The loader would then be the bottleneck rather
+than the GPU.
+
+**Loader throughput.** The table gives rows/s of `RowReader.batch` (gather,
+bags and buckets) on the CPU, at batch 16384 with a warm page cache. Both
+layouts hold the same 2.19M-row binpack slice, and the SPSA run was using 3
+cores:
+
+| loader threads | halfka_v3 v1 | halfka_v3 compact | halfkp v1 | halfkp compact |
+|---|---|---|---|---|
+| 1 | 1,004k | 734k | 938k | 646k |
+| 2 | 1,156k | 1,302k | 1,149k | 1,282k |
+
+Decoding costs about 0.4 us per row on one thread (2.4M rows/s). Building
+HalfKAv2_hm bags straight from the compact row, without a 64-byte board, ran
+at 1.5-1.6M rows/s, against 1.4M rows/s for bags from a board. The simpler
+decode-then-bag path was kept: with two or more loader threads the decode
+and the bags run in parallel, and compact is faster than v1.
+
+Uncached random reads cost one page fault per row in both layouts. On the v1
+`board.npy` of `packed-binpack-20261027` that is about 20k rows/s with 2
+threads and 63k with 8. A compact row is 2.3-3x smaller, so far more of a
+dataset stays in the page cache. `packed-binpack-20261027` in compact form
+is 5.2 GB and fits entirely.
+
+**Writing.** `training.import_binpack --compact` writes the compact layout
+directly. The rows, split, dedupe, filters and sampling are the same as
+without the flag. The old in-memory dedupe keeps a hash set of every key: 1.3
+billion keys need 2^31 slots (16 GiB, 24 GiB while growing), which does not
+fit in 16 GB. With `--compact` the helper works in two passes instead:
+
+1. `--compact-pass keys` decodes, filters and samples. It gives every
+   candidate a number (uint32) and appends a 12-byte (key, number) record to
+   one of `--dedupe-buckets` files (default 128), chosen by `key % buckets`.
+   It then sorts each bucket by (key, number) and sets a bitmap bit for every
+   record whose key also has a lower number. All copies of a key share a
+   bucket, so this is the global first-occurrence rule. The pass also lists
+   each game's first-stem offset (`games.npy`).
+2. Python computes each game's split flag with the same blake2b rule.
+3. `--compact-pass rows` decodes again with the same filters and sampling
+   and skips candidates whose bit is set. It routes train rows to the shuffle
+   buckets (`--shuffle-seed`, default 0; `--shuffle-buckets`, default 128;
+   `--no-shuffle` writes them in file order) and validation rows to a side
+   file. It then appends the ordered buckets and the side file to `rows.npy`.
+
+Memory is bounded by the bitmap (1 bit per candidate), the largest bucket
+(16 bytes per record in memory) and the games list; for the full prefix that
+is about 0.7 GB; pass 2 holds one shuffle bucket at a time. During pass 1,
+disk holds 16.5 GB of dedupe bucket files, which are deleted before pass 2
+starts. `--max-positions` stops pass 2 at the same row as the single-pass
+import. The tests compare the compact import with 1, 3 and 64 dedupe buckets
+against the converted single-pass import, byte for byte, and do the same for
+shuffled imports with several seeds and shuffle-bucket counts.
+
+**Converting** an existing dataset. The output has the train rows, then the
+validation rows. Train rows are pre-shuffled the same way by default
+(`--shuffle-seed`, `--shuffle-buckets`); `--no-shuffle` keeps them in v1
+row order. The source's `zobrist.npy` and index hashes are kept in
+`converted_from`. Conversion runs at about 1.6M rows/s before the shuffle,
+so `packed-binpack-20261027` takes a few minutes and needs 5.2 GB of temp
+disk:
+
+```sh
+training/.venv/bin/python -m training.nnue.compact convert \
+  data/packed-binpack-20261027 data/packed-binpack-20261027-compact
+```
+
+**Sizing the full build.** A test run on the first 150 MiB of the prefix at
+sample rate 1.0 decoded 55.2M positions:
+
+- 40.8M candidates passed the filters (73.9%); 9.3M capture moves and 5.1M
+  in-check positions were dropped.
+- 1.09M candidates were duplicates (2.67%).
+- 39.7M rows were written (1.11 GB), 796,763 of them validation rows.
+- The two passes decoded at 1.31M and 1.44M positions/s with the SPSA run
+  active, and the whole import took 109 s.
+
+The whole-file duplicate rate at sample rate 1.0 is estimated at about 15%:
+
+- On the same slice at sample rate 0.14, only 0.61% of candidates were
+  duplicates, so the rate grows 4.3x from 0.14 to 1.0.
+- Across the whole file at 0.14 it was 3.39% (`packed-binpack-20261027`).
+  Scaling that by 4.3 gives about 15%.
+- The bounds are 10% if repeats are mostly frequent positions and 24% if they
+  are mostly pairs.
+
+The whole prefix has 1.372 billion candidates: 1,856,461,844 decoded, minus
+311,919,782 capture moves and 172,204,223 in-check positions. The expected
+dataset is therefore about 1.17 billion rows and 32.6 GB (range 1.04-1.24
+billion rows, 29-35 GB).
+
+The import should take about 50 minutes on idle cores, or 60-70 minutes
+under load. That is:
+
+- two decoding passes of about 17 minutes each at 1.86M positions/s;
+- the dedupe sort;
+- the shuffle, which costs 0.37 us per train row on a 50 MiB slice (4.8 s
+  more for 13.1M train rows), so about 7-10 minutes for 1.15B rows;
+- a 3-4 minute validation and hashing scan.
+
+Disk use peaks during the shuffle drain. With the expected 1.17B rows, that
+is 32.6 GB of rows, plus one shuffle bucket (about 0.25 GB), plus the 0.65 GB
+validation side file: about 33.5 GB. At the 1.25B-row cap it is about 36 GB.
+Free space is about 47 GB, so either fits. Pass 1's 16.5 GB is freed before
+pass 2 starts. Opening the dataset for training hashes `rows.npy` once,
+which takes about a minute.
+
+```sh
+cmake -S . -B build-compact -DCMAKE_BUILD_TYPE=Release
+cmake --build build-compact -j 4 --target binpack_convert
+BINPACK_CONVERT=build-compact/binpack_convert training/.venv/bin/python \
+  -m training.import_binpack data/stockfish-binpacks/nodes5000pv2_UHO.head5g.binpack \
+  data/packed-binpack-20261030 --compact --sample-rate 1.0 --seed 0 \
+  --validation-fraction 0.02 --split-seed 0 --shuffle-seed 0 --shuffle-buckets 128 \
+  --max-positions 1250000000
+```
+
+Train on it with the usual flags. The chunked reader is selected
+automatically, and `--chunk-rows` and `--buffer-chunks` keep their defaults.
+
+`--max-positions 1250000000` caps the output at 35.0 GB in case duplicates
+are rarer than expected. The split uses the same label and seed as
+`packed-binpack-20261027`, so both datasets have the same validation games.
+Any network trained on it must credit "Stockfish developers,
+official-stockfish/master-binpacks, ODbL 1.0".
+
+`training/tests/test_compact.py` covers:
+
+- the encoding round trip and target precision;
+- the >32-piece rejection and row validation;
+- feature bags against the 64-byte boards;
+- conversion, and permutation and sample equivalence;
+- threaded batches against v1 batches;
+- bit-identical training (halfkp and halfka_v3);
+- `parity_v3.dataset_sample`;
+- the compact import with forced sharding and `--max-positions`, against the
+  single-pass import;
+- the shuffle: a seeded, deterministic permutation of the train rows that
+  follows the documented rule, with validation rows untouched, and with the
+  C++ import equal to the Python converter;
+- the chunked reader: every train row exactly once per epoch, `--epoch-rows`
+  truncation, and reader output equal to the plan;
+- training on a pre-shuffled dataset: independent of the thread count and
+  exact on resume;
+- end-to-end training of a compact import.
+
+`test_packed.py` checks the compact parity held-out proof.

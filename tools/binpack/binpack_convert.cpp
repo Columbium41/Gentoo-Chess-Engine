@@ -5,7 +5,8 @@
 // Writes board.npy, side_to_move.npy, target.npy, result.npy, source.npy,
 // phase.npy, zobrist.npy (the columns of training/nnue/packed.py) and
 // game.npy (uint64 file offset of the first stem of each row's game, for the
-// per-game split) into DIR, and prints a JSON summary on stdout. Diagnostics
+// per-game split) into DIR (or, with --compact-pass, the compact files
+// described below), and prints a JSON summary on stdout. Diagnostics
 // go to stderr. training/import_binpack.py drives this helper and publishes
 // the packed dataset; see training/README.md.
 //
@@ -13,6 +14,31 @@
 // the previous move); filters and sampling then choose the rows to write:
 // early plies, side to move in check, capture moves, |score| above a cap,
 // seeded sampling, then first-occurrence Zobrist dedupe.
+//
+// Compact datasets (training/nnue/compact.py) are written in two passes so
+// that dedupe needs no in-memory key set (a billion keys would not fit in
+// RAM):
+//
+//   --compact-pass keys: decode, filter and sample; append (key, candidate
+//     number) to --dedupe-buckets files chosen by key % buckets, then sort
+//     each bucket and mark every candidate whose key occurred earlier in the
+//     drop bitmap (drop.bin, one bit per candidate). Also writes games.npy
+//     (uint64 first-stem offset per game, in game order) for the split.
+//   --compact-pass rows: decode again with the same filters and sampling,
+//     skip candidates marked in --drop-bitmap, and write rows.npy (N x 28
+//     compact rows): rows of games flagged 0 in --game-flags (one byte per
+//     game: 1 = validation) first, then the validation rows, each in file
+//     order.
+//
+// Both passes see the same candidates in the same order, so the output is
+// exactly the single-pass first-occurrence dedupe.
+//
+// With --shuffle-seed S the rows pass stores the train rows pre-shuffled
+// (training/nnue/compact.py shuffle rule): train row i (in file order) goes
+// to bucket splitmix64(mix(S) ^ splitmix64(i)) >> (64 - log2 B) of
+// --shuffle-buckets B temp files; each bucket b is then loaded, ordered by
+// splitmix64(mix2(S) ^ splitmix64(b << 40 | j)) of the arrival index j,
+// appended to rows.npy, and deleted. Temp disk is the size of the train rows.
 
 #include <algorithm>
 #include <array>
@@ -34,6 +60,8 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include "binpack.hpp"
@@ -60,6 +88,13 @@ struct Options {
     std::vector<std::string> exclude_keys;
     std::string dump_path;
     std::uint64_t dump_limit = 0;
+    std::string compact_pass;  // "", "keys" or "rows"
+    std::uint64_t dedupe_buckets = 128;
+    std::string drop_bitmap;
+    std::string game_flags;
+    bool shuffle = false;
+    std::uint64_t shuffle_seed = 0;
+    std::uint64_t shuffle_buckets = 128;
 };
 
 [[noreturn]] void usage_error(const std::string& message) {
@@ -115,6 +150,15 @@ Options parse_options(int argc, char** argv) {
         else if (flag == "--exclude-keys") options.exclude_keys.push_back(value());
         else if (flag == "--dump") options.dump_path = value();
         else if (flag == "--dump-limit") options.dump_limit = parse_u64(value(), "--dump-limit");
+        else if (flag == "--compact-pass") options.compact_pass = value();
+        else if (flag == "--dedupe-buckets") options.dedupe_buckets = parse_u64(value(), "--dedupe-buckets");
+        else if (flag == "--drop-bitmap") options.drop_bitmap = value();
+        else if (flag == "--game-flags") options.game_flags = value();
+        else if (flag == "--shuffle-seed") {
+            options.shuffle = true;
+            options.shuffle_seed = parse_u64(value(), "--shuffle-seed");
+        }
+        else if (flag == "--shuffle-buckets") options.shuffle_buckets = parse_u64(value(), "--shuffle-buckets");
         else usage_error("unknown option " + flag);
     }
     if (options.input.empty()) usage_error("--input is required");
@@ -127,6 +171,32 @@ Options parse_options(int argc, char** argv) {
     if (!(options.internal_per_pawn > 0.0)) usage_error("--internal-per-pawn must be positive");
     if (options.source > 255U) usage_error("--source must fit in uint8");
     if (options.start_byte >= options.end_byte) usage_error("--start-byte must be below --end-byte");
+    if (!options.compact_pass.empty()) {
+        if (options.compact_pass != "keys" && options.compact_pass != "rows") {
+            usage_error("--compact-pass must be keys or rows");
+        }
+        if (options.output_dir.empty() || !options.dump_path.empty()) {
+            usage_error("--compact-pass needs --output-dir and no --dump");
+        }
+        if (options.dedupe_buckets < 1 || options.dedupe_buckets > 4096) {
+            usage_error("--dedupe-buckets must be in [1, 4096]");
+        }
+        if (options.compact_pass == "rows" &&
+            (options.drop_bitmap.empty() || options.game_flags.empty())) {
+            usage_error("--compact-pass rows needs --drop-bitmap and --game-flags");
+        }
+        if (options.shuffle_buckets < 1 || options.shuffle_buckets > 4096 ||
+            !std::has_single_bit(options.shuffle_buckets)) {
+            usage_error("--shuffle-buckets must be a power of two in [1, 4096]");
+        }
+        if (options.shuffle && options.compact_pass != "rows") {
+            usage_error("--shuffle-seed applies to --compact-pass rows only");
+        }
+        if (options.compact_pass == "keys" &&
+            options.max_positions != std::numeric_limits<std::uint64_t>::max()) {
+            usage_error("--max-positions applies to --compact-pass rows only");
+        }
+    }
     return options;
 }
 
@@ -155,6 +225,25 @@ public:
         buffer_.insert(buffer_.end(), bytes, bytes + row_bytes_);
         if (buffer_.size() >= (1U << 20U)) flush();
         ++rows_;
+    }
+
+    // Appends the rows of a headerless file of whole rows, then removes it.
+    void append_raw_file(const std::filesystem::path& path, std::uint64_t rows) {
+        flush();
+        std::ifstream in(path, std::ios::binary);
+        if (!in) throw std::runtime_error("cannot read " + path.string());
+        std::vector<char> block(1U << 20U);
+        std::uint64_t copied = 0;
+        while (in) {
+            in.read(block.data(), static_cast<std::streamsize>(block.size()));
+            const auto got = static_cast<std::size_t>(in.gcount());
+            file_.write(block.data(), static_cast<std::streamsize>(got));
+            copied += got;
+        }
+        if (copied != rows * row_bytes_) throw std::runtime_error("short file " + path.string());
+        in.close();
+        std::filesystem::remove(path);
+        rows_ += rows;
     }
 
     void finish() {
@@ -304,6 +393,239 @@ std::string json_escape(const std::string& text) {
     return out;
 }
 
+// training/nnue/compact.py row layout (28 bytes, little endian):
+//   [0, 8)   occupancy bitboard, bit s = square s (a1 = 0)
+//   [8, 24)  piece codes (1-6 white P..K, 7-12 black) of the occupied squares
+//            in ascending square order, two per byte, low nibble first;
+//            unused nibbles are 0
+//   [24, 26) target as int16, round(target * 32767) half away from zero
+//   26       flags: bit 0 side to move (1 = white), bits 1-2 result code
+//            (0 unknown, 1 loss, 2 draw, 3 win for the side to move),
+//            bits 3-4 phase (0 opening, 1 middlegame, 2 endgame)
+//   27       source
+constexpr std::size_t kCompactRowBytes = 28;
+constexpr double kTargetQuantum = 32767.0;
+
+std::array<std::uint8_t, kCompactRowBytes> compact_row(const chess::Position& position,
+                                                       float target, std::int8_t result,
+                                                       std::uint8_t phase, std::uint8_t source) {
+    std::array<std::uint8_t, kCompactRowBytes> row{};
+    const std::uint64_t occupancy = position.occupancy();
+    if (std::popcount(occupancy) > 32) {
+        throw std::runtime_error("position has more than 32 pieces");
+    }
+    static_assert(std::endian::native == std::endian::little);
+    std::memcpy(row.data(), &occupancy, 8);
+    unsigned index = 0;
+    for (auto bits = occupancy; bits != 0; bits &= bits - 1U, ++index) {
+        const auto square = static_cast<chess::Square>(std::countr_zero(bits));
+        const auto code = static_cast<unsigned>(position.piece_at(square));
+        row[8U + index / 2U] |= static_cast<std::uint8_t>(code << (4U * (index & 1U)));
+    }
+    // std::lround rounds half away from zero, as compact.quantize_target does.
+    const auto quantized = static_cast<std::int16_t>(
+        std::lround(static_cast<double>(target) * kTargetQuantum));
+    std::memcpy(row.data() + 24, &quantized, 2);
+    const bool white = position.side_to_move() == chess::Color::White;
+    row[26] = static_cast<std::uint8_t>((white ? 1U : 0U) |
+                                        (static_cast<unsigned>(result + 2) << 1U) |
+                                        (static_cast<unsigned>(phase) << 3U));
+    row[27] = source;
+    return row;
+}
+
+// Bucket files of 12-byte (key, candidate number) records for the external
+// dedupe; each bucket keeps a 1 MiB write buffer.
+class KeyBuckets {
+public:
+    KeyBuckets(const std::filesystem::path& dir, std::uint64_t count) : dir_(dir) {
+        std::filesystem::create_directories(dir);
+        for (std::uint64_t index = 0; index < count; ++index) {
+            files_.emplace_back(path(index), std::ios::binary | std::ios::trunc);
+            if (!files_.back()) throw std::runtime_error("cannot write " + path(index).string());
+            buffers_.emplace_back();
+        }
+    }
+
+    void append(std::uint64_t key, std::uint32_t candidate) {
+        const auto bucket = static_cast<std::size_t>(key % files_.size());
+        auto& buffer = buffers_[bucket];
+        char record[kRecordBytes];
+        std::memcpy(record, &key, 8);
+        std::memcpy(record + 8, &candidate, 4);
+        buffer.insert(buffer.end(), record, record + kRecordBytes);
+        if (buffer.size() >= (1U << 20U)) flush(bucket);
+    }
+
+    // Sorts each bucket by (key, candidate) and sets the bitmap bit of every
+    // candidate whose key has a lower candidate number. All copies of a key
+    // share a bucket, so this is the global first-occurrence rule. Returns
+    // {duplicates, records in the largest bucket}.
+    std::pair<std::uint64_t, std::uint64_t> mark_duplicates(std::vector<std::uint8_t>& bitmap) {
+        for (std::size_t bucket = 0; bucket < files_.size(); ++bucket) {
+            flush(bucket);
+            files_[bucket].close();
+            if (!files_[bucket]) throw std::runtime_error("failed writing " + path(bucket).string());
+        }
+        struct Record {
+            std::uint64_t key;
+            std::uint32_t candidate;
+        };
+        std::uint64_t duplicates = 0;
+        std::uint64_t largest = 0;
+        std::vector<Record> records;
+        std::vector<char> bytes;
+        for (std::size_t bucket = 0; bucket < files_.size(); ++bucket) {
+            const auto file = path(bucket);
+            const auto size = static_cast<std::size_t>(std::filesystem::file_size(file));
+            if (size % kRecordBytes != 0) throw std::runtime_error("bad bucket " + file.string());
+            bytes.resize(size);
+            std::ifstream in(file, std::ios::binary);
+            in.read(bytes.data(), static_cast<std::streamsize>(size));
+            if (!in && size != 0) throw std::runtime_error("cannot read " + file.string());
+            in.close();
+            std::filesystem::remove(file);
+            records.resize(size / kRecordBytes);
+            largest = std::max<std::uint64_t>(largest, records.size());
+            for (std::size_t index = 0; index < records.size(); ++index) {
+                std::memcpy(&records[index].key, bytes.data() + index * kRecordBytes, 8);
+                std::memcpy(&records[index].candidate, bytes.data() + index * kRecordBytes + 8, 4);
+            }
+            std::sort(records.begin(), records.end(), [](const Record& a, const Record& b) {
+                return a.key != b.key ? a.key < b.key : a.candidate < b.candidate;
+            });
+            for (std::size_t index = 1; index < records.size(); ++index) {
+                if (records[index].key == records[index - 1].key) {
+                    const auto candidate = records[index].candidate;
+                    bitmap[candidate / 8U] |= static_cast<std::uint8_t>(1U << (candidate % 8U));
+                    ++duplicates;
+                }
+            }
+        }
+        std::filesystem::remove(dir_);
+        return {duplicates, largest};
+    }
+
+private:
+    static constexpr std::size_t kRecordBytes = 12;
+
+    std::filesystem::path path(std::uint64_t index) const {
+        return dir_ / ("bucket-" + std::to_string(index) + ".bin");
+    }
+
+    void flush(std::size_t bucket) {
+        auto& buffer = buffers_[bucket];
+        files_[bucket].write(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+        buffer.clear();
+    }
+
+    std::filesystem::path dir_;
+    std::vector<std::ofstream> files_;
+    std::vector<std::vector<char>> buffers_;
+};
+
+// Pre-shuffles the train rows (see the header comment): rows are spread over
+// power-of-two bucket files by a seeded hash of their train ordinal, then each
+// bucket is ordered by a seeded hash of (bucket, arrival index) and appended.
+class ShuffleBuckets {
+public:
+    ShuffleBuckets(const std::filesystem::path& dir, std::uint64_t count, std::uint64_t seed)
+        : dir_(dir), shift_(64U - static_cast<unsigned>(std::countr_zero(count))),
+          mix_(splitmix64(seed ^ 0x73687566666C65ULL)),
+          mix2_(splitmix64(seed ^ 0x6F72646572ULL)) {
+        std::filesystem::create_directories(dir);
+        for (std::uint64_t index = 0; index < count; ++index) {
+            files_.emplace_back(path(index), std::ios::binary | std::ios::trunc);
+            if (!files_.back()) throw std::runtime_error("cannot write " + path(index).string());
+            buffers_.emplace_back();
+        }
+    }
+
+    void append(const std::uint8_t* row) {
+        const auto hash = splitmix64(mix_ ^ splitmix64(ordinal_++));
+        const auto bucket = shift_ == 64U ? 0U : static_cast<std::size_t>(hash >> shift_);
+        auto& buffer = buffers_[bucket];
+        buffer.insert(buffer.end(), row, row + kCompactRowBytes);
+        if (buffer.size() >= (1U << 20U)) flush(bucket);
+    }
+
+    // Appends every bucket, in bucket order and shuffled, to `writer`.
+    void drain(NpyWriter& writer) {
+        for (std::size_t bucket = 0; bucket < files_.size(); ++bucket) {
+            flush(bucket);
+            files_[bucket].close();
+            if (!files_[bucket]) throw std::runtime_error("failed writing " + path(bucket).string());
+        }
+        std::vector<std::uint8_t> rows;
+        std::vector<std::pair<std::uint64_t, std::uint32_t>> order;
+        for (std::size_t bucket = 0; bucket < files_.size(); ++bucket) {
+            const auto file = path(bucket);
+            rows = read_file(file);
+            std::filesystem::remove(file);
+            const auto count = rows.size() / kCompactRowBytes;
+            order.resize(count);
+            for (std::size_t index = 0; index < count; ++index) {
+                order[index] = {splitmix64(mix2_ ^ splitmix64((static_cast<std::uint64_t>(bucket) << 40U) |
+                                                               index)),
+                                static_cast<std::uint32_t>(index)};
+            }
+            std::sort(order.begin(), order.end());
+            for (const auto& [key, index] : order) {
+                writer.append(rows.data() + static_cast<std::size_t>(index) * kCompactRowBytes);
+            }
+        }
+        std::filesystem::remove(dir_);
+    }
+
+private:
+    static std::vector<std::uint8_t> read_file(const std::filesystem::path& file) {
+        const auto size = static_cast<std::size_t>(std::filesystem::file_size(file));
+        if (size % kCompactRowBytes != 0) throw std::runtime_error("bad bucket " + file.string());
+        std::vector<std::uint8_t> bytes(size);
+        std::ifstream in(file, std::ios::binary);
+        in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size));
+        if (!in && size != 0) throw std::runtime_error("cannot read " + file.string());
+        return bytes;
+    }
+
+    std::filesystem::path path(std::uint64_t index) const {
+        return dir_ / ("shuffle-" + std::to_string(index) + ".bin");
+    }
+
+    void flush(std::size_t bucket) {
+        auto& buffer = buffers_[bucket];
+        files_[bucket].write(reinterpret_cast<const char*>(buffer.data()),
+                             static_cast<std::streamsize>(buffer.size()));
+        buffer.clear();
+    }
+
+    std::filesystem::path dir_;
+    unsigned shift_;
+    std::uint64_t mix_;
+    std::uint64_t mix2_;
+    std::uint64_t ordinal_ = 0;
+    std::vector<std::ofstream> files_;
+    std::vector<std::vector<std::uint8_t>> buffers_;
+};
+
+std::vector<std::uint8_t> read_bytes(const std::string& path) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) throw std::runtime_error("cannot read " + path);
+    file.seekg(0, std::ios::end);
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(file.tellg()));
+    file.seekg(0);
+    file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    if (!file && !bytes.empty()) throw std::runtime_error("cannot read " + path);
+    return bytes;
+}
+
+void write_bytes(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes) {
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    file.close();
+    if (!file) throw std::runtime_error("failed writing " + path.string());
+}
+
 struct Columns {
     explicit Columns(const std::filesystem::path& dir)
         : board(dir / "board.npy", "|u1", ", 64", 64),
@@ -359,10 +681,44 @@ int main(int argc, char** argv) {
     const auto file_size = static_cast<std::uint64_t>(input.tellg());
     input.seekg(0);
 
+    const bool compact_keys = options.compact_pass == "keys";
+    const bool compact_rows = options.compact_pass == "rows";
+    const bool writing = !options.output_dir.empty();
+    const std::filesystem::path output_dir = options.output_dir;
     std::unique_ptr<Columns> columns;
-    if (!options.output_dir.empty()) {
-        std::filesystem::create_directories(options.output_dir);
-        columns = std::make_unique<Columns>(options.output_dir);
+    std::unique_ptr<KeyBuckets> buckets;
+    std::unique_ptr<NpyWriter> compact_train;
+    std::unique_ptr<ShuffleBuckets> shuffled_train;
+    std::ofstream compact_validation;
+    std::uint64_t validation_rows = 0;
+    std::vector<std::uint64_t> game_starts;
+    std::vector<std::uint8_t> drop_bitmap;
+    std::vector<std::uint8_t> game_flags;
+    std::uint64_t candidates = 0;
+    try {
+        if (writing) std::filesystem::create_directories(output_dir);
+        if (compact_keys) {
+            buckets = std::make_unique<KeyBuckets>(output_dir / "dedupe-buckets",
+                                                   options.dedupe_buckets);
+        } else if (compact_rows) {
+            drop_bitmap = read_bytes(options.drop_bitmap);
+            game_flags = read_bytes(options.game_flags);
+            compact_train = std::make_unique<NpyWriter>(output_dir / "rows.npy", "|u1",
+                                                        ", " + std::to_string(kCompactRowBytes),
+                                                        kCompactRowBytes);
+            compact_validation.open(output_dir / "rows-validation.tmp",
+                                    std::ios::binary | std::ios::trunc);
+            if (!compact_validation) throw std::runtime_error("cannot write validation rows");
+            if (options.shuffle) {
+                shuffled_train = std::make_unique<ShuffleBuckets>(
+                    output_dir / "shuffle-buckets", options.shuffle_buckets, options.shuffle_seed);
+            }
+        } else if (writing) {
+            columns = std::make_unique<Columns>(output_dir);
+        }
+    } catch (const std::exception& error) {
+        std::cerr << "binpack_convert: " << error.what() << '\n';
+        return 1;
     }
     std::ofstream dump;
     if (!options.dump_path.empty()) {
@@ -420,6 +776,7 @@ int main(int argc, char** argv) {
             white_result != previous_white_result) {
             game_id = entry.chain_offset;
             ++stats.games;
+            if (compact_keys) game_starts.push_back(game_id);
         }
         have_previous = true;
         previous_ply = entry.ply;
@@ -438,7 +795,7 @@ int main(int argc, char** argv) {
                  << game_id << '\n';
             ++dumped;
         }
-        if (!columns) {
+        if (!writing) {
             return dumped < options.dump_limit;
         }
 
@@ -455,21 +812,37 @@ int main(int argc, char** argv) {
                    splitmix64(seed_mix ^ splitmix64(entry.chain_offset * 0x10000ULL +
                                                     entry.index_in_chain)) >= threshold) {
             reason = "unsampled";
-        } else if (excluded_count != 0 && excluded.contains(position.key())) {
-            reason = "excluded_existing";
-        } else if (!seen.insert(position.key())) {
-            reason = "duplicate";
+        }
+        // Compact passes number the candidates (rows that pass the filters
+        // and the sampling); both passes see the same numbering.
+        std::uint64_t candidate = 0;
+        if (reason == nullptr && (compact_keys || compact_rows)) {
+            candidate = candidates++;
+            if (candidate > std::numeric_limits<std::uint32_t>::max()) {
+                throw std::runtime_error("more than 2^32 candidates; split the input with "
+                                         "--start-byte/--end-byte");
+            }
+        }
+        if (reason == nullptr) {
+            if (excluded_count != 0 && excluded.contains(position.key())) {
+                reason = "excluded_existing";
+            } else if (compact_keys) {
+                buckets->append(position.key(), static_cast<std::uint32_t>(candidate));
+                return true;
+            } else if (compact_rows) {
+                if (candidate / 8U >= drop_bitmap.size()) {
+                    throw std::runtime_error("--drop-bitmap is shorter than the candidates");
+                }
+                if ((drop_bitmap[candidate / 8U] >> (candidate % 8U)) & 1U) reason = "duplicate";
+            } else if (!seen.insert(position.key())) {
+                reason = "duplicate";
+            }
         }
         if (reason != nullptr) {
             ++stats.dropped[reason];
             return true;
         }
 
-        std::array<std::uint8_t, 64> board{};
-        for (chess::Square square = 0; square < 64U; ++square) {
-            board[square] = static_cast<std::uint8_t>(position.piece_at(square));
-        }
-        const std::uint8_t side = white ? 1 : 0;
         const double centipawns = static_cast<double>(entry.score) * 100.0 /
                                   options.internal_per_pawn;
         const auto target = static_cast<float>(std::tanh(centipawns / 800.0));
@@ -482,15 +855,37 @@ int main(int argc, char** argv) {
               position.pieces(chess::Color::Black, chess::PieceType::King)));
         // training/nnue/sample_positions.py _phase: opening, middlegame, endgame.
         const std::uint8_t phase = non_pawn <= 4 ? 2 : (entry.ply < 16U ? 0 : 1);
-        const auto key = position.key();
-        columns->board.append(board.data());
-        columns->side_to_move.append(&side);
-        columns->target.append(&target);
-        columns->result.append(&result);
-        columns->source.append(&source);
-        columns->phase.append(&phase);
-        columns->zobrist.append(&key);
-        columns->game.append(&game_id);
+        if (compact_rows) {
+            const auto game = stats.games - 1U;
+            if (game >= game_flags.size()) {
+                throw std::runtime_error("--game-flags is shorter than the games");
+            }
+            const auto row = compact_row(position, target, result, phase, source);
+            if (game_flags[game] != 0) {
+                compact_validation.write(reinterpret_cast<const char*>(row.data()),
+                                         static_cast<std::streamsize>(row.size()));
+                ++validation_rows;
+            } else if (shuffled_train) {
+                shuffled_train->append(row.data());
+            } else {
+                compact_train->append(row.data());
+            }
+        } else {
+            std::array<std::uint8_t, 64> board{};
+            for (chess::Square square = 0; square < 64U; ++square) {
+                board[square] = static_cast<std::uint8_t>(position.piece_at(square));
+            }
+            const std::uint8_t side = white ? 1 : 0;
+            const auto key = position.key();
+            columns->board.append(board.data());
+            columns->side_to_move.append(&side);
+            columns->target.append(&target);
+            columns->result.append(&result);
+            columns->source.append(&source);
+            columns->phase.append(&phase);
+            columns->zobrist.append(&key);
+            columns->game.append(&game_id);
+        }
         ++stats.written;
         ++stats.results[static_cast<std::size_t>(result + 1)];
         ++stats.phases[phase];
@@ -567,11 +962,37 @@ int main(int argc, char** argv) {
             have_previous = false;
             std::cerr << "binpack_convert: skipping rest of corrupt chunk at byte "
                       << offset << ": " << error.what() << '\n';
+        } catch (const std::exception& error) {
+            std::cerr << "binpack_convert: " << error.what() << '\n';
+            return 1;
         }
         offset = next;
         stats.end_offset = offset;
     }
-    if (columns) columns->finish();
+    std::uint64_t dedupe_duplicates = 0;
+    std::uint64_t largest_bucket = 0;
+    try {
+        if (columns) columns->finish();
+        if (compact_keys) {
+            drop_bitmap.assign((candidates + 7U) / 8U, 0);
+            std::tie(dedupe_duplicates, largest_bucket) = buckets->mark_duplicates(drop_bitmap);
+            stats.dropped["duplicate"] = dedupe_duplicates;
+            write_bytes(output_dir / "drop.bin", drop_bitmap);
+            NpyWriter games(output_dir / "games.npy", "<u8", ",", 8);
+            for (const auto start : game_starts) games.append(&start);
+            games.finish();
+        }
+        if (compact_rows) {
+            compact_validation.close();
+            if (!compact_validation) throw std::runtime_error("failed writing validation rows");
+            if (shuffled_train) shuffled_train->drain(*compact_train);
+            compact_train->append_raw_file(output_dir / "rows-validation.tmp", validation_rows);
+            compact_train->finish();
+        }
+    } catch (const std::exception& error) {
+        std::cerr << "binpack_convert: " << error.what() << '\n';
+        return 1;
+    }
     const double elapsed =
         std::chrono::duration<double>(Clock::now() - started).count();
 
@@ -606,6 +1027,19 @@ int main(int argc, char** argv) {
          << ", \"middlegame\": " << stats.phases[1] << ", \"endgame\": "
          << stats.phases[2] << "},\n";
     json << "  \"stopped_at_max_positions\": " << (stats.stopped_at_max ? "true" : "false") << ",\n";
+    if (compact_keys || compact_rows) {
+        json << "  \"compact_pass\": \"" << options.compact_pass << "\",\n";
+        json << "  \"candidates\": " << candidates << ",\n";
+    }
+    if (compact_keys) {
+        json << "  \"dedupe\": {\"buckets\": " << options.dedupe_buckets
+             << ", \"duplicates\": " << dedupe_duplicates
+             << ", \"largest_bucket_records\": " << largest_bucket << "},\n";
+    }
+    if (compact_rows) {
+        json << "  \"train_rows\": " << stats.written - validation_rows << ",\n";
+        json << "  \"validation_rows\": " << validation_rows << ",\n";
+    }
     json << "  \"elapsed_seconds\": " << elapsed << ",\n";
     json << "  \"decoded_per_second\": "
          << (elapsed > 0.0 ? static_cast<double>(stats.decoded) / elapsed : 0.0) << "\n";

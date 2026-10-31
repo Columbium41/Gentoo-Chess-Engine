@@ -551,6 +551,11 @@ def _packed_heldout_cases(labels_path: Path, source_hash: str, challenge_manifes
     among the packed training positions. Challenge rows that do overlap (the
     Lichess evaluation database contains some of the same real-game
     positions) are excluded before selection and counted in the proof.
+
+    A compact dataset (``training.nnue.compact``) stores no Zobrist keys, so
+    its proof (``packed-train-board-disjoint``) requires that no train row has
+    the board and side to move of a selected continuation or its parent,
+    which equal keys would imply.
     """
     import numpy as np
 
@@ -559,17 +564,39 @@ def _packed_heldout_cases(labels_path: Path, source_hash: str, challenge_manifes
     data = PackedDataset(dataset_path.parent)
     if data.manifest_path.resolve() != dataset_path.resolve():
         raise ValueError("packed candidate dataset manifest is not a packed.manifest.json")
-    train_keys = np.sort(np.asarray(data.arrays["zobrist"][data.train_index]))
+    replayed = list(_replayed_heldout_rows(labels_path))
+    if data.compact:
+        from .compact import train_board_matches
 
-    def in_train(key: int) -> bool:
-        index = int(np.searchsorted(train_keys, np.uint64(key)))
-        return index < len(train_keys) and int(train_keys[index]) == key
+        boards, sides = [], []
+        for row, board, _, _ in replayed:
+            for position in (board, chess.Board(row["parent_fen"])):
+                codes = np.zeros(64, dtype=np.uint8)
+                for square, piece in position.piece_map().items():
+                    codes[square] = piece.piece_type + (0 if piece.color else 6)
+                boards.append(codes)
+                sides.append(1 if position.turn else 0)
+        matches = train_board_matches(data, np.array(boards).reshape(-1, 64), sides)
+        membership = [((2 * index) in matches, (2 * index + 1) in matches)
+                      for index in range(len(replayed))]
+        train_records = data.train_count
+    else:
+        train_keys = np.sort(np.asarray(data.arrays["zobrist"][data.train_index]))
+
+        def in_train(key: int) -> bool:
+            index = int(np.searchsorted(train_keys, np.uint64(key)))
+            return index < len(train_keys) and int(train_keys[index]) == key
+
+        membership = [(in_train(key), in_train(parent_key))
+                      for _, _, key, parent_key in replayed]
+        train_records = int(len(train_keys))
 
     ranked: list[tuple[str, dict[str, Any]]] = []
     excluded = {"continuation_in_train": 0, "parent_in_train": 0}
-    for row, board, key, parent_key in _replayed_heldout_rows(labels_path):
-        if in_train(key) or in_train(parent_key):
-            excluded["continuation_in_train" if in_train(key) else "parent_in_train"] += 1
+    for (row, board, key, parent_key), (key_in_train, parent_in_train) in zip(replayed,
+                                                                              membership):
+        if key_in_train or parent_in_train:
+            excluded["continuation_in_train" if key_in_train else "parent_in_train"] += 1
             continue
         digest = hashlib.sha256(str(key).encode("ascii")).hexdigest()
         ranked.append((digest, {
@@ -589,21 +616,29 @@ def _packed_heldout_cases(labels_path: Path, source_hash: str, challenge_manifes
     for row in selected:
         row["id"] = "heldout-" + row["zobrist_sha256"][:16]
     files = data.manifest["files"]
+
+    def identity(name):
+        return {"path": str((data.directory / files[name]["path"]).resolve()),
+                "sha256": files[name]["sha256"]}
+
+    if data.compact:
+        inputs = {"proof_method": "packed-train-board-disjoint",
+                  "candidate_packed_rows": identity("rows")}
+    else:
+        inputs = {"proof_method": "packed-train-key-disjoint",
+                  "candidate_packed_zobrist": identity("zobrist"),
+                  "candidate_packed_train_index": identity("train_index")}
     return selected, {
         "proof_status": "verified",
-        "proof_method": "packed-train-key-disjoint",
+        "proof_method": inputs.pop("proof_method"),
         "labels": {"path": str(labels_path.resolve()), "sha256": source_hash},
         "challenge_manifest": {"path": str(challenge_manifest_path.resolve()),
                                "sha256": _sha256(challenge_manifest_path)},
         "label_manifest": {"path": str(label_manifest_path.resolve()),
                            "sha256": _sha256(label_manifest_path)},
         "candidate_dataset_manifest": {"path": str(dataset_path), "sha256": _sha256(dataset_path)},
-        "candidate_packed_zobrist": {"path": str((data.directory / files["zobrist"]["path"]).resolve()),
-                                     "sha256": files["zobrist"]["sha256"]},
-        "candidate_packed_train_index": {
-            "path": str((data.directory / files["train_index"]["path"]).resolve()),
-            "sha256": files["train_index"]["sha256"]},
-        "candidate_train_records": int(len(train_keys)),
+        **inputs,
+        "candidate_train_records": train_records,
         "eligible_rows": len(ranked),
         "excluded_train_overlap_rows": excluded,
         "validated_parent_count": len(selected),
@@ -1097,12 +1132,16 @@ def verify_parity_report(
     heldout = report.get("heldout")
     if not isinstance(heldout, dict) or heldout.get("proof_status") != "verified" or len(heldout.get("selected", [])) != 16:
         raise ValueError("parity report held-out lineage proof is incomplete")
-    heldout_inputs = (
-        ("labels", "challenge_manifest", "label_manifest", "candidate_dataset_manifest",
-         "candidate_packed_zobrist", "candidate_packed_train_index")
-        if heldout.get("proof_method") == "packed-train-key-disjoint" else
-        ("labels", "challenge_manifest", "label_manifest", "candidate_dataset_manifest",
-         "candidate_split_source", "candidate_train_nnd", "candidate_validation_nnd"))
+    heldout_inputs = {
+        "packed-train-key-disjoint":
+            ("labels", "challenge_manifest", "label_manifest", "candidate_dataset_manifest",
+             "candidate_packed_zobrist", "candidate_packed_train_index"),
+        "packed-train-board-disjoint":
+            ("labels", "challenge_manifest", "label_manifest", "candidate_dataset_manifest",
+             "candidate_packed_rows"),
+    }.get(heldout.get("proof_method"),
+          ("labels", "challenge_manifest", "label_manifest", "candidate_dataset_manifest",
+           "candidate_split_source", "candidate_train_nnd", "candidate_validation_nnd"))
     for name in heldout_inputs:
         identity = heldout.get(name)
         if (not isinstance(identity, dict) or not isinstance(identity.get("path"), str) or

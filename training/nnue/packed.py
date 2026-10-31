@@ -37,6 +37,8 @@ from pathlib import Path
 
 import numpy as np
 
+from .compact import COLUMN_NAMES as COMPACT_COLUMNS
+from .compact import COMPACT_VERSION, ROWS_FILE, decode_rows, load_compact
 from .dataset import DATASET_FEATURE_LAYOUT_ID
 from .manifest import _iter_records, _load_json, _provenance_contract, _sha256
 from .spec import BOARD_SQUARES, FEATURES_PER_KING, NON_KING_PIECE_TYPES
@@ -277,7 +279,14 @@ def publish_packed(staging: Path, output: Path, validation, *, contract, config,
 
 
 class PackedDataset:
-    """Verified, memory-mapped view of a packed dataset directory."""
+    """Verified, memory-mapped view of a packed dataset directory.
+
+    Reads both layouts: version 1 (one ``.npy`` file per column plus index
+    files) and version 2 compact rows (``training.nnue.compact``). ``rows``
+    returns the same columns for both (compact datasets have no ``zobrist``).
+    Use ``train_count``, ``train_permutation`` and ``train_sample`` rather
+    than ``train_index``, which a compact dataset only builds on request.
+    """
 
     def __init__(self, directory: Path, *, verify_hashes: bool = True):
         self.directory = Path(directory)
@@ -285,8 +294,9 @@ class PackedDataset:
         self.manifest = _load_json(self.manifest_path)
         self.manifest_sha256 = _sha256(self.manifest_path)
         manifest = self.manifest
+        version = manifest.get("manifest_version")
         if (manifest.get("kind") != PACKED_KIND
-                or manifest.get("manifest_version") != PACKED_VERSION
+                or version not in (PACKED_VERSION, COMPACT_VERSION)
                 or manifest.get("feature_layout_id") != DATASET_FEATURE_LAYOUT_ID):
             raise ValueError("unsupported packed dataset manifest")
         if manifest.get("config_sha256") != _canonical_sha256(manifest.get("config")):
@@ -295,6 +305,11 @@ class PackedDataset:
         if (self.score_contract.get("perspective") != "side_to_move"
                 or self.score_contract.get("target_units") != "normalized_evaluator_units"):
             raise ValueError("packed dataset score contract is unsupported")
+        self.compact = version == COMPACT_VERSION
+        self.pre_shuffled = False
+        if self.compact:
+            load_compact(self, manifest, verify_hashes)
+            return
         self.arrays = {}
         for name in (*COLUMNS, *INDEX_FILES):
             entry = manifest["files"][name]
@@ -316,17 +331,61 @@ class PackedDataset:
             membership = np.bincount(np.concatenate((train, validation)), minlength=total)
             if len(membership) != total or not (membership == 1).all():
                 raise ValueError("packed train/validation indices must partition the rows")
-        self.train_index = train
+        self._train_index = train
+        self.train_count = int(len(train))
         self.validation_index = validation
+
+    @property
+    def train_index(self):
+        """Train row numbers (built as ``arange`` for a compact dataset)."""
+        if self.compact:
+            return np.arange(self.train_count, dtype=np.int64)
+        return self._train_index
+
+    def train_permutation(self, rng):
+        """A seeded permutation of the train rows.
+
+        Version 1 returns ``rng.permutation(train_index)`` as before. A compact
+        dataset shuffles ``arange(train_count)`` (uint32 when it fits) with the
+        same generator calls, so the i-th entry is the compact row of the
+        version-1 permutation's i-th entry after ``convert_packed``.
+        """
+        if not self.compact:
+            return rng.permutation(self._train_index)
+        dtype = np.uint32 if self.train_count <= np.iinfo(np.uint32).max else np.int64
+        order = np.arange(self.train_count, dtype=dtype)
+        rng.shuffle(order)
+        return order
+
+    def train_sample(self, rng, size: int):
+        """``size`` distinct train rows chosen like ``rng.choice(train_index, ...)``."""
+        if not self.compact:
+            return rng.choice(self._train_index, size=size, replace=False)
+        return rng.choice(self.train_count, size=size, replace=False)
 
     def file_sha256(self, name: str) -> str:
         return self.manifest["files"][name]["sha256"]
 
-    def rows(self, index):
-        """Return the columns for ``index`` (sorted for memory-map locality)."""
+    def validation_sha256(self) -> str:
+        """Identity of the validation split: the index file, or for a compact
+        dataset the rows file hash plus the validation row range."""
+        if not self.compact:
+            return self.file_sha256("validation_index")
+        return _canonical_sha256({"rows_sha256": self.file_sha256(ROWS_FILE),
+                                  "validation_rows": [self.train_count,
+                                                      self.manifest["records"]["total"]]})
+
+    def rows(self, index, names=None):
+        """Return the columns for ``index`` (sorted for memory-map locality).
+
+        ``names`` limits the columns; by default every column is returned.
+        """
         index = np.sort(np.asarray(index, dtype=np.int64))
+        if self.compact:
+            raw = np.asarray(self.arrays[ROWS_FILE][index])
+            return decode_rows(raw, COMPACT_COLUMNS if names is None else names)
         return {name: np.asarray(array[index]) for name, array in self.arrays.items()
-                if name in COLUMNS}
+                if name in COLUMNS and (names is None or name in names)}
 
 
 def halfkp_bags(boards):

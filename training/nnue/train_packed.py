@@ -13,6 +13,13 @@ Checkpoints, the ``.latest`` resume state, and the ``.metrics.json`` sidecar
 have the same structure as ``training.nnue.train``, so export, parity, and
 the strength gate accept them unchanged.
 
+A pre-shuffled compact dataset (``training.nnue.compact``, manifest
+``train_order.shuffled``) is read in sequential chunks instead: each epoch
+permutes ``--chunk-rows`` chunks, reads ``--buffer-chunks`` of them at a time
+with one positional read each, shuffles the rows within that buffer, and
+cuts batches (``compact.chunked_epoch_plan``). The config then records
+``train_reading``. Other datasets keep the per-row random permutation.
+
 ``--architecture halfka_v3`` trains the weight format v3 network
 (``model_v3.NnueModelV3``: HalfKAv2_hm bags from ``features_v3.halfka_bags``,
 pairwise activation, weights clamped after every optimizer step); the config
@@ -37,6 +44,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import queue
 import sys
 import threading
@@ -53,6 +61,8 @@ from .features_v3 import HALFKA_FEATURE_COUNT, halfka_bags
 from .model import model_from_config, validate_training_architecture
 from .model_v3 import (FC1_OUTPUTS, V3_ARCHITECTURE, NnueModelV3, fold_factorizer,
                        validate_v3_accumulator)
+from .compact import COLUMN_SPECS as COMPACT_COLUMNS
+from .compact import ROW_BYTES, ROWS_FILE, chunked_epoch_plan, decode_rows
 from .packed import (NO_RESULT, PHASES, PackedDataset, halfkp_bags, output_buckets,
                      white_material)
 from .spec import (ACCUMULATOR_SIZE, FEATURE_COUNT, HIDDEN_SIZE, MAX_OUTPUT_BUCKETS,
@@ -67,6 +77,10 @@ from .validate import EVALUATION_GROUP_DEFINITIONS, METRIC_VERSION, metrics_repo
 DEFAULT_BATCH_SIZE = 4096
 DEFAULT_TRAIN_SAMPLE_ROWS = 200_000
 DEFAULT_LOADER_THREADS = 16
+# Sequential reading of pre-shuffled compact datasets: 65536-row chunks
+# (1.75 MiB) in shuffle buffers of 16 chunks (about 1M rows, 28 MiB).
+DEFAULT_CHUNK_ROWS = 1 << 16
+DEFAULT_BUFFER_CHUNKS = 16
 DEVICES = ("cpu", "mps", "auto")
 ARCHITECTURES = ("halfkp", V3_ARCHITECTURE)
 LOG_EVERY_BATCHES = 500
@@ -105,9 +119,12 @@ class RowReader:
         self.data = data
         self.threads = threads
         self.pool = ThreadPoolExecutor(threads) if threads > 1 else None
+        self._fd = None
 
     def rows(self, index, names):
         index = np.sort(np.asarray(index, dtype=np.int64))
+        if self.data.compact:
+            return self._compact_rows(index, names)
         arrays = [self.data.arrays[name] for name in names]
         if self.pool is None or len(index) < 2 * self.threads:
             return {name: np.asarray(array[index]) for name, array in zip(names, arrays)}
@@ -123,9 +140,122 @@ class RowReader:
                                     for start, end in zip(bounds[:-1], bounds[1:]))))
         return out
 
+    def _compact_rows(self, index, names):
+        # Each thread gathers its share of the 28-byte rows and decodes them
+        # into the same columns a version-1 dataset returns.
+        array = self.data.arrays[ROWS_FILE]
+        if self.pool is None or len(index) < 2 * self.threads:
+            return decode_rows(np.asarray(array[index]), names)
+        out = {name: np.empty((len(index), *COMPACT_COLUMNS[name][1]),
+                              dtype=COMPACT_COLUMNS[name][0]) for name in names}
+
+        def gather(part):
+            for name, values in decode_rows(np.asarray(array[index[part]]), names).items():
+                out[name][part] = values
+
+        bounds = np.linspace(0, len(index), self.threads + 1).astype(np.int64)
+        list(self.pool.map(gather, (slice(start, end)
+                                    for start, end in zip(bounds[:-1], bounds[1:]))))
+        return out
+
+    def batch(self, index, names, buckets: int, halfka: bool):
+        """``(columns, bag inputs)`` for one batch.
+
+        Version 1 gathers the columns, then builds the bags (``_bag_inputs``)
+        exactly as before. For a compact dataset every loader thread decodes
+        its contiguous share of the sorted rows and builds that share's bags;
+        concatenating the shares (with shifted offsets) gives the same
+        tensors as building the bags for the whole batch at once.
+        """
+        index = np.sort(np.asarray(index, dtype=np.int64))
+        if not self.data.compact or self.pool is None or len(index) < 2 * self.threads:
+            columns = self.rows(index, names)
+            return columns, _bag_inputs(columns, buckets, halfka)
+        array = self.data.arrays[ROWS_FILE]
+        return self._decode_batch(lambda part: np.asarray(array[index[part]]), len(index),
+                                  names, buckets, halfka)
+
+    def raw_batch(self, raw, names, buckets: int, halfka: bool):
+        """``(columns, bag inputs)`` for compact rows already in memory."""
+        if self.pool is None or len(raw) < 2 * self.threads:
+            columns = decode_rows(raw, names)
+            return columns, _bag_inputs(columns, buckets, halfka)
+        return self._decode_batch(lambda part: raw[part], len(raw), names, buckets, halfka)
+
+    def read_ranges(self, ranges) -> np.ndarray:
+        """Compact rows of the ``(start, end)`` row ranges, read sequentially.
+
+        Each range is one positional ``pread`` of the rows file (one loader
+        thread per range), not a page fault per row.
+        """
+        array = self.data.arrays[ROWS_FILE]
+        if self._fd is None:
+            self._fd = os.open(array.filename, os.O_RDONLY)
+        sizes = [end - start for start, end in ranges]
+        out = np.empty((sum(sizes), ROW_BYTES), dtype=np.uint8)
+        offsets = np.concatenate(([0], np.cumsum(sizes)))
+
+        def read(item):
+            (start, end), row = item
+            view = memoryview(out[row:row + end - start].reshape(-1))
+            position = array.offset + start * ROW_BYTES
+            while len(view):
+                count = os.preadv(self._fd, [view], position)
+                if count <= 0:
+                    raise OSError("short read of the compact rows file")
+                view, position = view[count:], position + count
+
+        items = list(zip(ranges, offsets[:-1].tolist()))
+        if self.pool is None:
+            for item in items:
+                read(item)
+        else:
+            list(self.pool.map(read, items))
+        return out
+
+    def chunked_batches(self, plan, batch_size: int):
+        """Raw train batches of a ``chunked_epoch_plan`` (pre-shuffled compact data).
+
+        Reads each buffer's chunks, permutes the buffer's rows by its seed,
+        keeps ``take`` rows, and cuts batches; a partial batch carries over
+        into the next buffer, and the epoch's last batch may be short.
+        """
+        pending = np.empty((0, ROW_BYTES), dtype=np.uint8)
+        for ranges, seed, take in plan:
+            raw = self.read_ranges(ranges)
+            raw = raw[np.random.default_rng(seed).permutation(len(raw))[:take]]
+            pending = np.concatenate((pending, raw)) if len(pending) else raw
+            start = 0
+            while len(pending) - start >= batch_size:
+                yield pending[start:start + batch_size]
+                start += batch_size
+            pending = pending[start:]
+        if len(pending):
+            yield pending
+
+    def _decode_batch(self, gather, count: int, names, buckets: int, halfka: bool):
+        def work(part):
+            columns = decode_rows(gather(part), names)
+            return columns, _bag_arrays(columns, buckets, halfka)
+
+        bounds = np.linspace(0, count, self.threads + 1).astype(np.int64)
+        parts = list(self.pool.map(work, (slice(start, end)
+                                          for start, end in zip(bounds[:-1], bounds[1:]))))
+        columns = {name: np.concatenate([part[0][name] for part in parts]) for name in names}
+        bags = [part[1] for part in parts]
+        shifts = np.cumsum([0, *(len(white) for white, *_ in bags[:-1])])
+        white = np.concatenate([bag[0] for bag in bags])
+        black = np.concatenate([bag[1] for bag in bags])
+        offsets = np.concatenate([bag[2] + shift for bag, shift in zip(bags, shifts)])
+        routed = None if bags[0][4] is None else np.concatenate([bag[4] for bag in bags])
+        return columns, _bag_tensors(white, black, offsets, columns["side_to_move"], routed)
+
     def close(self):
         if self.pool is not None:
             self.pool.shutdown()
+        if self._fd is not None:
+            os.close(self._fd)
+            self._fd = None
 
 
 def _prefetch(items, depth: int = PREFETCH_BATCHES):
@@ -169,17 +299,26 @@ def _prefetch(items, depth: int = PREFETCH_BATCHES):
         worker.join()
 
 
+def _bag_arrays(columns, buckets: int, halfka: bool = False):
+    """NumPy ``(white, black, offsets, side_to_move, buckets or None)`` bag inputs."""
+    white, black, offsets = (halfka_bags if halfka else halfkp_bags)(columns["board"])
+    # Each row is routed through the stack of its material bucket.
+    routed = output_buckets(columns["board"], buckets) if buckets > 1 else None
+    return white, black, offsets, columns["side_to_move"], routed
+
+
+def _bag_tensors(white, black, offsets, side_to_move, routed):
+    return (torch.from_numpy(white), torch.from_numpy(black), torch.from_numpy(offsets),
+            torch.from_numpy(side_to_move.astype(bool)),
+            None if routed is None else torch.from_numpy(routed))
+
+
 def _bag_inputs(columns, buckets: int, halfka: bool = False):
     """CPU tensors for ``NnueModel.forward_bags`` from packed board columns.
 
     With ``halfka`` the bags are HalfKAv2_hm (``NnueModelV3``).
     """
-    white, black, offsets = (halfka_bags if halfka else halfkp_bags)(columns["board"])
-    # Each row is routed through the stack of its material bucket.
-    routed = (torch.from_numpy(output_buckets(columns["board"], buckets))
-              if buckets > 1 else None)
-    return (torch.from_numpy(white), torch.from_numpy(black), torch.from_numpy(offsets),
-            torch.from_numpy(columns["side_to_move"].astype(bool)), routed)
+    return _bag_tensors(*_bag_arrays(columns, buckets, halfka))
 
 
 def _forward(model, inputs):
@@ -224,9 +363,8 @@ def evaluate_packed(model, data: PackedDataset, index, batch_size: int,
 
     def batches():
         for start in range(0, len(index), batch_size):
-            columns = reader.rows(index[start:start + batch_size], EVALUATION_COLUMNS)
-            yield columns, _bag_inputs(columns, model.output_buckets,
-                                       isinstance(model, NnueModelV3))
+            yield reader.batch(index[start:start + batch_size], EVALUATION_COLUMNS,
+                               model.output_buckets, isinstance(model, NnueModelV3))
 
     def rows():
         with torch.no_grad():
@@ -287,6 +425,8 @@ def train_packed(dataset: Path, checkpoint: Path, *, epochs: int,
                  lr_decay: float = 1.0, output_buckets: int = 1, resume: bool = False,
                  new_experiment: bool = False, allow_fixture: bool = False,
                  device: str = "cpu", loader_threads: int = DEFAULT_LOADER_THREADS,
+                 chunk_rows: int = DEFAULT_CHUNK_ROWS,
+                 buffer_chunks: int = DEFAULT_BUFFER_CHUNKS,
                  architecture: str = "halfkp", init_checkpoint: Path | None = None,
                  quantization_aware: bool = False,
                  invocation: list[str] | None = None, log=None):
@@ -298,7 +438,8 @@ def train_packed(dataset: Path, checkpoint: Path, *, epochs: int,
     """
     for name, value in (("epochs", epochs), ("batch_size", batch_size),
                         ("train_sample_rows", train_sample_rows),
-                        ("loader_threads", loader_threads)):
+                        ("loader_threads", loader_threads), ("chunk_rows", chunk_rows),
+                        ("buffer_chunks", buffer_chunks)):
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise ValueError(f"{name} must be a positive integer")
     if epoch_rows is not None and (isinstance(epoch_rows, bool) or not isinstance(epoch_rows, int)
@@ -358,7 +499,7 @@ def train_packed(dataset: Path, checkpoint: Path, *, epochs: int,
     target_scale = float(data.score_contract["target_scale"])
     split_proof = {"proof_method": "packed-manifest", "manifest_sha256": manifest_hash,
                    "score_contract": data.score_contract, "target_scale": target_scale,
-                   "train_records": int(len(data.train_index)),
+                   "train_records": data.train_count,
                    "validation_records": int(len(data.validation_index))}
 
     config = {"seed": seed, "batch_size": batch_size, "learning_rate": learning_rate,
@@ -367,9 +508,14 @@ def train_packed(dataset: Path, checkpoint: Path, *, epochs: int,
               "hidden_size": hidden_size, "decisive_threshold": decisive_threshold,
               "decisive_weight": decisive_weight, "dataset_target_scale": target_scale,
               "selection_metric": selection_metric, "ordering": "seeded_permutation",
-              "patience": patience, "dataset_format": "packed-v1",
+              "patience": patience,
+              "dataset_format": "packed-compact-v1" if data.compact else "packed-v1",
               "result_weight": result_weight, "epoch_rows": epoch_rows,
               "train_sample_rows": train_sample_rows}
+    if data.pre_shuffled:
+        # Pre-shuffled compact data is read in shuffled sequential chunks.
+        config["train_reading"] = {"method": "chunked_sequential", "chunk_rows": chunk_rows,
+                                   "buffer_chunks": buffer_chunks}
     if halfka:
         # Absent for HalfKP, so v1/v2 configs are unchanged.
         config["architecture"] = V3_ARCHITECTURE
@@ -402,13 +548,13 @@ def train_packed(dataset: Path, checkpoint: Path, *, epochs: int,
     if quantization_aware:
         config["quantization_aware"] = True
     config_hash = _canonical_sha256(config)
-    validation_hash = data.file_sha256("validation_index")
+    validation_hash = data.validation_sha256()
     evaluation_config = {"batch_size": batch_size, "metric_version": METRIC_VERSION,
                          "group_definitions": EVALUATION_GROUP_DEFINITIONS}
     evaluation_hash = _canonical_sha256(evaluation_config)
     # A fixed train sample, drawn independently of the epoch order, measures fit.
-    sample = np.sort(np.random.default_rng([seed, 1]).choice(
-        data.train_index, size=min(train_sample_rows, len(data.train_index)), replace=False))
+    sample = np.sort(data.train_sample(np.random.default_rng([seed, 1]),
+                                       min(train_sample_rows, data.train_count)))
 
     previous_rng = torch.get_rng_state()
     previous_deterministic = torch.are_deterministic_algorithms_enabled()
@@ -534,17 +680,35 @@ def train_packed(dataset: Path, checkpoint: Path, *, epochs: int,
             epoch_lr = learning_rate * lr_decay ** (epoch - 1)
             for group in optimizer.param_groups:
                 group["lr"] = epoch_lr
-            order = order_rng.permutation(data.train_index)
-            if epoch_rows is not None:
-                order = order[:epoch_rows]
+            if data.pre_shuffled:
+                # Every random draw happens here, before the prefetch thread
+                # starts, so the generator state saved below is exact.
+                plan = chunked_epoch_plan(data.train_count, order_rng, chunk_rows,
+                                          buffer_chunks, epoch_rows)
+                epoch_total = sum(take for _, _, take in plan)
+            else:
+                order = data.train_permutation(order_rng)
+                if epoch_rows is not None:
+                    order = order[:epoch_rows]
+                epoch_total = len(order)
             loss_sum, batches, started = 0.0, 0, time.monotonic()
 
-            def train_batches(order=order):
+            def train_batches():
                 # Runs in the prefetch thread: row gather and feature building
                 # overlap the previous batch's forward and backward passes.
+                if data.pre_shuffled:
+                    start = 0
+                    for raw in reader.chunked_batches(plan, batch_size):
+                        columns, inputs = reader.raw_batch(raw, TRAIN_COLUMNS, output_buckets,
+                                                           halfka)
+                        yield start, inputs, torch.from_numpy(blended_targets(
+                            columns["target"], columns["result"], result_weight))
+                        start += len(raw)
+                    return
                 for start in range(0, len(order), batch_size):
-                    columns = reader.rows(order[start:start + batch_size], TRAIN_COLUMNS)
-                    yield start, _bag_inputs(columns, output_buckets, halfka), torch.from_numpy(
+                    columns, inputs = reader.batch(order[start:start + batch_size],
+                                                   TRAIN_COLUMNS, output_buckets, halfka)
+                    yield start, inputs, torch.from_numpy(
                         blended_targets(columns["target"], columns["result"], result_weight))
 
             for start, inputs, targets in _prefetch(train_batches()):
@@ -561,8 +725,8 @@ def train_packed(dataset: Path, checkpoint: Path, *, epochs: int,
                 loss_sum += loss.item()
                 batches += 1
                 if batches % LOG_EVERY_BATCHES == 0:
-                    rows = min(start + batch_size, len(order))
-                    log(f"epoch {epoch}: {rows}/{len(order)} rows, "
+                    rows = min(start + batch_size, epoch_total)
+                    log(f"epoch {epoch}: {rows}/{epoch_total} rows, "
                         f"mean loss {loss_sum / batches:.5f}, "
                         f"{rows / (time.monotonic() - started):.0f} rows/s")
             validation_metrics = evaluate_packed(model, data, data.validation_index, batch_size,
@@ -573,7 +737,7 @@ def train_packed(dataset: Path, checkpoint: Path, *, epochs: int,
                 raise ValueError("validation selection metric must be finite")
             history.append({
                 "epoch": epoch, "validation": validation_metrics, "train_sample": sample_metrics,
-                "training_objective": {"rows": int(len(order)), "batches": batches,
+                "training_objective": {"rows": int(epoch_total), "batches": batches,
                                        "learning_rate": epoch_lr,
                                        "mean_batch_loss": loss_sum / batches,
                                        "seconds": time.monotonic() - started}})
@@ -674,6 +838,10 @@ def main(argv=None) -> int:
     parser.add_argument("--loader-threads", type=int, default=DEFAULT_LOADER_THREADS,
                         help="threads that gather each batch's rows from the memory-mapped "
                              "columns (results do not depend on it)")
+    parser.add_argument("--chunk-rows", type=int, default=DEFAULT_CHUNK_ROWS,
+                        help="pre-shuffled compact data: rows per sequential read chunk")
+    parser.add_argument("--buffer-chunks", type=int, default=DEFAULT_BUFFER_CHUNKS,
+                        help="pre-shuffled compact data: chunks shuffled together per buffer")
     parser.add_argument("--init-checkpoint", type=Path,
                         help="start from this checkpoint's weights (same architecture, "
                              "widths and output buckets; fresh optimizer)")
@@ -703,7 +871,8 @@ def main(argv=None) -> int:
             weight_decay=args.weight_decay, lr_decay=args.lr_decay,
             output_buckets=args.output_buckets, resume=args.resume,
             new_experiment=args.new_experiment, device=args.device,
-            loader_threads=args.loader_threads, architecture=args.architecture,
+            loader_threads=args.loader_threads, chunk_rows=args.chunk_rows,
+            buffer_chunks=args.buffer_chunks, architecture=args.architecture,
             init_checkpoint=args.init_checkpoint, quantization_aware=args.quantization_aware,
             invocation=list(sys.argv if argv is None else [sys.argv[0], *argv]),
             log=lambda line: print(line, file=sys.stderr, flush=True))

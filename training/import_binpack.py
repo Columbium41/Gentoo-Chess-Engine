@@ -35,6 +35,19 @@ ply keeps increasing and whose result (from White) stays the same; its id is
 the file offset of its first stem. A game goes to validation when
 ``blake2b(seed, "<label>:<offset>")`` falls below the fraction, as in
 ``training.nnue.packed``.
+
+``--compact`` writes a compact dataset (``training.nnue.compact``: one
+28-byte row per position, train rows first, no Zobrist column) with the same
+rows, split and dedupe. It runs the helper twice: the first pass writes
+(key, candidate) records into ``--dedupe-buckets`` files by key, sorts each
+bucket and marks later duplicates in a bitmap, so memory stays bounded for a
+billion rows; this module then splits the games, and the second pass writes
+the surviving rows. The result equals the single-pass first-occurrence
+dedupe. By default the second pass also pre-shuffles the train rows
+(``--shuffle-seed``, ``compact.SHUFFLE_RULE``) through ``--shuffle-buckets``
+temp files, so that training can read them in sequential chunks;
+``--no-shuffle`` keeps file order. ``--exclude-packed`` needs version-1 datasets (it reads their
+``zobrist.npy``).
 """
 
 from __future__ import annotations
@@ -54,7 +67,9 @@ if __package__ in (None, ""):
 
 import numpy as np  # noqa: E402
 
-from training.nnue.packed import _split_key, publish_packed  # noqa: E402
+from training.nnue.compact import (COMPACT_VERSION, DEFAULT_SHUFFLE_BUCKETS,  # noqa: E402
+                                   decode_rows, publish_compact, train_order_record)
+from training.nnue.packed import MANIFEST_NAME, _split_key, publish_packed  # noqa: E402
 from training.nnue.dataset import DATASET_FEATURE_LAYOUT_ID  # noqa: E402
 from training.position_shards import sha256_file  # noqa: E402
 from training.teacher import score_contract  # noqa: E402
@@ -73,6 +88,7 @@ ATTRIBUTION = ("Training data: Stockfish developers, official-stockfish/master-b
 LICENSE = {"name": "Open Database License (ODbL) v1.0",
            "url": "https://opendatacommons.org/licenses/odbl/1-0/"}
 QUIET_POLICY = "binpack_drop_in_check_capture_move_early_ply_score_cap_v1"
+DEFAULT_DEDUPE_BUCKETS = 128
 _REPO = Path(__file__).resolve().parents[1]
 _CONVERTER_SOURCES = ("tools/binpack/binpack.hpp", "tools/binpack/binpack.cpp",
                       "tools/binpack/binpack_convert.cpp")
@@ -102,12 +118,34 @@ def _game_split(games: np.ndarray, label: str, seed: int, fraction: float) -> np
     return np.repeat(flags, lengths)
 
 
+def _game_flags(offsets: np.ndarray, label: str, seed: int, fraction: float) -> np.ndarray:
+    """Per-game validation flag (uint8) from first-stem offsets, as in ``_game_split``."""
+    threshold = int(fraction * (1 << 64))
+    return np.fromiter((_split_key(seed, f"{label}:{int(offset)}") < threshold
+                        for offset in offsets), dtype=np.uint8, count=len(offsets))
+
+
 def _label_stats(directory: Path, internal_per_pawn: float) -> dict[str, object]:
     # A strided sample of at most ~10M rows keeps this cheap on large imports.
     rows = len(np.load(directory / "target.npy", mmap_mode="r"))
     step = max(1, rows // 10_000_000)
     target = np.load(directory / "target.npy", mmap_mode="r")[::step]
     result = np.load(directory / "result.npy", mmap_mode="r")[::step]
+    return _label_summary(target, result, internal_per_pawn)
+
+
+def _compact_label_stats(path: Path, internal_per_pawn: float) -> dict[str, object]:
+    # 100 evenly spaced blocks of contiguous rows (at most ~10M rows): a
+    # strided sample would touch every page of a file far larger than memory.
+    rows = np.load(path, mmap_mode="r")
+    block = max(1, min(len(rows), 10_000_000) // 100)
+    starts = np.unique(np.linspace(0, max(0, len(rows) - block), 100).astype(np.int64))
+    sample = np.concatenate([np.asarray(rows[start:start + block]) for start in starts])
+    columns = decode_rows(sample, ("target", "result"))
+    return _label_summary(columns["target"], columns["result"], internal_per_pawn)
+
+
+def _label_summary(target, result, internal_per_pawn: float) -> dict[str, object]:
     internal = np.arctanh(np.clip(np.asarray(target, dtype=np.float64), -0.9999999, 0.9999999)) \
         * 800.0 * internal_per_pawn / 100.0
     percentiles = (1, 5, 25, 50, 75, 95, 99)
@@ -131,6 +169,9 @@ def import_binpack(source: Path, output: Path, *, converter: Path | None = None,
                    start_byte: int = 0, end_byte: int | None = None,
                    validation_fraction: float = 0.02, split_seed: int = 0,
                    exclude_packed=(), allow_corrupt_chunks: bool = False,
+                   compact: bool = False, dedupe_buckets: int = DEFAULT_DEDUPE_BUCKETS,
+                   shuffle_seed: int | None = 0,
+                   shuffle_buckets: int = DEFAULT_SHUFFLE_BUCKETS,
                    log=None) -> dict[str, object]:
     """Convert ``source`` and publish a packed dataset at ``output``."""
     source, output = Path(source), Path(output)
@@ -151,31 +192,43 @@ def import_binpack(source: Path, output: Path, *, converter: Path | None = None,
         raise ValueError("max_positions must be positive")
     if not internal_per_pawn > 0:
         raise ValueError("internal_per_pawn must be positive")
+    if not 1 <= dedupe_buckets <= 4096:
+        raise ValueError("dedupe_buckets must be in [1, 4096]")
+    if not (1 <= shuffle_buckets <= 4096 and shuffle_buckets & (shuffle_buckets - 1) == 0):
+        raise ValueError("shuffle_buckets must be a power of two in [1, 4096]")
+    if shuffle_seed is not None and shuffle_seed < 0:
+        raise ValueError("shuffle_seed must be non-negative")
     exclude_keys = [Path(directory) / "zobrist.npy" for directory in exclude_packed]
     for path in exclude_keys:
         if not path.is_file():
+            manifest_path = path.parent / MANIFEST_NAME
+            if (manifest_path.is_file() and json.loads(manifest_path.read_text(
+                    encoding="utf-8")).get("manifest_version") == COMPACT_VERSION):
+                raise ValueError(f"{path.parent} is a compact dataset, which stores no Zobrist "
+                                 "keys; --exclude-packed needs a version-1 packed dataset")
             raise ValueError(f"{path} not found")
 
     staging = output.with_name(f".{output.name}.staging")
     if staging.exists():
         shutil.rmtree(staging)
     staging.mkdir(parents=True)
-    try:
-        command = [str(converter), "--input", str(source), "--output-dir", str(staging),
+    label = source.name.split(".")[0]
+
+    def run(extra_arguments):
+        command = [str(converter), "--input", str(source),
                    "--sample-rate", repr(sample_rate), "--seed", str(seed),
                    "--min-ply", str(min_ply), "--max-abs-score", str(max_abs_score),
                    "--internal-per-pawn", repr(internal_per_pawn),
                    "--source", str(BINPACK_SOURCE), "--start-byte", str(start_byte)]
         if end_byte is not None:
             command += ["--end-byte", str(end_byte)]
-        if max_positions is not None:
-            command += ["--max-positions", str(max_positions)]
         if keep_in_check:
             command.append("--keep-in-check")
         if keep_capture_moves:
             command.append("--keep-capture-moves")
         for path in exclude_keys:
             command += ["--exclude-keys", str(path)]
+        command += extra_arguments
         log("running " + " ".join(command))
         started = time.monotonic()
         completed = subprocess.run(command, stdout=subprocess.PIPE, text=True, check=False)
@@ -187,15 +240,42 @@ def import_binpack(source: Path, output: Path, *, converter: Path | None = None,
         if summary["chunks_corrupt"] and not allow_corrupt_chunks:
             raise ValueError(f"{summary['chunks_corrupt']} corrupt chunks "
                              "(rerun with --allow-corrupt-chunks to keep the rest)")
+        return summary
+
+    limit = [] if max_positions is None else ["--max-positions", str(max_positions)]
+    try:
+        dedupe_summary = None
+        if compact:
+            # Pass 1 marks duplicates and lists the games; the split flags
+            # are computed here; pass 2 writes the rows.
+            work = staging / "work"
+            dedupe_summary = run(["--output-dir", str(work), "--compact-pass", "keys",
+                                  "--dedupe-buckets", str(dedupe_buckets)])
+            log(f"dedupe pass: {dedupe_summary['candidates']} candidates, "
+                f"{dedupe_summary['dedupe']['duplicates']} duplicates")
+            _game_flags(np.load(work / "games.npy"), label, split_seed,
+                        validation_fraction).tofile(work / "game_flags.bin")
+            shuffle = ([] if shuffle_seed is None else
+                       ["--shuffle-seed", str(shuffle_seed),
+                        "--shuffle-buckets", str(shuffle_buckets)])
+            summary = run(["--output-dir", str(staging), "--compact-pass", "rows",
+                           "--drop-bitmap", str(work / "drop.bin"),
+                           "--game-flags", str(work / "game_flags.bin"), *shuffle, *limit])
+            shutil.rmtree(work)
+        else:
+            summary = run(["--output-dir", str(staging), *limit])
         if summary["written"] < 1:
             raise ValueError("no positions passed the filters")
 
-        label = source.name.split(".")[0]
-        games = np.load(staging / "game.npy")
-        validation = _game_split(games, label, split_seed, validation_fraction)
-        del games
-        (staging / "game.npy").unlink()
-        stats = _label_stats(staging, internal_per_pawn)
+        if compact:
+            validation = None
+            stats = _compact_label_stats(staging / "rows.npy", internal_per_pawn)
+        else:
+            games = np.load(staging / "game.npy")
+            validation = _game_split(games, label, split_seed, validation_fraction)
+            del games
+            (staging / "game.npy").unlink()
+            stats = _label_stats(staging, internal_per_pawn)
         log("hashing the input file")
         input_identity = {"path": str(source.resolve()), "size": source.stat().st_size,
                           "sha256": sha256_file(source)}
@@ -249,6 +329,13 @@ def import_binpack(source: Path, output: Path, *, converter: Path | None = None,
             "converter_summary": summary,
             "label_stats": stats,
         }
+        if compact:
+            provenance["dedupe_pass_summary"] = dedupe_summary
+            return publish_compact(staging, output, train_rows=int(summary["train_rows"]),
+                                   contract=binpack_contract(internal_per_pawn), config=config,
+                                   shards=[shard], input_rows=shard["record_count"],
+                                   train_order=train_order_record(shuffle_seed, shuffle_buckets),
+                                   extra={"binpack_provenance": provenance})
         manifest = publish_packed(staging, output, validation,
                                   contract=binpack_contract(internal_per_pawn), config=config,
                                   shards=[shard], input_rows=shard["record_count"],
@@ -290,6 +377,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--exclude-packed", type=Path, nargs="+", default=[],
                         help="packed datasets whose positions are dropped (cross-source dedupe)")
     parser.add_argument("--allow-corrupt-chunks", action="store_true")
+    parser.add_argument("--compact", action="store_true",
+                        help="write a compact dataset (28 bytes per row, external dedupe)")
+    parser.add_argument("--dedupe-buckets", type=int, default=DEFAULT_DEDUPE_BUCKETS,
+                        help="bucket files for the --compact external dedupe")
+    parser.add_argument("--shuffle-seed", type=int, default=0,
+                        help="seed of the --compact train-row pre-shuffle (default 0)")
+    parser.add_argument("--shuffle-buckets", type=int, default=DEFAULT_SHUFFLE_BUCKETS,
+                        help="temp bucket files for the pre-shuffle (power of two)")
+    parser.add_argument("--no-shuffle", action="store_true",
+                        help="--compact: keep the train rows in file order")
     return parser
 
 
@@ -305,6 +402,9 @@ def main(argv: list[str] | None = None) -> int:
             end_byte=args.end_byte, validation_fraction=args.validation_fraction,
             split_seed=args.split_seed, exclude_packed=args.exclude_packed,
             allow_corrupt_chunks=args.allow_corrupt_chunks,
+            compact=args.compact, dedupe_buckets=args.dedupe_buckets,
+            shuffle_seed=None if args.no_shuffle else args.shuffle_seed,
+            shuffle_buckets=args.shuffle_buckets,
             log=lambda line: print(line, file=sys.stderr, flush=True))
     except (OSError, RuntimeError, ValueError) as error:
         print(f"binpack import failed: {error}", file=sys.stderr)
