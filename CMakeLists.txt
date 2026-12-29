@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(chess_engine VERSION 0.1.0 LANGUAGES CXX)
+project(chess_engine VERSION 1.0.0 LANGUAGES CXX)
 
 find_package(Threads REQUIRED)
 
@@ -30,8 +30,9 @@ set(CHESS_ENGINE_BUILD_TYPE "${CMAKE_BUILD_TYPE}")
 if(CHESS_ENGINE_BUILD_TYPE STREQUAL "")
     set(CHESS_ENGINE_BUILD_TYPE "unknown")
 endif()
-# The network chess_engine loads at startup. It stays outside Git; when the
-# file is missing the engine reports a diagnostic and plays classical.
+# The network chess_engine loads at startup. It stays outside Git. A file with
+# the same name next to the executable takes precedence (release packages);
+# when neither exists the engine reports a diagnostic and plays classical.
 # An empty value makes classical the default.
 set(CHESS_DEFAULT_NNUE_FILE
     "${CMAKE_CURRENT_SOURCE_DIR}/networks/packed-binpack-20261027/H-512-v3-qat.nnue"
@@ -481,6 +482,16 @@ if(BUILD_TESTING)
     add_test(NAME uci_stop COMMAND /bin/sh
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/uci_stop_test.sh"
         "$<TARGET_FILE:chess_engine>")
+    # A default network next to the executable wins over the configured path.
+    if(NOT CHESS_DEFAULT_NNUE_FILE STREQUAL "")
+        get_filename_component(chess_default_nnue_name
+            "${CHESS_DEFAULT_NNUE_FILE}" NAME)
+        add_test(NAME uci_bundled_nnue COMMAND /bin/sh
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/uci_bundled_nnue_test.sh"
+            "$<TARGET_FILE:chess_engine>" "$<TARGET_FILE:nnue_v3_write_random>"
+            "${chess_default_nnue_name}")
+        set_tests_properties(uci_bundled_nnue PROPERTIES TIMEOUT 30)
+    endif()
     # When the configured default network is present, it is active at startup.
     if(NOT CHESS_DEFAULT_NNUE_FILE STREQUAL "" AND EXISTS "${CHESS_DEFAULT_NNUE_FILE}")
         add_test(NAME uci_default_nnue COMMAND /bin/sh -c
