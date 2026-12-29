@@ -808,7 +808,7 @@ searches about 3× fewer nodes per second, so equal-time matches stay below
 
 **Faster NNUE inference: parity v3 and gate v3 (October 9).** After the
 NNUE inference speed work, NNUE evaluation is about 10x faster and NNUE
-search about 5.7x faster (see the root `README.md`, "NNUE inference
+search about 5.7x faster (see `docs/development-log.md`, "NNUE inference
 speed"). `build-release/` was rebuilt from those sources and has engine
 sha256 `5b7eef98…`. The weight format and the network are unchanged.
 
@@ -857,7 +857,7 @@ moves, time forfeits, or evaluator fallbacks.
 
 The user then made the network the default. `chess_engine` now loads
 `CHESS_DEFAULT_NNUE_FILE` (a CMake cache variable, by default this
-directory's `selected.nnue`) at startup; see the root README, "NNUE default
+directory's `selected.nnue`) at startup; see `docs/development-log.md`, "NNUE default
 (October 10)". Harnesses no longer rely on an unset `NNUEFile` meaning
 classical: `training.uci_activation.classical_option` sends an empty
 `NNUEFile` to any engine that declares the option, and `training.match`,
