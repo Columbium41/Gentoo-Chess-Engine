@@ -46,11 +46,11 @@ On x86-64, add `-DCMAKE_CXX_FLAGS=-mavx2` to the first command if your CPU
 supports AVX2. On ARM64, NEON is used automatically.
 
 > [!IMPORTANT]
-> **Network files are not stored in Git.** By default the engine looks for
-> `networks/packed-binpack-20261027/H-512-v3-qat.nnue`. In a fresh clone that
-> file is missing, so the engine prints a notice and plays with the much weaker
-> classical evaluator. To use a network stored elsewhere, set the `NNUEFile`
-> option, or configure with `-DCHESS_DEFAULT_NNUE_FILE=/path/to/network.nnue`.
+> **Network files are not stored in Git.** Release packages include the network;
+> source builds need `H-512-v3-qat.nnue` copied from one. Put it next to the
+> `chess_engine` binary, or in `networks/packed-binpack-20261027/`. Without it,
+> the engine prints a notice and plays with the much weaker classical evaluator.
+> To use another network, set the `NNUEFile` option.
 
 ## Playing against it
 
