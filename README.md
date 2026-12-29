@@ -1,4 +1,4 @@
-# chess-engine
+# Gentoo Chess Engine
 
 A UCI chess engine written from scratch in C++20. It evaluates positions with a
 small neural network (NNUE) that runs entirely on the CPU, and this repository
